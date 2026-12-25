@@ -34,6 +34,123 @@ const FORBIDDEN_PERMISSION_PREFIXES: &[&str] = &[
     "keyhook.",
 ];
 
+/// Full ABI v1.6.0 exact-match capability scope allowlist (mirrors `@kuku-remote/plugin-sdk`).
+const ALLOWED_EXACT_PERMISSION_SCOPES: &[&str] = &[
+    "storage.local",
+    "ui.settings",
+    "ui.toolbar",
+    "ui.workspace",
+    "ui.notifications",
+    "ui.ime",
+    "ui.hud.layout",
+    "device.list:read",
+    "session.lifecycle:read",
+    "session.frame:snapshot",
+    "session.input:inject",
+    "gesture.bind",
+    "stage.cursor",
+    "stage.viewport",
+    "input.policy:read",
+    "input.policy:write",
+    "input.speech",
+    "theme.write",
+    "network.policy:read",
+    "network.policy:write",
+    "media.qos:write",
+    "krp.ext:send",
+    "krp.stream:binary",
+    "clipboard:readwrite",
+];
+
+/// Returns `true` when a hostname is empty, malformed, an IPv4/IPv6 literal, or an SSRF-risk
+/// local/internal domain (`localhost`, `.local`, `.internal`).
+pub fn is_ssrf_blocked_domain(raw: &str) -> bool {
+    let clean = raw.trim().to_ascii_lowercase();
+    let host = clean.strip_prefix("*.").unwrap_or(&clean);
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || host.contains(':')
+        || host.contains('[')
+        || host.contains(']')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return true;
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    // Require a multi-label public-style hostname; blocks single-label hosts and integer IPs.
+    if labels.len() < 2 {
+        return true;
+    }
+    if labels
+        .iter()
+        .any(|lbl| lbl.is_empty() || lbl.starts_with('-') || lbl.ends_with('-'))
+    {
+        return true;
+    }
+    // Block all dotted IPv4 literals (and decimal/hex IPv4-like forms where all labels are numeric).
+    if labels
+        .iter()
+        .all(|lbl| lbl.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    false
+}
+
+/// Validates a declared capability scope against ABI v1.6.0 exact and parameterized scopes.
+pub fn is_valid_capability_scope(perm: &str) -> bool {
+    let clean = perm.trim();
+    if ALLOWED_EXACT_PERMISSION_SCOPES.contains(&clean) {
+        return true;
+    }
+    if let Some(domain) = clean.strip_prefix("net.https:") {
+        return !is_ssrf_blocked_domain(domain);
+    }
+    if let Some(scope) = clean.strip_prefix("fs.scoped:") {
+        return !scope.is_empty()
+            && scope.len() <= 64
+            && !scope.contains("..")
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':');
+    }
+    false
+}
+
+/// Returns `true` if `host` is matched by any `net.https:<pattern>` permission in `permissions`.
+pub fn permission_allows_https_host(host: &str, permissions: &[String]) -> bool {
+    let target = host.trim().to_ascii_lowercase();
+    if target.is_empty() || is_ssrf_blocked_domain(&target) {
+        return false;
+    }
+    permissions.iter().any(|perm| {
+        let Some(raw_pat) = perm.trim().strip_prefix("net.https:") else {
+            return false;
+        };
+        let pat = raw_pat.trim().to_ascii_lowercase();
+        if is_ssrf_blocked_domain(&pat) {
+            return false;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            target == suffix || target.ends_with(&format!(".{suffix}"))
+        } else {
+            target == pat
+        }
+    })
+}
+
 const NATIVE_BINARY_EXTENSIONS: &[&str] = &[
     ".exe", ".dll", ".so", ".dylib", ".dex", ".sys", ".node",
 ];
@@ -498,6 +615,13 @@ fn validate_slot_ui_entry(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KpkSettingOption {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub label: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KpkSettingField {
     pub key: String,
@@ -511,6 +635,14 @@ pub struct KpkSettingField {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<KpkSettingOption>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub label: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub description: BTreeMap<String, String>,
 }
 
 fn default_setting_scope() -> String {
@@ -1159,8 +1291,20 @@ pub fn scan_kpk_archive_bytes(
                         );
                     }
                 }
+                for domain in &m.declared_domains {
+                    let clean = domain.trim().to_ascii_lowercase();
+                    if is_ssrf_blocked_domain(&clean) {
+                        push_err(
+                            &mut findings,
+                            "gate4_manifest_and_scopes",
+                            Some("manifest.json"),
+                            format!("blocked or invalid declared_domains entry: '{domain}'"),
+                        );
+                    }
+                }
                 for perm in &m.permissions {
-                    let lower = perm.trim().to_ascii_lowercase();
+                    let trimmed = perm.trim();
+                    let lower = trimmed.to_ascii_lowercase();
                     if FORBIDDEN_PERMISSION_PREFIXES
                         .iter()
                         .any(|prefix| lower.starts_with(prefix))
@@ -1170,6 +1314,13 @@ pub fn scan_kpk_archive_bytes(
                             "gate4_manifest_and_scopes",
                             Some("manifest.json"),
                             format!("permanently forbidden permission requested: '{perm}'"),
+                        );
+                    } else if !is_valid_capability_scope(trimmed) {
+                        push_err(
+                            &mut findings,
+                            "gate4_manifest_and_scopes",
+                            Some("manifest.json"),
+                            format!("unknown or invalid capability scope: '{perm}'"),
                         );
                     }
                 }
@@ -1888,5 +2039,80 @@ mod tests {
         assert!(bad_res.findings.iter().any(|f| f.message.contains("plain text")));
         assert!(bad_res.findings.iter().any(|f| f.message.contains("1..=12")));
         assert!(bad_res.findings.iter().any(|f| f.message.contains("2.0.0")));
+    }
+
+    #[test]
+    fn validates_capability_scopes_ssrf_domains_and_setting_field_metadata() {
+        assert!(is_ssrf_blocked_domain("localhost"));
+        assert!(is_ssrf_blocked_domain("127.0.0.1"));
+        assert!(is_ssrf_blocked_domain("10.0.0.1"));
+        assert!(is_ssrf_blocked_domain("192.168.1.1"));
+        assert!(is_ssrf_blocked_domain("[::1]"));
+        assert!(is_ssrf_blocked_domain("service.local"));
+        assert!(is_ssrf_blocked_domain("admin.internal"));
+        assert!(!is_ssrf_blocked_domain("api.example.com"));
+        assert!(!is_ssrf_blocked_domain("*.example.com"));
+
+        assert!(is_valid_capability_scope("storage.local"));
+        assert!(is_valid_capability_scope("net.https:api.example.com"));
+        assert!(is_valid_capability_scope("net.https:*.example.com"));
+        assert!(is_valid_capability_scope("fs.scoped:readwrite"));
+        assert!(!is_valid_capability_scope("net.https:127.0.0.1"));
+        assert!(!is_valid_capability_scope("unknown.scope:write"));
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "dev.alice.schema",
+            "version": "1.0.0",
+            "publisher": "alice",
+            "trust_tier": "verified",
+            "runtime_tier": 1,
+            "topology": "controller_only",
+            "min_app_semver": "0.1.9",
+            "host_plugin_api": 1,
+            "supported_platforms": ["macos"],
+            "category": "ops",
+            "license": "MIT",
+            "permissions": ["storage.local", "bogus.perm"],
+            "declared_domains": ["localhost", "127.0.0.1", "api.internal", "svc.local"],
+            "slots": [],
+            "settings_schema": [{
+                "key": "quality",
+                "type": "select",
+                "scope": "controller",
+                "default": "high",
+                "step": 0.5,
+                "label": { "en": "Quality" },
+                "description": { "en": "Output quality level" },
+                "options": [
+                    { "value": "low", "label": { "en": "Low" } },
+                    { "value": "high", "label": { "en": "High" } }
+                ]
+            }],
+            "display_name": { "en": "Schema" },
+            "description": { "en": "Schema" },
+            "guide": {
+                "summary": { "en": "Summary." },
+                "sections": [{ "id": "start", "title": { "en": "Start" }, "body": { "en": "Body." } }]
+            },
+            "changelog": [{
+                "version": "1.0.0",
+                "date": "2026-12-24",
+                "changes": [{ "type": "feat", "text": { "en": "Init." } }]
+            }],
+            "search_keywords": []
+        })
+        .to_string();
+        let (zip, _) = pack_signed(&[("manifest.json", manifest.as_bytes())], None);
+        let res = scan_kpk_archive_bytes(&zip, None);
+        assert!(!res.passed);
+        assert!(res.findings.iter().any(|f| f.message.contains("unknown or invalid capability scope")));
+        assert!(res.findings.iter().filter(|f| f.message.contains("blocked or invalid declared_domains")).count() >= 4);
+        let field = &res.manifest.as_ref().unwrap().settings_schema[0];
+        assert_eq!(field.step, Some(0.5));
+        assert_eq!(field.label.get("en").map(String::as_str), Some("Quality"));
+        assert_eq!(field.description.get("en").map(String::as_str), Some("Output quality level"));
+        assert_eq!(field.options.len(), 2);
+        assert_eq!(field.options[0].value, "low");
     }
 }

@@ -1311,6 +1311,7 @@
     "winEncoderSavedToast": "Encoder-Einstellung gespeichert. Gilt ab dem nächsten Frame.",
     "hybridGfxLabsSectionTitle": "Experimentell (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX auf klassisches Video gewechselt ({reason})",
+    "degradedP2pSwitchedRelayToast": "Hohe P2P-Latenz erkannt — automatisch auf Relay umgeschaltet",
     "telemGfxMode": "GFX-Modus",
     "telemSharpCoverage": "Schärfe-Anteil",
     "telemTilePerf": "Tile-BW / Decode",
@@ -3714,7 +3715,18 @@
     "dismissOnlyBtn": "OK (ohne Feedback)",
     "sendFeedbackBtn": "Feedback senden",
     "submittingBtn": "Sende…",
-    "feedbackSubmittedToast": "Rollback-Feedback gesendet (Ticket {id})"
+    "feedbackSubmittedToast": "Rollback-Feedback gesendet (Ticket {id})",
+    "historyBtn": "Ältere Versionen",
+    "historyTitle": "Ältere Versionen & manuelles Rollback",
+    "historyDesc": "Vollständige native Upgrades speichern keinen lokalen Hot-Rollback-Snapshot. Sie können unten eine ältere offizielle Version manuell herunterladen und neu installieren.",
+    "historyAndroidHint": "Unter Android muss die aktuelle APK vor der Installation einer älteren Version deinstalliert werden. Ihr Cloud-Konto und verknüpfte Geräte bleiben erhalten, lokale Einstellungen und Berechtigungen werden jedoch zurückgesetzt.",
+    "historySkipTip": "Klicken Sie nach dem Downgrade auf \"Diese Version überspringen\", damit kein automatisches Update auf die fehlerhafte Version erfolgt.",
+    "historyPlatformLabel": "Plattform: {platform}",
+    "historyLoading": "Ältere Versionen werden geladen…",
+    "historyEmpty": "Derzeit wurden keine älteren Versionen gefunden. Alle Versionen finden Sie unter GitHub Releases.",
+    "historyCdnBtn": "CDN-Download",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "Alle GitHub Releases"
   },
   "oauthBind": {
     "cardTitle": "Verknüpfte Konten",

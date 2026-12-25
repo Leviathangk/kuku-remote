@@ -1257,7 +1257,7 @@ pub(crate) mod imp {
                 return Ok(());
             }
             self.fps = eff;
-            let gop = i64::from(eff.saturating_mul(10).clamp(120, 600));
+            let gop = i64::from(eff.saturating_mul(60).clamp(300, 3600));
             // SAFETY: `self.avctx` is valid.
             unsafe {
                 let _ = (self.rt.av_opt_set_q)(

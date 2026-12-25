@@ -88,7 +88,7 @@ impl Default for LocalNetworkTransportConfig {
             custom_p2p_port: 0,
             external_wan_host: None,
             external_wan_port: 0,
-            enable_local_upnp: false,
+            enable_local_upnp: true,
             connection_route_mode: ConnectionRouteMode::default(),
             relay_transport_mode: RelayTransportMode::default(),
             relay_disable_dscp: false,
@@ -328,6 +328,7 @@ mod tests {
         assert_eq!(RelayTransportMode::parse("weird"), RelayTransportMode::Auto);
 
         let def = LocalNetworkTransportConfig::default();
+        assert!(def.enable_local_upnp);
         assert_eq!(def.direct_encryption_mode, kuku_proto::DirectCipherMode::Weak);
         assert!(!def.allow_wan_p2p_unencrypted);
         assert_eq!(

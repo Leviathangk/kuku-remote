@@ -35,7 +35,7 @@ async function bootstrapKuKuRemote(): Promise<void> {
 
   try {
     const { getHotUiBootDescriptor, reportHotUiBootFailure } = await import(
-      "./api/remote"
+      "./api/hotUiBoot"
     );
     const desc = await getHotUiBootDescriptor();
     if (desc.active && desc.baseUrl && desc.entryJs) {

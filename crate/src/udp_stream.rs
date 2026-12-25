@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,40 @@ pub fn is_udp_stream_packet_kind(kind: u8) -> bool {
             | UDP_PKT_STREAM_FIN
             | UDP_PKT_HOLE_PUNCH
     )
+}
+
+/// Returns `true` when `src` belongs to the same peer identity as `current` for mid-session UDP
+/// roaming: exact canonical IP match, OR same global unicast IPv6 `/64` prefix (RFC 4941 privacy
+/// address rotation without permitting cross-network hijacking).
+pub fn is_roaming_peer_ip_allowed(current: std::net::IpAddr, src: std::net::IpAddr) -> bool {
+    if src.is_unspecified() || src.is_multicast() {
+        return false;
+    }
+    let cur = current.to_canonical();
+    let cand = src.to_canonical();
+    if cur == cand {
+        return true;
+    }
+    if let (std::net::IpAddr::V6(cur_v6), std::net::IpAddr::V6(cand_v6)) = (cur, cand)
+        && crate::discovery::is_global_unicast_ipv6(cur_v6)
+        && crate::discovery::is_global_unicast_ipv6(cand_v6)
+        && cur_v6.octets()[..8] == cand_v6.octets()[..8]
+    {
+        return true;
+    }
+    false
+}
+
+/// Security gate for mid-session UDP port/address roaming on an unconnected `UdpReliableStream`.
+/// Only allows roaming to `src` when the inbound datagram passed session framing/direction/`conn_id`
+/// and in-window authentication, targets an unprivileged port (`>= 1024`), and matches the peer's
+/// canonical IP (or same global unicast IPv6 `/64` prefix).
+pub fn should_update_stream_peer_addr(
+    current: SocketAddr,
+    src: SocketAddr,
+    authed: bool,
+) -> bool {
+    authed && src.port() >= 1024 && is_roaming_peer_ip_allowed(current.ip(), src.ip())
 }
 
 /// Builds a 20-byte `UDP_PKT_HOLE_PUNCH` datagram (`[b'K', b'U', 0x15, 0, nonce(8B), token(8B)]`)
@@ -291,6 +325,7 @@ pub fn take_punched_mux_client(
 pub struct SharedClientUdpTransport {
     pub socket: Arc<UdpSocket>,
     pub peer_addr: SocketAddr,
+    peer_addr_state: Arc<RwLock<SocketAddr>>,
     pub is_shared_mux: bool,
     fast_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
 }
@@ -298,6 +333,14 @@ pub struct SharedClientUdpTransport {
 impl SharedClientUdpTransport {
     pub fn take_fast_rx(&self) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
         self.fast_rx.lock().ok()?.take()
+    }
+
+    pub fn current_peer_addr(&self) -> SocketAddr {
+        self.peer_addr_state
+            .read()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or(self.peer_addr)
     }
 }
 
@@ -341,12 +384,21 @@ pub struct UdpReliableStream {
     io: Arc<Mutex<StreamIoShared>>,
     driver_wake: Arc<Notify>,
     pub peer_addr: SocketAddr,
+    peer_addr_state: Arc<RwLock<SocketAddr>>,
     shared_client_udp: Option<Arc<SharedClientUdpTransport>>,
 }
 
 impl UdpReliableStream {
     pub fn shared_client_udp(&self) -> Option<Arc<SharedClientUdpTransport>> {
         self.shared_client_udp.as_ref().map(Arc::clone)
+    }
+
+    pub fn current_peer_addr(&self) -> SocketAddr {
+        self.peer_addr_state
+            .read()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or(self.peer_addr)
     }
 }
 
@@ -638,9 +690,8 @@ fn compute_sack_bits(rcv_nxt: u32, ooo: &BTreeMap<u32, Vec<u8>>) -> u32 {
 fn spawn_stream_driver(
     conn_id: u64,
     outbound_dir: u8,
-    is_connected_sock: bool,
     sock: Arc<UdpSocket>,
-    peer_state: Arc<Mutex<SocketAddr>>,
+    peer_state: Arc<RwLock<SocketAddr>>,
     route_hook: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
     io: Arc<Mutex<StreamIoShared>>,
     driver_wake: Arc<Notify>,
@@ -667,44 +718,41 @@ fn spawn_stream_driver(
         let timer = tokio::time::sleep_until(next_timer_at);
         tokio::pin!(timer);
 
-        let send_raw_async = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
-            let sock_c = Arc::clone(&sock);
-            let dst_opt = if is_connected_sock {
-                None
-            } else {
-                peer_st.lock().ok().map(|g| *g)
+        let maybe_roam_peer = |peer_st: &RwLock<SocketAddr>, src: SocketAddr, authed: bool| {
+            if !authed {
+                return;
+            }
+            let cur = match peer_st.read() {
+                Ok(g) => *g,
+                Err(_) => return,
             };
+            if cur != src
+                && should_update_stream_peer_addr(cur, src, true)
+                && let Ok(mut g) = peer_st.write()
+                && should_update_stream_peer_addr(*g, src, true)
+            {
+                *g = src;
+            }
+        };
+
+        let send_raw_async = |bytes: &[u8], peer_st: &RwLock<SocketAddr>| {
+            let sock_c = Arc::clone(&sock);
+            let dst_opt = peer_st.read().ok().map(|g| *g);
             if let (Some(dst), Some(hook)) = (dst_opt, &route_hook) {
                 hook(dst);
             }
-            let owned_for_retry = if is_connected_sock {
-                match sock_c.try_send(bytes) {
-                    Ok(_) => None,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(bytes.to_vec()),
-                    Err(_) => None,
-                }
-            } else if let Some(dst) = dst_opt {
+            let owned_for_retry = if let Some(dst) = dst_opt {
                 match sock_c.try_send_to(bytes, dst) {
                     Ok(_) => None,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(bytes.to_vec()),
-                    Err(_) => match sock_c.try_send(bytes) {
-                        Ok(_) => None,
-                        Err(e2) if e2.kind() == io::ErrorKind::WouldBlock => Some(bytes.to_vec()),
-                        Err(_) => None,
-                    },
+                    Err(_) => None,
                 }
             } else {
                 None
             };
             async move {
-                if let Some(pkt) = owned_for_retry {
-                    if is_connected_sock {
-                        let _ = sock_c.send(&pkt).await;
-                    } else if let Some(dst) = dst_opt
-                        && sock_c.send_to(&pkt, dst).await.is_err()
-                    {
-                        let _ = sock_c.send(&pkt).await;
-                    }
+                if let (Some(pkt), Some(dst)) = (owned_for_retry, dst_opt) {
+                    let _ = sock_c.send_to(&pkt, dst).await;
                 }
             }
         };
@@ -975,11 +1023,8 @@ fn spawn_stream_driver(
                     last_rx_at = Instant::now();
                     match ev {
                         InboundSegEvent::Ack { ack, sack_bits } => {
-                            if seq_le(ack, snd_nxt) && !is_connected_sock
-                                && let Ok(mut p) = peer_state.lock()
-                            {
-                                *p = src_peer;
-                            }
+                            let ack_ok = seq_le(ack, snd_nxt);
+                            maybe_roam_peer(&peer_state, src_peer, ack_ok);
                             let rtx = apply_ack(
                                 ack,
                                 sack_bits,
@@ -994,6 +1039,7 @@ fn spawn_stream_driver(
                             }
                         }
                         InboundSegEvent::Data { seq, ack, sack_bits, payload } => {
+                            let ack_ok = seq_le(ack, snd_nxt);
                             let rtx = apply_ack(
                                 ack,
                                 sack_bits,
@@ -1008,11 +1054,7 @@ fn spawn_stream_driver(
                             }
                             dirty_ack = true;
                             if seq == rcv_nxt {
-                                if !is_connected_sock
-                                    && let Ok(mut p) = peer_state.lock()
-                                {
-                                    *p = src_peer;
-                                }
+                                maybe_roam_peer(&peer_state, src_peer, ack_ok);
                                 if let Ok(mut g) = io.lock()
                                     && g.rx_buf.len().saturating_add(payload.len()) <= MAX_RX_BUF_BYTES
                                 {
@@ -1039,11 +1081,7 @@ fn spawn_stream_driver(
                                 if (1..=(MAX_OOO_SEGS as u32)).contains(&ahead)
                                     && ooo.len() < MAX_OOO_SEGS
                                 {
-                                    if !is_connected_sock
-                                        && let Ok(mut p) = peer_state.lock()
-                                    {
-                                        *p = src_peer;
-                                    }
+                                    maybe_roam_peer(&peer_state, src_peer, ack_ok);
                                     ooo.entry(seq).or_insert(payload);
                                 }
                             }
@@ -1220,7 +1258,7 @@ impl HostUdpStreamAcceptor {
 
             let io = Arc::new(Mutex::new(StreamIoShared::new()));
             let wake = Arc::new(Notify::new());
-            let peer_state = Arc::new(Mutex::new(peer));
+            let peer_state = Arc::new(RwLock::new(peer));
             let (seg_tx, seg_rx) = mpsc::unbounded_channel();
             if let Ok(mut map) = self.streams.lock() {
                 map.insert(conn_id, HostActiveStreamSlot { tx: seg_tx });
@@ -1229,9 +1267,8 @@ impl HostUdpStreamAcceptor {
             spawn_stream_driver(
                 conn_id,
                 DIR_H2C,
-                false,
                 Arc::clone(rx_sock),
-                peer_state,
+                Arc::clone(&peer_state),
                 if run_route_hook {
                     self.route_hook.clone()
                 } else {
@@ -1250,6 +1287,7 @@ impl HostUdpStreamAcceptor {
                 io,
                 driver_wake: wake,
                 peer_addr: peer,
+                peer_addr_state: peer_state,
                 shared_client_udp: None,
             };
             let _ = self.accept_tx.try_send((stream, peer));
@@ -1545,14 +1583,13 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         ));
     }
 
-    // Lock the unconnected punch socket onto the verified `prflx` `latched_peer` 4-tuple now that
-    // the SYN/SYN-ACK handshake succeeded so `SharedClientUdpTransport` (`send` / `try_send`)
-    // operates seamlessly across KRP-UDP fast video/audio/input lanes.
-    let is_connected_sock = sock.connect(latched_peer).await.is_ok();
-
+    // Keep the client UDP socket UNCONNECTED (Tailscale `magicsock` style) so mid-session peer
+    // NAT port rebinds or global IPv6 `/64` privacy rotations are never dropped by the kernel.
+    // `SharedClientUdpTransport` sets `is_shared_mux = true` so callers use `send_to`/`try_send_to`
+    // against the peer address instead of `send`/`try_send`.
     let io = Arc::new(Mutex::new(StreamIoShared::new()));
     let wake = Arc::new(Notify::new());
-    let peer_state = Arc::new(Mutex::new(latched_peer));
+    let peer_state = Arc::new(RwLock::new(latched_peer));
     let (seg_tx, seg_rx) = mpsc::unbounded_channel();
     let (fast_tx, fast_rx) = mpsc::unbounded_channel();
 
@@ -1564,6 +1601,7 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
 
     let rx_sock = Arc::clone(&sock);
     let io_for_rx = Arc::clone(&io);
+    let peer_state_rx = Arc::clone(&peer_state);
     let expected_peer_ip = latched_peer.ip();
     tokio::spawn(async move {
         let mut rbuf = vec![0u8; 2048];
@@ -1571,43 +1609,31 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
             if io_for_rx.lock().ok().is_some_and(|g| g.closed) {
                 break;
             }
-            let (mut n, mut src) = if is_connected_sock {
-                let Ok(Ok(len)) =
-                    tokio::time::timeout(Duration::from_millis(500), rx_sock.recv(&mut rbuf)).await
-                else {
-                    continue;
-                };
-                (len, latched_peer)
-            } else {
-                let Ok(Ok(pair)) =
-                    tokio::time::timeout(Duration::from_millis(500), rx_sock.recv_from(&mut rbuf))
-                        .await
-                else {
-                    continue;
-                };
-                pair
+            let (mut n, mut src) = match tokio::time::timeout(
+                Duration::from_millis(500),
+                rx_sock.recv_from(&mut rbuf),
+            )
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                _ => continue,
             };
             for batch_i in 0..32usize {
                 if batch_i > 0 {
-                    if is_connected_sock {
-                        match rx_sock.try_recv(&mut rbuf) {
-                            Ok(next_n) => {
-                                n = next_n;
-                                src = latched_peer;
-                            }
-                            Err(_) => break,
+                    match rx_sock.try_recv_from(&mut rbuf) {
+                        Ok((next_n, next_src)) => {
+                            n = next_n;
+                            src = next_src;
                         }
-                    } else {
-                        match rx_sock.try_recv_from(&mut rbuf) {
-                            Ok((next_n, next_src)) => {
-                                n = next_n;
-                                src = next_src;
-                            }
-                            Err(_) => break,
-                        }
+                        Err(_) => break,
                     }
                 }
-                if src.ip() != expected_peer_ip || n < 16 {
+                let cur_peer_ip = peer_state_rx
+                    .read()
+                    .ok()
+                    .map(|g| g.ip())
+                    .unwrap_or(expected_peer_ip);
+                if !is_roaming_peer_ip_allowed(cur_peer_ip, src.ip()) || n < 16 {
                     continue;
                 }
                 let magic = [rbuf[0], rbuf[1]];
@@ -1629,9 +1655,8 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
     spawn_stream_driver(
         conn_id,
         DIR_C2H,
-        is_connected_sock,
         Arc::clone(&sock),
-        peer_state,
+        Arc::clone(&peer_state),
         None,
         Arc::clone(&io),
         Arc::clone(&wake),
@@ -1642,7 +1667,8 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
     let shared_udp = Arc::new(SharedClientUdpTransport {
         socket: sock,
         peer_addr: latched_peer,
-        is_shared_mux: false,
+        peer_addr_state: Arc::clone(&peer_state),
+        is_shared_mux: true,
         fast_rx: Mutex::new(Some(fast_rx)),
     });
 
@@ -1650,6 +1676,7 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         io,
         driver_wake: wake,
         peer_addr: latched_peer,
+        peer_addr_state: peer_state,
         shared_client_udp: Some(shared_udp),
     })
 }
@@ -1796,7 +1823,7 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
     let sock = mux.socket_for_peer(latched_peer);
     let io = Arc::new(Mutex::new(StreamIoShared::new()));
     let wake = Arc::new(Notify::new());
-    let peer_state = Arc::new(Mutex::new(latched_peer));
+    let peer_state = Arc::new(RwLock::new(latched_peer));
     let (seg_tx, seg_rx) = mpsc::unbounded_channel();
     let (fast_tx, fast_rx) = mpsc::unbounded_channel();
 
@@ -1839,9 +1866,8 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
     spawn_stream_driver(
         conn_id,
         DIR_C2H,
-        false,
         Arc::clone(&sock),
-        peer_state,
+        Arc::clone(&peer_state),
         None,
         Arc::clone(&io),
         Arc::clone(&wake),
@@ -1854,6 +1880,7 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
     let shared_udp = Arc::new(SharedClientUdpTransport {
         socket: sock,
         peer_addr: latched_peer,
+        peer_addr_state: Arc::clone(&peer_state),
         is_shared_mux: true,
         fast_rx: Mutex::new(Some(fast_rx)),
     });
@@ -1862,6 +1889,7 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
         io,
         driver_wake: wake,
         peer_addr: latched_peer,
+        peer_addr_state: peer_state,
         shared_client_udp: Some(shared_udp),
     })
 }
@@ -2469,5 +2497,50 @@ mod tests {
             build_syn_neighbor_probe_ports(1024, None),
             vec![1025, 1026]
         );
+    }
+
+    #[test]
+    fn should_update_stream_peer_addr_enforces_auth_port_and_ip_gates() {
+        let cur_v4: SocketAddr = "203.0.113.10:40000".parse().unwrap();
+        let roamed_v4: SocketAddr = "203.0.113.10:45123".parse().unwrap();
+        assert!(should_update_stream_peer_addr(cur_v4, roamed_v4, true));
+        assert!(!should_update_stream_peer_addr(cur_v4, roamed_v4, false));
+
+        for priv_port in [0u16, 53, 80, 1023] {
+            let src = SocketAddr::new(cur_v4.ip(), priv_port);
+            assert!(
+                !should_update_stream_peer_addr(cur_v4, src, true),
+                "port {priv_port} must be rejected"
+            );
+        }
+        let min_ok = SocketAddr::new(cur_v4.ip(), 1024);
+        assert!(should_update_stream_peer_addr(cur_v4, min_ok, true));
+
+        let other_v4: SocketAddr = "198.51.100.99:45123".parse().unwrap();
+        assert!(!should_update_stream_peer_addr(cur_v4, other_v4, true));
+
+        let mapped_v6: SocketAddr = "[::ffff:203.0.113.10]:45123".parse().unwrap();
+        assert!(should_update_stream_peer_addr(cur_v4, mapped_v6, true));
+
+        let cur_v6: SocketAddr = "[240e:390:1122:3344::1]:40000".parse().unwrap();
+        let same_64_v6: SocketAddr = "[240e:390:1122:3344::99]:45123".parse().unwrap();
+        let diff_64_v6: SocketAddr = "[240e:390:1122:3345::1]:45123".parse().unwrap();
+        assert!(should_update_stream_peer_addr(cur_v6, same_64_v6, true));
+        assert!(!should_update_stream_peer_addr(cur_v6, same_64_v6, false));
+        assert!(!should_update_stream_peer_addr(cur_v6, diff_64_v6, true));
+
+        let ll_a: SocketAddr = "[fe80::1]:40000".parse().unwrap();
+        let ll_b: SocketAddr = "[fe80::2]:45123".parse().unwrap();
+        assert!(!should_update_stream_peer_addr(ll_a, ll_b, true));
+        assert!(should_update_stream_peer_addr(
+            ll_a,
+            "[fe80::1]:45123".parse().unwrap(),
+            true
+        ));
+
+        let unspec: SocketAddr = "0.0.0.0:45123".parse().unwrap();
+        let mcast: SocketAddr = "224.0.0.1:45123".parse().unwrap();
+        assert!(!should_update_stream_peer_addr(cur_v4, unspec, true));
+        assert!(!should_update_stream_peer_addr(cur_v4, mcast, true));
     }
 }

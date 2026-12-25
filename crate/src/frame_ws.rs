@@ -576,6 +576,7 @@ async fn handle_ws_client(
             }
         }
 
+        let was_initial_tile_drain = last_tile_seq == 0;
         let (tile_pkts, gap_detected) = active_frames.drain_tile_packets_with_seq(last_tile_seq);
         let mut has_more_tiles = false;
         if !tile_pkts.is_empty() {
@@ -590,7 +591,13 @@ async fn handle_ws_client(
                 let res = if stamp_first && tpkt.len() >= 8 {
                     let mut copy = (*tpkt).clone();
                     if gap_detected {
-                        copy[6] |= 0x01;
+                        if was_initial_tile_drain {
+                            // Starting from an already-evicted ring: emit EPOCH_RESET (0x02) so the
+                            // viewer clears stale tile history instead of hard-breaking on mid-stream overflow.
+                            copy[6] |= 0x02;
+                        } else {
+                            copy[6] |= 0x01;
+                        }
                     }
                     if pending_tile_epoch_reset {
                         copy[6] |= 0x02;
@@ -630,7 +637,7 @@ async fn handle_ws_client(
         }
         // Keep localhost WS provably alive every ~500ms during idle/GOP-gap silences:
         // - RFC 6455 Ping (`0x89, 0x00`) exercises browser Pong roundtrip on the socket.
-        // - 1-byte binary keepalive (`0x82, 0x01, 0x00`) refreshes `lastWsBinaryAtMs` in JS
+        // - 1-byte binary keepalive (`0x82, 0x01, 0x00`) refreshes `lastWsKeepaliveAtMs` in JS
         //   (`byteLength > 0`) while `enqueueBuffer` ignores `byteLength < 12`.
         let keepalive_interval = Duration::from_millis(500);
         if last_ws_keepalive_at.elapsed() >= keepalive_interval {

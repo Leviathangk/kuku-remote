@@ -1310,6 +1310,7 @@
     "winEncoderSavedToast": "Encoder preference saved. Applies on the next frame.",
     "hybridGfxLabsSectionTitle": "Experimental Features (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX fell back to classic video encoding ({reason})",
+    "degradedP2pSwitchedRelayToast": "High P2P latency detected — automatically switched to relay",
     "telemGfxMode": "GFX Mode",
     "telemSharpCoverage": "Sharp Coverage",
     "telemTilePerf": "Tile BW / Decode",
@@ -3713,7 +3714,18 @@
     "dismissOnlyBtn": "Got it (skip feedback)",
     "sendFeedbackBtn": "Send feedback",
     "submittingBtn": "Sending…",
-    "feedbackSubmittedToast": "Rollback feedback submitted (Ticket {id})"
+    "feedbackSubmittedToast": "Rollback feedback submitted (Ticket {id})",
+    "historyBtn": "Historical versions",
+    "historyTitle": "Historical Versions & Manual Rollback",
+    "historyDesc": "Full native upgrades do not keep a local hot-rollback snapshot. You can download an older official release below to reinstall manually.",
+    "historyAndroidHint": "Android requires uninstalling the current APK before installing an older version. Your cloud account and bound devices stay safe, but local-only settings and permissions will reset.",
+    "historySkipTip": "After downgrading, click \"Skip this version\" on the update prompt to prevent auto-updating back to the broken build.",
+    "historyPlatformLabel": "Platform: {platform}",
+    "historyLoading": "Loading historical releases…",
+    "historyEmpty": "No older releases were found right now. You can browse all versions on GitHub Releases.",
+    "historyCdnBtn": "CDN Download",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "All GitHub Releases"
   },
   "oauthBind": {
     "cardTitle": "Linked Accounts",

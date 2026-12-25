@@ -31,7 +31,6 @@ use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu
 use kuku_remote_backend::ops;
 use kuku_remote_backend::ui_port::UiPort as _;
 use kuku_remote_backend::RemoteAppState;
-use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use remote_session::REMOTE_SCREEN_TAG;
@@ -75,6 +74,9 @@ struct KuKuLiteApp {
     last_tick_refresh_ms: u64,
     last_mesh_poll_ms: u64,
     last_perm_poll_ms: u64,
+    last_silent_upgrade_poll_ms: u64,
+    last_silent_upgrade_nic_hash: u64,
+    silent_upgrade_wake_scheduled: Arc<std::sync::atomic::AtomicBool>,
     pending_copy_text: Option<String>,
     boot_host_restore_in_flight: bool,
     boot_host_restore_attempts: u8,
@@ -260,6 +262,9 @@ impl KuKuLiteApp {
             last_tick_refresh_ms: now_ms,
             last_mesh_poll_ms: now_ms,
             last_perm_poll_ms: now_ms,
+            last_silent_upgrade_poll_ms: 0,
+            last_silent_upgrade_nic_hash: kuku_remote::discovery::cached_or_compute_local_nic_hash(),
+            silent_upgrade_wake_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_copy_text: None,
             boot_host_restore_in_flight: false,
             boot_host_restore_attempts: 0,
@@ -1024,12 +1029,78 @@ impl KuKuLiteApp {
                     &format!("disconnected host={host_id} reason={reason}"),
                 );
                 if let Some(removed_name) = self.state.disconnect_remote_session(&host_id) {
+                    if !self.state.has_any_remote() {
+                        self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
+                    }
                     let msg = if self.state.has_any_remote() {
                         format!("{removed_name}: {reason}")
                     } else {
                         reason
                     };
                     self.state.toast(msg, true);
+                }
+            }
+            LiteMsg::RemoteUpgraded {
+                host_id,
+                session_uid,
+                new_client,
+                transport_kind,
+                probe_node,
+            } => {
+                let new_cli = new_client.0;
+                let backend = Arc::clone(&self.state.backend);
+                let ui_port = Arc::clone(&self.state.ui_port);
+                let tx = self.state.tx.clone();
+                if let Some(sess) = self.state.remote_sessions.iter_mut().find(|s| {
+                    s.host_id == host_id
+                        && s.session_uid == session_uid
+                        && s.client.is_connected()
+                }) {
+                    let prev_transport = sess.transport_kind;
+                    let host_name = sess.host_name.clone();
+                    sess.apply_hot_upgraded_client(
+                        Arc::clone(&new_cli),
+                        transport_kind,
+                        probe_node,
+                        &backend,
+                        ui_port,
+                        tx,
+                    );
+                    backend.clear_silent_upgrade_backoff(&host_id);
+                    if transport_kind == kuku_proto::TransportPathKind::DirectP2p
+                        && !new_cli.addr.trim().is_empty()
+                        && !new_cli.addr.starts_with("ws")
+                        && !new_cli.addr.starts_with("peer:")
+                    {
+                        let derived_code = kuku_proto::derive_peer_code(&host_id);
+                        let mut candidates = new_cli.peer_candidate_addrs().to_vec();
+                        if let Some(direct_norm) =
+                            kuku_remote::vault::normalize_direct_endpoint_candidate(&new_cli.addr)
+                            && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&direct_norm))
+                        {
+                            candidates.push(direct_norm);
+                        }
+                        ops::record_connected_host_bookmark_with_candidates(
+                            &backend,
+                            &host_id,
+                            &host_name,
+                            &new_cli.addr,
+                            Some(&derived_code),
+                            None,
+                            new_cli.host_identity_pubkey_hex.as_deref(),
+                            &candidates,
+                        );
+                    }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "lite.remote",
+                        &format!(
+                            "hot-upgraded host={host_id} session_uid={session_uid} {prev_transport:?} -> {transport_kind:?} addr={}",
+                            new_cli.addr
+                        ),
+                    );
+                } else {
+                    new_cli.disconnect();
                 }
             }
             LiteMsg::RemoteHybridGfxAck {
@@ -2376,7 +2447,14 @@ impl App for KuKuLiteApp {
             let scale = frame.scale().max(0.5);
             let dst_w_px = (dst.w * scale).round().max(1.0) as u32;
             let dst_h_px = (dst.h * scale).round().max(1.0) as u32;
+            session.video_buf.set_desired_dst_size(dst_w_px, dst_h_px);
             let rev = session.video_buf.revision();
+            if rot == 0
+                && let Some(bg_scaled) = session.video_buf.latest_scaled_for(rev, dst_w_px, dst_h_px)
+            {
+                frame.pixels_scaled(dst, dst_w_px, dst_h_px, &bg_scaled, rect);
+                return;
+            }
             let cache_rev = remote_session::video_paint_revision(rev, rot);
             let frame_weak = Arc::downgrade(&f.rgba);
             let src_frame = if rot == 0 {
@@ -2483,6 +2561,7 @@ impl App for KuKuLiteApp {
             self.pending_hide_main = false;
             self.pending_focus_ticks = 0;
             self.window_hidden = true;
+            self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
             if self.wayland_compositor_session {
                 self.state.ui_port.set_window_visibility(false, false);
                 app.close_window(Window::MAIN);
@@ -2685,6 +2764,62 @@ impl App for KuKuLiteApp {
                     flag.store(false, std::sync::atomic::Ordering::Release);
                     w.wake();
                 });
+            }
+        }
+
+        // Background silent Relay -> Direct P2P upgrade scheduler (3-second cadence).
+        if !skip_poll
+            && !kuku_remote::active_network_profile().force_relay_only
+            && kuku_remote::p2p_config::active_connection_route_mode()
+                != kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
+        {
+            let relay_snapshots: Vec<remote_session::LiteSilentUpgradeSnapshot> = self
+                .state
+                .remote_sessions
+                .iter()
+                .filter(|s| {
+                    !s.is_hibernated()
+                        && s.transport_kind != kuku_proto::TransportPathKind::DirectP2p
+                        && s.client.is_connected()
+                        && self.state.backend.device_route_override(&s.host_id)
+                            != Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
+                })
+                .map(|s| s.silent_upgrade_snapshot())
+                .collect();
+            if !relay_snapshots.is_empty() {
+                let cur_nic_hash = kuku_remote::discovery::cached_or_compute_local_nic_hash();
+                let nic_changed = cur_nic_hash != self.last_silent_upgrade_nic_hash;
+                if nic_changed {
+                    self.last_silent_upgrade_nic_hash = cur_nic_hash;
+                    kuku_remote::invalidate_udp_preflight_cache();
+                    for snap in &relay_snapshots {
+                        self.state.backend.clear_silent_upgrade_backoff(&snap.host_id);
+                    }
+                }
+                if nic_changed || now.saturating_sub(self.last_silent_upgrade_poll_ms) >= 3_000 {
+                    self.last_silent_upgrade_poll_ms = now;
+                    for snap in relay_snapshots {
+                        let backend = Arc::clone(&self.state.backend);
+                        let ui_port = Arc::clone(&self.state.ui_port);
+                        let tx = self.state.tx.clone();
+                        self.state.rt.spawn(async move {
+                            remote_session::try_lite_silent_upgrade(snap, backend, ui_port, tx)
+                                .await;
+                        });
+                    }
+                }
+                if !self
+                    .silent_upgrade_wake_scheduled
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let flag = Arc::clone(&self.silent_upgrade_wake_scheduled);
+                    let w = app.waker();
+                    self.state.rt.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                        w.wake();
+                    });
+                }
             }
         }
     }
@@ -3411,8 +3546,15 @@ fn main() -> Result<(), cpui::Error> {
         ),
     );
 
+    let rt_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let rt = Arc::new(
-        Runtime::new().unwrap_or_else(|e| panic!("failed to start Tokio runtime: {e}")),
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(rt_workers)
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("failed to start Tokio runtime: {e}")),
     );
     kuku_remote_backend::register_runtime_handle(rt.handle().clone());
     let _rt_guard = rt.enter();

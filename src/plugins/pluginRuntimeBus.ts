@@ -659,6 +659,8 @@ const DEFAULT_MEDIA_QOS: RuntimeMediaQosPolicy = {
 
 let networkPolicy: RuntimeNetworkPolicy = loadJsonStorage(NETWORK_POLICY_KEY, DEFAULT_NET_POLICY);
 let mediaQos: RuntimeMediaQosPolicy = loadJsonStorage(MEDIA_QOS_KEY, DEFAULT_MEDIA_QOS);
+let networkPolicyOwner: string | null = null;
+let mediaQosOwner: string | null = null;
 
 function loadJsonStorage<T extends object>(key: string, fallback: T): T {
   try {
@@ -1317,7 +1319,8 @@ export function getPluginNetworkPolicy(): RuntimeNetworkPolicy {
 }
 
 export function setPluginNetworkPolicy(
-  patch: Partial<RuntimeNetworkPolicy>
+  patch: Partial<RuntimeNetworkPolicy>,
+  pluginId?: string
 ): RuntimeNetworkPolicy {
   const mode =
     patch.route_mode === "auto" ||
@@ -1338,6 +1341,7 @@ export function setPluginNetworkPolicy(
         ? Math.round(clamp(patch.p2p_retry_limit, 1, 10))
         : networkPolicy.p2p_retry_limit,
   };
+  if (pluginId) networkPolicyOwner = pluginId;
   saveJsonStorage(NETWORK_POLICY_KEY, networkPolicy);
   rebuildCachesAndNotify();
   return { ...networkPolicy };
@@ -1348,7 +1352,8 @@ export function getPluginMediaQosPolicy(): RuntimeMediaQosPolicy {
 }
 
 export function setPluginMediaQosPolicy(
-  patch: Partial<RuntimeMediaQosPolicy>
+  patch: Partial<RuntimeMediaQosPolicy>,
+  pluginId?: string
 ): RuntimeMediaQosPolicy {
   const profile =
     patch.profile === "auto" ||
@@ -1386,6 +1391,7 @@ export function setPluginMediaQosPolicy(
     preferred_codec: codec,
     data_compression: comp,
   };
+  if (pluginId) mediaQosOwner = pluginId;
   saveJsonStorage(MEDIA_QOS_KEY, mediaQos);
   rebuildCachesAndNotify();
   return { ...mediaQos };
@@ -1429,16 +1435,99 @@ export function openPluginBinaryStream(
   return stream;
 }
 
+export function decodePluginBinaryBytes(data: string | Uint8Array | ArrayBuffer): Uint8Array {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (typeof data === "string" && data.length > 0) {
+    if (typeof atob === "function") {
+      const bin = atob(data);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    const Buf = (globalThis as { Buffer?: { from(s: string, enc: string): Uint8Array } }).Buffer;
+    if (Buf) return new Uint8Array(Buf.from(data, "base64"));
+  }
+  return new Uint8Array(0);
+}
+
+export function encodePluginBinaryBase64(data: string | Uint8Array | ArrayBuffer): string {
+  if (typeof data === "string") return data;
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.byteLength === 0) return "";
+  if (typeof btoa === "function") {
+    let bin = "";
+    for (let i = 0; i < bytes.byteLength; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+  const Buf = (
+    globalThis as { Buffer?: { from(u: Uint8Array): { toString(enc: string): string } } }
+  ).Buffer;
+  return Buf ? Buf.from(bytes).toString("base64") : "";
+}
+
+async function pipeThroughWebStream(
+  bytes: Uint8Array,
+  transform: TransformStream<Uint8Array, Uint8Array>
+): Promise<Uint8Array> {
+  const writer = transform.writable.getWriter();
+  const writePromise = writer.write(bytes).then(() => writer.close());
+  const reader = transform.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.byteLength > 0) {
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  }
+  await writePromise;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+export async function compressPluginBinary(
+  input: Uint8Array,
+  compression: "none" | "gzip" | "deflate"
+): Promise<Uint8Array> {
+  if (compression === "none" || input.byteLength === 0) return input;
+  if (typeof CompressionStream === "undefined") return input;
+  const cs = new CompressionStream(compression) as unknown as TransformStream<Uint8Array, Uint8Array>;
+  return pipeThroughWebStream(input, cs);
+}
+
+export async function decompressPluginBinary(
+  input: Uint8Array,
+  compression: "none" | "gzip" | "deflate"
+): Promise<Uint8Array> {
+  if (compression === "none" || input.byteLength === 0) return input;
+  if (typeof DecompressionStream === "undefined") return input;
+  const ds = new DecompressionStream(compression) as unknown as TransformStream<Uint8Array, Uint8Array>;
+  return pipeThroughWebStream(input, ds);
+}
+
 export function writePluginBinaryStream(
   pluginId: string,
   streamId: string,
-  dataBase64: string
+  data: string | Uint8Array | ArrayBuffer
 ): { ok: true; bytes: number } {
   const stream = streams.get(streamId);
   if (!stream || stream.pluginId !== pluginId) {
     throw new Error("stream not found or not owned by plugin");
   }
-  const estimatedBytes = Math.floor((dataBase64.length * 3) / 4);
+  const estimatedBytes =
+    typeof data === "string"
+      ? Math.floor((data.length * 3) / 4)
+      : data.byteLength;
   if (estimatedBytes > MAX_STREAM_WRITE_BYTES) {
     throw new Error(`stream write exceeds ${MAX_STREAM_WRITE_BYTES} bytes`);
   }
@@ -1546,16 +1635,20 @@ let globalInputPolicy: RuntimeInputPolicy = sanitizeInputPolicy(
   loadJsonStorage(INPUT_POLICY_KEY, DEFAULT_INPUT_POLICY)
 );
 const hostInputPolicies = new Map<string, RuntimeInputPolicy>();
+let globalInputPolicyOwner: string | null = null;
+const hostInputPolicyOwners = new Map<string, string>();
 
 let hudPolicy: RuntimeHudPolicy = sanitizeHudPolicy(
   DEFAULT_HUD_POLICY,
   loadJsonStorage(HUD_POLICY_KEY, DEFAULT_HUD_POLICY)
 );
+let hudPolicyOwner: string | null = null;
 
 let hudDockLayout: RuntimeHudDockLayout = sanitizeHudDockLayout(
   DEFAULT_HUD_DOCK_LAYOUT,
   loadJsonStorage(HUD_DOCK_KEY, DEFAULT_HUD_DOCK_LAYOUT)
 );
+let hudDockLayoutOwner: string | null = null;
 
 let lastEmittedCursorShape: RuntimeCursorShapeKind | null = null;
 let lastEmittedImeKey = "";
@@ -1585,7 +1678,8 @@ export function getPluginInputPolicy(hostId?: string | null): RuntimeInputPolicy
 
 export function setPluginInputPolicy(
   patch: Partial<RuntimeInputPolicy>,
-  hostId?: string | null
+  hostId?: string | null,
+  pluginId?: string
 ): RuntimeInputPolicy {
   const scope = patch.persistScope ?? globalInputPolicy.persistScope;
   const hid = hostId?.trim();
@@ -1593,11 +1687,13 @@ export function setPluginInputPolicy(
     const base = getPluginInputPolicy(hid);
     const next = sanitizeInputPolicy(base, { ...patch, persistScope: "host" });
     hostInputPolicies.set(hid, next);
+    if (pluginId) hostInputPolicyOwners.set(hid, pluginId);
     saveJsonStorage(`${INPUT_POLICY_KEY}:${hid}`, next);
     rebuildCachesAndNotify();
     return { ...next };
   }
   globalInputPolicy = sanitizeInputPolicy(globalInputPolicy, { ...patch, persistScope: "global" });
+  if (pluginId) globalInputPolicyOwner = pluginId;
   saveJsonStorage(INPUT_POLICY_KEY, globalInputPolicy);
   rebuildCachesAndNotify();
   return { ...globalInputPolicy };
@@ -1607,10 +1703,13 @@ export function resetPluginInputPolicy(hostId?: string | null): RuntimeInputPoli
   const hid = hostId?.trim();
   if (hid) {
     hostInputPolicies.delete(hid);
+    hostInputPolicyOwners.delete(hid);
     removeLocalStorageKey(`${INPUT_POLICY_KEY}:${hid}`);
   } else {
     globalInputPolicy = { ...DEFAULT_INPUT_POLICY };
+    globalInputPolicyOwner = null;
     hostInputPolicies.clear();
+    hostInputPolicyOwners.clear();
     removeLocalStorageKey(INPUT_POLICY_KEY);
   }
   rebuildCachesAndNotify();
@@ -1630,8 +1729,12 @@ export function getPluginHudPolicy(): RuntimeHudPolicy {
   return { ...hudPolicy };
 }
 
-export function setPluginHudPolicy(patch: Partial<RuntimeHudPolicy>): RuntimeHudPolicy {
+export function setPluginHudPolicy(
+  patch: Partial<RuntimeHudPolicy>,
+  pluginId?: string
+): RuntimeHudPolicy {
   hudPolicy = sanitizeHudPolicy(hudPolicy, patch);
+  if (pluginId) hudPolicyOwner = pluginId;
   saveJsonStorage(HUD_POLICY_KEY, hudPolicy);
   rebuildCachesAndNotify();
   return { ...hudPolicy };
@@ -1639,6 +1742,7 @@ export function setPluginHudPolicy(patch: Partial<RuntimeHudPolicy>): RuntimeHud
 
 export function resetPluginHudPolicy(): RuntimeHudPolicy {
   hudPolicy = { ...DEFAULT_HUD_POLICY };
+  hudPolicyOwner = null;
   removeLocalStorageKey(HUD_POLICY_KEY);
   rebuildCachesAndNotify();
   return { ...hudPolicy };
@@ -1661,9 +1765,11 @@ export function getPluginHudDockLayout(): RuntimeHudDockLayout {
 }
 
 export function setPluginHudDockLayout(
-  patch: Partial<RuntimeHudDockLayout>
+  patch: Partial<RuntimeHudDockLayout>,
+  pluginId?: string
 ): RuntimeHudDockLayout {
   hudDockLayout = sanitizeHudDockLayout(hudDockLayout, patch);
+  if (pluginId) hudDockLayoutOwner = pluginId;
   saveJsonStorage(HUD_DOCK_KEY, hudDockLayout);
   rebuildCachesAndNotify();
   return getPluginHudDockLayout();
@@ -1671,6 +1777,7 @@ export function setPluginHudDockLayout(
 
 export function resetPluginHudDockLayout(): RuntimeHudDockLayout {
   hudDockLayout = { edge: "right", order: [], hiddenIds: [] };
+  hudDockLayoutOwner = null;
   removeLocalStorageKey(HUD_DOCK_KEY);
   rebuildCachesAndNotify();
   return getPluginHudDockLayout();
@@ -1700,6 +1807,7 @@ export function normalizeCursorCssToShape(css: string): RuntimeCursorShapeKind {
 
 export function emitStageCursorShapeChanged(css: string): RuntimeCursorShapeKind {
   const shape = normalizeCursorCssToShape(css);
+  if (eventSubscribers.size === 0) return shape;
   if (shape === lastEmittedCursorShape) return shape;
   lastEmittedCursorShape = shape;
   emitPluginBusEvent({
@@ -1710,6 +1818,7 @@ export function emitStageCursorShapeChanged(css: string): RuntimeCursorShapeKind
 }
 
 export function emitStageViewportChanged(state: RuntimeViewportState): void {
+  if (eventSubscribers.size === 0) return;
   const key = `${state.scale.toFixed(3)}:${state.panX.toFixed(3)}:${state.panY.toFixed(3)}:${state.fitMode}`;
   if (key === lastEmittedViewportKey) return;
   const now = Date.now();
@@ -1762,6 +1871,12 @@ export function emitSpeechResult(payload: {
 
 export function revokePluginRuntimeResources(pluginId: string): void {
   let changed = false;
+  for (const key of [...themes.keys()]) {
+    if (key.startsWith(`${pluginId}:`)) {
+      themes.delete(key);
+    }
+  }
+  notifTimestamps.delete(pluginId);
   if (activeThemeKey && activeThemeKey.startsWith(`${pluginId}:`)) {
     clearAppliedThemeDom();
     activeThemeKey = null;
@@ -1774,6 +1889,44 @@ export function revokePluginRuntimeResources(pluginId: string): void {
     removeLocalStorageKey(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY);
     notifyNativeHostGuardLayout(null);
     dispatchHostGuardStyleChanged();
+    changed = true;
+  }
+  if (globalInputPolicyOwner === pluginId) {
+    globalInputPolicy = { ...DEFAULT_INPUT_POLICY };
+    globalInputPolicyOwner = null;
+    removeLocalStorageKey(INPUT_POLICY_KEY);
+    changed = true;
+  }
+  for (const [hid, owner] of [...hostInputPolicyOwners.entries()]) {
+    if (owner === pluginId) {
+      hostInputPolicyOwners.delete(hid);
+      hostInputPolicies.delete(hid);
+      removeLocalStorageKey(`${INPUT_POLICY_KEY}:${hid}`);
+      changed = true;
+    }
+  }
+  if (hudPolicyOwner === pluginId) {
+    hudPolicy = { ...DEFAULT_HUD_POLICY };
+    hudPolicyOwner = null;
+    removeLocalStorageKey(HUD_POLICY_KEY);
+    changed = true;
+  }
+  if (hudDockLayoutOwner === pluginId) {
+    hudDockLayout = { edge: "right", order: [], hiddenIds: [] };
+    hudDockLayoutOwner = null;
+    removeLocalStorageKey(HUD_DOCK_KEY);
+    changed = true;
+  }
+  if (networkPolicyOwner === pluginId) {
+    networkPolicy = { ...DEFAULT_NET_POLICY };
+    networkPolicyOwner = null;
+    removeLocalStorageKey(NETWORK_POLICY_KEY);
+    changed = true;
+  }
+  if (mediaQosOwner === pluginId) {
+    mediaQos = { ...DEFAULT_MEDIA_QOS };
+    mediaQosOwner = null;
+    removeLocalStorageKey(MEDIA_QOS_KEY);
     changed = true;
   }
   if (activeCursor && activeCursor.pluginId === pluginId) {

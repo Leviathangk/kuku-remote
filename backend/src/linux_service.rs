@@ -487,28 +487,26 @@ fn ensure_linux_prelogin_yield_keeper_with_initial(initial_yielded: bool) {
     if YIELD_KEEPER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("kuku-linux-yield-keeper".into())
-        .spawn(move || {
-            let mut yielded_on_conn = initial_yielded;
-            loop {
-                if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
-                    if !yielded_on_conn {
-                        if super::linux::helper_ipc::helper_yield_prelogin_host() {
-                            yielded_on_conn = true;
-                            crate::desktop_host::platform::invalidate_linux_capture_caches();
-                        }
-                    } else if !super::linux::helper_ipc::is_helper_connected_or_available() {
-                        yielded_on_conn = false;
-                        continue;
+    let _ = crate::thread_guard::spawn_guarded_once("kuku-linux-yield-keeper", move || {
+        let mut yielded_on_conn = initial_yielded;
+        loop {
+            if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
+                if !yielded_on_conn {
+                    if super::linux::helper_ipc::helper_yield_prelogin_host() {
+                        yielded_on_conn = true;
+                        crate::desktop_host::platform::invalidate_linux_capture_caches();
                     }
-                    std::thread::sleep(Duration::from_millis(2000));
-                } else {
+                } else if !super::linux::helper_ipc::is_helper_connected_or_available() {
                     yielded_on_conn = false;
-                    std::thread::sleep(Duration::from_millis(1500));
+                    continue;
                 }
+                std::thread::sleep(Duration::from_millis(2000));
+            } else {
+                yielded_on_conn = false;
+                std::thread::sleep(Duration::from_millis(1500));
             }
-        });
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -552,7 +550,7 @@ fn clear_system_dir_cloud_session_direct(sys_dir: &Path) -> bool {
     }
     let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
     let acc_path = sys_dir.join("account.json");
-    let ok = fs::write(&acc_path, b"{\"signed_in\":false}").is_ok();
+    let ok = kuku_remote::atomic_write_bytes(&acc_path, b"{\"signed_in\":false}").is_ok();
     if ok {
         let _ = fs::set_permissions(&acc_path, fs::Permissions::from_mode(0o600));
     }
@@ -604,7 +602,7 @@ fn ensure_prelogin_host_security_flags(dir: &Path) {
         obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&sec_json)
-        && fs::write(&sec_path, serialized).is_ok()
+        && kuku_remote::atomic_write_string(&sec_path, &serialized).is_ok()
     {
         let _ = fs::set_permissions(&sec_path, fs::Permissions::from_mode(0o600));
     }

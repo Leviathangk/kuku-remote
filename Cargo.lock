@@ -176,7 +176,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -3179,7 +3178,7 @@ dependencies = [
 [[package]]
 name = "kuku-apk"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-apk.git?branch=main#eaf91eeb7bf71a04784ba81ae07b47fcabc1c82d"
+source = "git+https://github.com/kukuvm/kuku-apk.git?branch=main#8cdf784aecf519f287bf78647bc8a0f01c47fe25"
 dependencies = [
  "flate2",
  "serde",
@@ -3204,7 +3203,7 @@ dependencies = [
 [[package]]
 name = "kuku-core"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-core.git?branch=main#4fff5d870efa107d00a8a2f5c189ec1eb25f5f7c"
+source = "git+https://github.com/kukuvm/kuku-core.git?branch=main#966ff7f6b2c7afacd76b865bfb27905a259cc1aa"
 dependencies = [
  "serde",
  "serde_json",
@@ -3216,7 +3215,7 @@ dependencies = [
 [[package]]
 name = "kuku-gfx"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-gfx.git?branch=main#13d39836ca24a6231885aca2e369c39985ac1e62"
+source = "git+https://github.com/kukuvm/kuku-gfx.git?branch=main#6eb78c635953cbc0cbab584f87ca154256583282"
 dependencies = [
  "lz4_flex",
 ]
@@ -3224,7 +3223,7 @@ dependencies = [
 [[package]]
 name = "kuku-proto"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#931b504ebe67923ba63154bf5999ba2e5e16b48c"
+source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#4771aae01878a23cc8df9371f3eaa065eba6222a"
 dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",
@@ -6555,7 +6554,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

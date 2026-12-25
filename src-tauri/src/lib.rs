@@ -631,10 +631,7 @@ impl StageWindowBoundsStore {
             return;
         };
         let target = data_dir.join(STAGE_WINDOW_BOUNDS_FILE);
-        let tmp = data_dir.join(format!("{STAGE_WINDOW_BOUNDS_FILE}.tmp"));
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &target);
-        }
+        let _ = kuku_remote::atomic_write_string(&target, &json);
     }
 
     fn evict_lru_if_needed(&mut self) {
@@ -2980,9 +2977,15 @@ fn run_gui_app() {
                         "packages": cli_pkgs,
                     });
                     if let Ok(bytes) = serde_json::to_vec(&payload) {
-                        let _ = fs::write(boot_data_dir.join("wake_args.json"), bytes);
+                        let _ = kuku_remote::atomic_write_bytes(
+                            &boot_data_dir.join("wake_args.json"),
+                            &bytes,
+                        );
                     }
-                    let _ = fs::write(boot_data_dir.join("wake.signal"), b"wake");
+                    let _ = kuku_remote::atomic_write_bytes(
+                        &boot_data_dir.join("wake.signal"),
+                        b"wake",
+                    );
                 }
                 return;
             }
@@ -3697,11 +3700,29 @@ fn run_gui_app() {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let mut last_seen_clip_seq = desktop_host::poll_clipboard_seq_probe();
-                desktop_host::tick_clipboard_timestamp_watcher();
+                if last_seen_clip_seq != 0 {
+                    let _ = desktop_host::observe_clipboard_seq(last_seen_clip_seq);
+                }
                 let clip_watcher_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let has_active_session = clip_watcher_app
+                            .try_state::<RemoteAppState>()
+                            .map(|st| {
+                                let has_client = st
+                                    .clients
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| g.values().any(|c| c.is_connected()));
+                                #[cfg(feature = "role-agent")]
+                                let has_controller = st.agent_backend.has_active_controller_sessions();
+                                #[cfg(not(feature = "role-agent"))]
+                                let has_controller = false;
+                                has_client || has_controller
+                            })
+                            .unwrap_or(false);
+                        let sleep_ms = if has_active_session { 250 } else { 2_500 };
+                        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         tick_local_clipboard_change_watcher(
                             &clip_watcher_app,
                             &mut last_seen_clip_seq,
@@ -3780,6 +3801,11 @@ fn run_gui_app() {
                                 desktop_tray::show_main_window(&watcher_app, None);
                             }
                         }
+                    }
+                    if tick.is_multiple_of(15)
+                        && let Some(st) = watcher_app.try_state::<RemoteAppState>()
+                    {
+                        st.sweep_expired_transient_maps();
                     }
                     if tick.is_multiple_of(4) {
                         #[cfg(target_os = "macos")]
@@ -4342,11 +4368,13 @@ fn probe_linux_gtk_display_ready() -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn tick_local_clipboard_change_watcher(app: &AppHandle, last_seen_seq: &mut u64) {
-    desktop_host::tick_clipboard_timestamp_watcher();
+    let seq = desktop_host::poll_clipboard_seq_probe();
+    if seq != 0 {
+        let _ = desktop_host::observe_clipboard_seq(seq);
+    }
     if commands::is_remote_clipboard_write_in_flight() {
         return;
     }
-    let seq = desktop_host::poll_clipboard_seq_probe();
     if seq != 0 && seq != *last_seen_seq {
         *last_seen_seq = seq;
         if !commands::is_last_remote_clipboard_write_seq(seq) {

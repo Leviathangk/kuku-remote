@@ -1311,6 +1311,7 @@
     "winEncoderSavedToast": "エンコーダー設定を保存しました（次のフレームから反映）",
     "hybridGfxLabsSectionTitle": "実験的機能 (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFXから従来映像エンコードへ戻しました ({reason})",
+    "degradedP2pSwitchedRelayToast": "P2P遅延の悪化を検出しました — 自動的にリレーへ切り替えました",
     "telemGfxMode": "GFXモード",
     "telemSharpCoverage": "鮮明カバレッジ",
     "telemTilePerf": "タイル帯域 / 復号",
@@ -3714,7 +3715,18 @@
     "dismissOnlyBtn": "了解（送信しない）",
     "sendFeedbackBtn": "フィードバック送信",
     "submittingBtn": "送信中…",
-    "feedbackSubmittedToast": "報告を送信しました（チケット {id}）"
+    "feedbackSubmittedToast": "報告を送信しました（チケット {id}）",
+    "historyBtn": "過去のバージョン",
+    "historyTitle": "過去のバージョンと手動ロールバック",
+    "historyDesc": "フルのネイティブ更新ではローカルのホットロールバック用スナップショットは保持されません。以下から過去の公式バージョンを手動でダウンロードして再インストールできます。",
+    "historyAndroidHint": "Android では旧バージョンの APK をインストールする前に現在のバージョンをアンインストールする必要があります。クラウドアカウントと紐付け済みデバイスは維持されますが、端末ローカルの設定と権限はリセットされます。",
+    "historySkipTip": "ダウングレード後は、更新通知で「このバージョンをスキップ」をクリックして問題のある版への自動更新を防いでください。",
+    "historyPlatformLabel": "対象プラットフォーム：{platform}",
+    "historyLoading": "過去のバージョンを読み込んでいます…",
+    "historyEmpty": "現在、より古いバージョンは見つかりませんでした。GitHub Releases ですべてのバージョンを確認できます。",
+    "historyCdnBtn": "CDN ダウンロード",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "すべての GitHub リリース"
   },
   "oauthBind": {
     "cardTitle": "連携アカウント",

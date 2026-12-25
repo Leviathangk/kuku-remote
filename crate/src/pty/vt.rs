@@ -170,6 +170,16 @@ impl VtScreenBuffer {
         self.in_alt_screen
     }
 
+    /// Lowers the retained scrollback cap (e.g. `500` lines for exited tombstones) and frees excess memory.
+    pub fn cap_scrollback(&mut self, max_lines: usize) {
+        self.scrollback_limit = max_lines;
+        if self.scrollback.len() > max_lines {
+            let drop_n = self.scrollback.len() - max_lines;
+            self.scrollback.drain(..drop_n);
+        }
+        self.scrollback.shrink_to_fit();
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let new_c = cols.clamp(10, 500);
         let new_r = rows.clamp(4, 240);
@@ -1015,44 +1025,136 @@ impl VtScreenBuffer {
     }
 }
 
+fn push_sgr_param(buf: &mut Vec<u8>, first: &mut bool, param: &str) {
+    if *first {
+        *first = false;
+    } else {
+        buf.push(b';');
+    }
+    buf.extend_from_slice(param.as_bytes());
+}
+
+fn push_sgr_color(buf: &mut Vec<u8>, first: &mut bool, is_fg: bool, color: VtColor) {
+    use std::io::Write;
+    let base = if is_fg { 30 } else { 40 };
+    let hi_base = if is_fg { 90 } else { 100 };
+    let ext = if is_fg { 38 } else { 48 };
+    if *first {
+        *first = false;
+    } else {
+        buf.push(b';');
+    }
+    match color {
+        VtColor::Default => {
+            let _ = write!(buf, "{}", if is_fg { 39 } else { 49 });
+        }
+        VtColor::Indexed(idx @ 0..=7) => {
+            let _ = write!(buf, "{}", base + idx);
+        }
+        VtColor::Indexed(idx @ 8..=15) => {
+            let _ = write!(buf, "{}", hi_base + idx - 8);
+        }
+        VtColor::Indexed(idx) => {
+            let _ = write!(buf, "{ext};5;{idx}");
+        }
+        VtColor::Rgb(r, g, b) => {
+            let _ = write!(buf, "{ext};2;{r};{g};{b}");
+        }
+    }
+}
+
 fn emit_style_diff(prev: &VtStyle, next: &VtStyle, out: &mut Vec<u8>) {
+    if prev == next {
+        return;
+    }
     if *next == VtStyle::default() {
         out.extend_from_slice(b"\x1b[0m");
         return;
     }
-    let mut codes = String::from("\x1b[0");
-    let _ = prev;
+
+    // Build delta SGR against `prev` (only changed attributes/colors).
+    let mut delta = Vec::with_capacity(32);
+    delta.extend_from_slice(b"\x1b[");
+    let mut first = true;
+
+    let turned_off = prev.flags & !next.flags;
+    let turned_on = next.flags & !prev.flags;
+    if (turned_off & (STYLE_BOLD | STYLE_DIM)) != 0 {
+        push_sgr_param(&mut delta, &mut first, "22");
+        if (next.flags & STYLE_BOLD) != 0 {
+            push_sgr_param(&mut delta, &mut first, "1");
+        }
+        if (next.flags & STYLE_DIM) != 0 {
+            push_sgr_param(&mut delta, &mut first, "2");
+        }
+    } else {
+        if (turned_on & STYLE_BOLD) != 0 {
+            push_sgr_param(&mut delta, &mut first, "1");
+        }
+        if (turned_on & STYLE_DIM) != 0 {
+            push_sgr_param(&mut delta, &mut first, "2");
+        }
+    }
+    if (turned_off & STYLE_ITALIC) != 0 {
+        push_sgr_param(&mut delta, &mut first, "23");
+    } else if (turned_on & STYLE_ITALIC) != 0 {
+        push_sgr_param(&mut delta, &mut first, "3");
+    }
+    if (turned_off & STYLE_UNDERLINE) != 0 {
+        push_sgr_param(&mut delta, &mut first, "24");
+    } else if (turned_on & STYLE_UNDERLINE) != 0 {
+        push_sgr_param(&mut delta, &mut first, "4");
+    }
+    if (turned_off & STYLE_INVERSE) != 0 {
+        push_sgr_param(&mut delta, &mut first, "27");
+    } else if (turned_on & STYLE_INVERSE) != 0 {
+        push_sgr_param(&mut delta, &mut first, "7");
+    }
+    if prev.fg != next.fg {
+        push_sgr_color(&mut delta, &mut first, true, next.fg);
+    }
+    if prev.bg != next.bg {
+        push_sgr_color(&mut delta, &mut first, false, next.bg);
+    }
+    delta.push(b'm');
+
+    // Build full reset `\x1b[0;...m` only if `prev` wasn't default, and pick the shorter wire form.
+    if *prev == VtStyle::default() {
+        out.extend_from_slice(&delta);
+        return;
+    }
+
+    let mut full = Vec::with_capacity(32);
+    full.extend_from_slice(b"\x1b[0");
+    let mut ff = false;
     if (next.flags & STYLE_BOLD) != 0 {
-        codes.push_str(";1");
+        push_sgr_param(&mut full, &mut ff, "1");
     }
     if (next.flags & STYLE_DIM) != 0 {
-        codes.push_str(";2");
+        push_sgr_param(&mut full, &mut ff, "2");
     }
     if (next.flags & STYLE_ITALIC) != 0 {
-        codes.push_str(";3");
+        push_sgr_param(&mut full, &mut ff, "3");
     }
     if (next.flags & STYLE_UNDERLINE) != 0 {
-        codes.push_str(";4");
+        push_sgr_param(&mut full, &mut ff, "4");
     }
     if (next.flags & STYLE_INVERSE) != 0 {
-        codes.push_str(";7");
+        push_sgr_param(&mut full, &mut ff, "7");
     }
-    match next.fg {
-        VtColor::Default => {}
-        VtColor::Indexed(idx @ 0..=7) => codes.push_str(&format!(";{}", 30 + idx)),
-        VtColor::Indexed(idx @ 8..=15) => codes.push_str(&format!(";{}", 90 + idx - 8)),
-        VtColor::Indexed(idx) => codes.push_str(&format!(";38;5;{idx}")),
-        VtColor::Rgb(r, g, b) => codes.push_str(&format!(";38;2;{r};{g};{b}")),
+    if next.fg != VtColor::Default {
+        push_sgr_color(&mut full, &mut ff, true, next.fg);
     }
-    match next.bg {
-        VtColor::Default => {}
-        VtColor::Indexed(idx @ 0..=7) => codes.push_str(&format!(";{}", 40 + idx)),
-        VtColor::Indexed(idx @ 8..=15) => codes.push_str(&format!(";{}", 100 + idx - 8)),
-        VtColor::Indexed(idx) => codes.push_str(&format!(";48;5;{idx}")),
-        VtColor::Rgb(r, g, b) => codes.push_str(&format!(";48;2;{r};{g};{b}")),
+    if next.bg != VtColor::Default {
+        push_sgr_color(&mut full, &mut ff, false, next.bg);
     }
-    codes.push('m');
-    out.extend_from_slice(codes.as_bytes());
+    full.push(b'm');
+
+    if delta.len() <= full.len() {
+        out.extend_from_slice(&delta);
+    } else {
+        out.extend_from_slice(&full);
+    }
 }
 
 /// Fast East-Asian Wide / Fullwidth & Emoji cell width classifier (`0`, `1`, or `2`).
@@ -1125,5 +1227,50 @@ mod tests {
         vt.feed(b"\x1b[?1049l");
         assert!(!vt.is_alt_screen());
         assert!(vt.render_plain_text(0).contains("远程终端 OK"));
+    }
+
+    #[test]
+    fn delta_sgr_emits_minimal_codes_and_preserves_roundtrip_styles() {
+        let fg_rgb = VtColor::Rgb(200, 120, 40);
+        let bg_rgb = VtColor::Rgb(16, 24, 32);
+        let s1 = VtStyle {
+            fg: fg_rgb,
+            bg: bg_rgb,
+            flags: STYLE_BOLD | STYLE_ITALIC,
+        };
+        let s2 = VtStyle {
+            fg: fg_rgb,
+            bg: bg_rgb,
+            flags: STYLE_BOLD | STYLE_UNDERLINE,
+        };
+        let mut diff = Vec::new();
+        emit_style_diff(&s1, &s2, &mut diff);
+        let diff_str = String::from_utf8(diff).unwrap();
+        assert_eq!(diff_str, "\x1b[23;4m", "delta-SGR must not emit full reset or unchanged RGB colors");
+
+        // Clearing bold while keeping dim must emit 22;2 so dim survives.
+        let s3 = VtStyle {
+            fg: fg_rgb,
+            bg: bg_rgb,
+            flags: STYLE_BOLD | STYLE_DIM,
+        };
+        let s4 = VtStyle {
+            fg: fg_rgb,
+            bg: bg_rgb,
+            flags: STYLE_DIM,
+        };
+        let mut diff_bd = Vec::new();
+        emit_style_diff(&s3, &s4, &mut diff_bd);
+        assert_eq!(String::from_utf8(diff_bd).unwrap(), "\x1b[22;2m");
+
+        // Full round-trip visual cell parity across style transitions.
+        let mut vt = VtScreenBuffer::new(30, 6);
+        vt.feed(
+            b"\x1b[1;3;38;2;200;120;40;48;2;16;24;32mAB\x1b[23;4mCD\x1b[22;2mEF\x1b[39mGH\x1b[0mIJ",
+        );
+        let snap = vt.serialize_ansi_snapshot();
+        let mut rt = VtScreenBuffer::new(30, 6);
+        rt.feed(&snap);
+        assert_eq!(rt.active_grid()[0], vt.active_grid()[0]);
     }
 }

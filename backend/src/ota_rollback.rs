@@ -242,11 +242,8 @@ fn load_state_unlocked(root: &Path) -> OtaRollbackState {
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn save_state_unlocked(root: &Path, st: &OtaRollbackState) -> Result<(), String> {
-    fs::create_dir_all(root).map_err(|e| format!("failed creating ota_rollback dir: {e}"))?;
     let json = serde_json::to_vec_pretty(st).map_err(|e| e.to_string())?;
-    let tmp = root.join("state.json.tmp");
-    fs::write(&tmp, &json).map_err(|e| format!("failed writing ota_rollback state: {e}"))?;
-    fs::rename(&tmp, root.join(STATE_FILE_NAME))
+    kuku_remote::atomic_write_bytes(&root.join(STATE_FILE_NAME), &json)
         .map_err(|e| format!("failed committing ota_rollback state: {e}"))
 }
 
@@ -276,13 +273,9 @@ fn push_suppressed_locked(st: &mut OtaRollbackState, version: &str, reason: &str
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating dir: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(val).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| format!("failed writing tmp json: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("failed committing json: {e}"))
+    kuku_remote::atomic_write_bytes(path, &bytes)
+        .map_err(|e| format!("failed committing json: {e}"))
 }
 
 /// Captures a safe, strictly allowlisted snapshot of small non-credential UI preference JSON files.

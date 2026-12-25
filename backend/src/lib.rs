@@ -70,6 +70,7 @@ pub fn set_clipboard_file_sync_enabled(enabled: bool) {
 /// Registers the host application's Tokio runtime handle (Tauri async runtime or `cpui` runtime)
 /// so synchronous or main-thread callbacks in `kuku-remote-backend` can spawn async tasks safely.
 pub fn register_runtime_handle(handle: tokio::runtime::Handle) {
+    kuku_remote::register_runtime_handle(handle.clone());
     let _ = GLOBAL_BACKEND_RT_HANDLE.set(handle);
 }
 
@@ -1245,6 +1246,68 @@ impl RemoteAppState {
         if let Ok(mut map) = self.handoff_grace.lock() {
             map.clear();
         }
+    }
+
+    /// Periodic 7×24h hygiene pass evicting expired transient entries, disconnecting stale
+    /// handoff clients, pruning uncontended connect locks, and capping backoff/cache maps.
+    pub fn sweep_expired_transient_maps(&self) {
+        let now_ms = now_epoch_ms();
+        let now_inst = std::time::Instant::now();
+
+        let mut evicted_clients: Vec<Arc<KrpRemoteClient>> = Vec::new();
+        if let Ok(mut map) = self.handoff_grace.lock() {
+            map.retain(|_, entry| {
+                if entry.expires_at_ms > now_ms {
+                    true
+                } else {
+                    if let Some(prev) = entry.prev_client.take() {
+                        evicted_clients.push(prev);
+                    }
+                    false
+                }
+            });
+        }
+        for prev in evicted_clients {
+            prev.disconnect();
+        }
+
+        if let Ok(mut locks) = self.connect_locks.lock() {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+
+        if let Ok(mut backoff) = self.silent_upgrade_backoff.lock() {
+            let max_age = std::time::Duration::from_secs(30 * 60);
+            backoff.retain(|_, st| {
+                let last_touch = st
+                    .last_udp_rebind_at
+                    .map(|t| t.max(st.next_allowed_at))
+                    .unwrap_or(st.next_allowed_at);
+                now_inst.saturating_duration_since(last_touch) < max_age
+                    || st.next_allowed_at > now_inst
+            });
+            const MAX_BACKOFF_ENTRIES: usize = 256;
+            if backoff.len() > MAX_BACKOFF_ENTRIES {
+                let mut by_age: Vec<(String, std::time::Instant)> = backoff
+                    .iter()
+                    .map(|(k, st)| (k.clone(), st.last_udp_rebind_at.unwrap_or(st.next_allowed_at)))
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let drop_n = backoff.len() - MAX_BACKOFF_ENTRIES;
+                for (k, _) in by_age.into_iter().take(drop_n) {
+                    backoff.remove(&k);
+                }
+            }
+        }
+
+        if let Ok(mut kicked) = self.recently_kicked_hosts.lock() {
+            kicked.retain(|_, (ts, _)| now_inst.saturating_duration_since(*ts).as_millis() < 6_000);
+        }
+
+        if let Ok(mut staged) = self.pending_auth_sealed_pins.lock() {
+            staged.retain(|_, (_, expires)| *expires > now_ms);
+        }
+
+        self.port_mapping.sweep_stale_caches();
     }
 
     pub fn record_recently_kicked_host(&self, host_id: &str, reason: &str) {

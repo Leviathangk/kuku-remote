@@ -67,8 +67,8 @@ pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, St
     fs::create_dir_all(&sys_dir)
         .map_err(|e| format!("unable to create SystemHost directory {}: {e}", sys_dir.display()))?;
     copy_host_profile_files(user_data_dir, &sys_dir);
-    let _ = fs::write(
-        sys_dir.join(SOURCE_USER_DIR_FILE),
+    let _ = kuku_remote::atomic_write_bytes(
+        &sys_dir.join(SOURCE_USER_DIR_FILE),
         user_data_dir.to_string_lossy().as_bytes(),
     );
 
@@ -83,7 +83,7 @@ pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, St
         obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&sec_json) {
-        let _ = fs::write(&sec_path, serialized);
+        let _ = kuku_remote::atomic_write_string(&sec_path, &serialized);
     }
     Ok(sys_dir)
 }
@@ -124,7 +124,7 @@ pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
         return;
     }
     let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
-    let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+    let _ = kuku_remote::atomic_write_bytes(&sys_dir.join("account.json"), b"{\"signed_in\":false}");
 }
 
 #[cfg(target_os = "windows")]
@@ -134,7 +134,7 @@ fn clear_system_host_cloud_session_as_system() {
         return;
     }
     let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
-    let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+    let _ = kuku_remote::atomic_write_bytes(&sys_dir.join("account.json"), b"{\"signed_in\":false}");
 }
 
 pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
@@ -167,7 +167,7 @@ pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
         let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
             // User signed out while service was running/idle; never resurrect stale SystemHost creds.
             let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
-            let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+            let _ = kuku_remote::atomic_write_bytes(&sys_dir.join("account.json"), b"{\"signed_in\":false}");
             return;
         };
         if user_sess.lease.user_id != sys_sess.lease.user_id {
@@ -541,7 +541,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
             "exe": exe,
         });
         if let Ok(bytes) = serde_json::to_vec(&stamp) {
-            let _ = fs::write(&stamp_path, bytes);
+            let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
         }
     }
 
@@ -1797,7 +1797,7 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
         "exe": target_norm,
     });
     if let Ok(bytes) = serde_json::to_vec(&stamp) {
-        let _ = fs::write(&stamp_path, bytes);
+        let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
     }
     let _ = fs::remove_file(&manifest_path);
 
@@ -1808,10 +1808,7 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
         at_ms: crate::ota_updater::now_epoch_ms(),
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&done) {
-        let tmp = handoff.join("ota_rollback_done.json.tmp");
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, handoff.join("ota_rollback_done.json"));
-        }
+        let _ = kuku_remote::atomic_write_bytes(&handoff.join("ota_rollback_done.json"), &bytes);
     }
 }
 
@@ -2638,11 +2635,8 @@ pub(crate) fn archive_windows_system_rollback_backup_and_stamp(
                     created_at_ms: crate::ota_updater::now_epoch_ms(),
                 };
                 if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
-                    let manifest_tmp = sys_rb_root.join("trusted_rollback_manifest.json.tmp");
                     let manifest_path = sys_rb_root.join("trusted_rollback_manifest.json");
-                    if fs::write(&manifest_tmp, bytes).is_ok() {
-                        let _ = fs::rename(&manifest_tmp, &manifest_path);
-                    }
+                    let _ = kuku_remote::atomic_write_bytes(&manifest_path, &bytes);
                 }
             }
         }
@@ -2653,7 +2647,7 @@ pub(crate) fn archive_windows_system_rollback_backup_and_stamp(
         "exe": target_norm,
     });
     if let Ok(bytes) = serde_json::to_vec(&stamp) {
-        let _ = fs::write(&stamp_path, bytes);
+        let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
     }
 }
 
@@ -4936,16 +4930,8 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
         desktop: sanitize_desktop_arg(desktop_name),
     };
     let ep_path = uac_bridge_endpoint_path();
-    let tmp_path = ep_path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(&ep) {
-        if fs::write(&tmp_path, &bytes).is_ok() {
-            if fs::rename(&tmp_path, &ep_path).is_err() {
-                let _ = fs::write(&ep_path, &bytes);
-                let _ = fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = fs::write(&ep_path, &bytes);
-        }
+        let _ = kuku_remote::atomic_write_bytes(&ep_path, &bytes);
     }
 
     let cap_mgr = Arc::new(Mutex::new(UacDesktopCaptureManager::new()));
@@ -5659,19 +5645,8 @@ fn spawn_privacy_bridge_server(console_sid: u32) {
         session_id: console_sid,
     };
     let ep_path = privacy_bridge_endpoint_path();
-    if let Some(parent) = ep_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp_path = ep_path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(&ep) {
-        if fs::write(&tmp_path, &bytes).is_ok() {
-            if fs::rename(&tmp_path, &ep_path).is_err() {
-                let _ = fs::write(&ep_path, &bytes);
-                let _ = fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = fs::write(&ep_path, &bytes);
-        }
+        let _ = kuku_remote::atomic_write_bytes(&ep_path, &bytes);
     }
 
     let _ = std::thread::Builder::new()

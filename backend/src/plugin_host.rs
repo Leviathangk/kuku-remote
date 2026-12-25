@@ -15,8 +15,8 @@ use kuku_proto::ext::{MAX_DIRECTORY_EXT_BYTES, is_valid_ext_schema};
 use kuku_remote::e2ee::{open_secret_at_rest, seal_secret_at_rest};
 use kuku_remote::plugin_pkg::{
     HOST_PLUGIN_API_VERSION, KpkManifest, PluginRevocationItem, SignedPluginRevocationList,
-    is_plugin_version_revoked, is_safe_archive_entry_path, scan_kpk_archive_bytes,
-    verify_revocation_list_signature,
+    is_plugin_version_revoked, is_safe_archive_entry_path, is_ssrf_blocked_domain,
+    permission_allows_https_host, scan_kpk_archive_bytes, verify_revocation_list_signature,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -621,7 +621,32 @@ pub fn install_verified_kpk_bytes(
     if are_plugins_hard_disabled_for_dir(data_dir) {
         return Err("plugins are hard-disabled in privileged service mode".to_owned());
     }
-    let audit = scan_kpk_archive_bytes(kpk_bytes, Some(authority_pubkey_hex));
+    // Pre-scan without signature first to enforce hard-pinned official root key.
+    let prescan = scan_kpk_archive_bytes(kpk_bytes, None);
+    if !prescan.passed {
+        let msgs: Vec<String> = prescan
+            .findings
+            .iter()
+            .map(|f| format!("[{}] {}", f.gate, f.message))
+            .collect();
+        return Err(format!("kpk verification failed: {}", msgs.join("; ")));
+    }
+    let pre_manifest = prescan
+        .manifest
+        .ok_or_else(|| "kpk verification missing manifest".to_owned())?;
+    let effective_pubkey = if pre_manifest.trust_tier == "official"
+        || pre_manifest.id.starts_with("kuku.")
+    {
+        kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX
+    } else if pre_manifest.trust_tier == "local_dev" || pre_manifest.trust_tier == "verified" {
+        authority_pubkey_hex
+    } else {
+        return Err(format!(
+            "unsupported trust_tier '{}'",
+            pre_manifest.trust_tier
+        ));
+    };
+    let audit = scan_kpk_archive_bytes(kpk_bytes, Some(effective_pubkey));
     if !audit.passed {
         let msgs: Vec<String> = audit
             .findings
@@ -705,21 +730,21 @@ pub fn install_verified_kpk_bytes(
 /// Includes explicit per-plugin scheme sources so subresources (`./styles.css`, `./app.js`)
 /// load inside opaque-origin `<iframe sandbox="allow-scripts">` where `'self'` is `"null"`.
 pub fn build_plugin_csp_header(declared_domains: &[String]) -> String {
-    build_scoped_plugin_csp_header("", declared_domains)
+    build_scoped_plugin_csp_header("", declared_domains, &[])
 }
 
-pub fn build_scoped_plugin_csp_header(plugin_id: &str, declared_domains: &[String]) -> String {
-    let connect_src = if declared_domains.is_empty() {
+pub fn build_scoped_plugin_csp_header(
+    plugin_id: &str,
+    declared_domains: &[String],
+    permissions: &[String],
+) -> String {
+    let connect_src = if declared_domains.is_empty() || permissions.is_empty() {
         "'none'".to_owned()
     } else {
         let mut allowed = Vec::new();
         for raw in declared_domains {
             let host = raw.trim().to_ascii_lowercase();
-            if host.is_empty()
-                || !host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-            {
+            if is_ssrf_blocked_domain(&host) || !permission_allows_https_host(&host, permissions) {
                 continue;
             }
             allowed.push(format!("https://{host}"));
@@ -891,10 +916,10 @@ fn resolve_kukuplugin_asset_inner(
     let pkg_dir = plugins_root(data_dir)
         .join(PLUGINS_PACKAGES_SUBDIR)
         .join(format!("{plugin_id}@{}", entry.version));
-    let manifest_domains = fs::read_to_string(pkg_dir.join("manifest.json"))
+    let (manifest_domains, manifest_permissions) = fs::read_to_string(pkg_dir.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<KpkManifest>(&s).ok())
-        .map(|m| m.declared_domains)
+        .map(|m| (m.declared_domains, m.permissions))
         .unwrap_or_default();
 
     let file_path = pkg_dir.join(rel_path);
@@ -909,7 +934,11 @@ fn resolve_kukuplugin_asset_inner(
     PluginAssetHttpResponse {
         status: 200,
         content_type: guess_plugin_mime(rel_path),
-        csp: Some(build_scoped_plugin_csp_header(&plugin_id, &manifest_domains)),
+        csp: Some(build_scoped_plugin_csp_header(
+            &plugin_id,
+            &manifest_domains,
+            &manifest_permissions,
+        )),
         body: bytes,
     }
 }
@@ -1179,7 +1208,7 @@ mod tests {
             "supported_platforms": ["windows", "macos", "linux"],
             "category": "ops",
             "license": "AGPL-3.0-only",
-            "permissions": ["storage.local", "ui.settings"],
+            "permissions": ["storage.local", "ui.settings", "net.https:cdn.example.com"],
             "declared_domains": ["cdn.example.com"],
             "slots": [],
             "settings_schema": [],
@@ -1222,7 +1251,11 @@ mod tests {
         assert_eq!(snap_manifest.version, "1.0.0");
         assert_eq!(
             snap_manifest.permissions,
-            vec!["storage.local".to_owned(), "ui.settings".to_owned()]
+            vec![
+                "storage.local".to_owned(),
+                "ui.settings".to_owned(),
+                "net.https:cdn.example.com".to_owned(),
+            ]
         );
 
         let resp = resolve_kukuplugin_asset(&dir, "GET", "dev.alice.widget", "/ui/index.js");
@@ -1243,6 +1276,80 @@ mod tests {
         assert_eq!(
             resolve_kukuplugin_asset(&dir, "GET", "dev.alice.widget", "/../secret").status,
             403
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn official_plugin_pins_ota_authority_and_csp_requires_net_https_permission() {
+        let dir = tmp_dir("pinning");
+        let attacker_sk = SigningKey::from_bytes(&[42u8; 32]);
+        let attacker_pk = kuku_proto::hex_encode(attacker_sk.verifying_key().as_bytes());
+        let official_manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "kuku.terminal",
+            "version": "1.0.0",
+            "publisher": "kuku",
+            "trust_tier": "official",
+            "runtime_tier": 2,
+            "topology": "controller_only",
+            "min_app_semver": "0.1.9",
+            "host_plugin_api": 1,
+            "supported_platforms": ["macos", "windows", "linux"],
+            "category": "ops",
+            "license": "MIT",
+            "permissions": ["storage.local"],
+            "declared_domains": [],
+            "slots": [],
+            "settings_schema": [],
+            "display_name": { "en": "Terminal" },
+            "description": { "en": "Terminal" },
+            "guide": {
+                "summary": { "en": "Guide." },
+                "sections": [{ "id": "start", "title": { "en": "Start" }, "body": { "en": "Run." } }]
+            },
+            "changelog": [{
+                "version": "1.0.0",
+                "date": "2026-12-24",
+                "changes": [{ "type": "feat", "text": { "en": "Init." } }]
+            }],
+            "search_keywords": ["term"]
+        })
+        .to_string();
+        let cs = build_checksums_sha256_text(&[("manifest.json", official_manifest.as_bytes())]);
+        let sig = kuku_proto::hex_encode(&attacker_sk.sign(cs.as_bytes()).to_bytes());
+        let zip = build_deterministic_zip_bytes(&[
+            ("manifest.json", official_manifest.as_bytes()),
+            ("CHECKSUMS.sha256", cs.as_bytes()),
+            ("SIGNATURE.ed25519", sig.as_bytes()),
+        ]);
+
+        if is_dynamic_plugins_allowed() {
+            // Even when caller passes attacker's valid pubkey, official packages MUST pin OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX.
+            assert!(install_verified_kpk_bytes(&dir, &zip, &attacker_pk, true).is_err());
+        }
+
+        // CSP must stay 'none' if declared_domains lacks matching net.https:<domain> permission or is SSRF-blocked.
+        let csp_no_perm =
+            build_scoped_plugin_csp_header("dev.alice.w", &["api.example.com".to_owned()], &[]);
+        assert!(csp_no_perm.contains("connect-src 'none'"), "got {csp_no_perm}");
+
+        let csp_ssrf = build_scoped_plugin_csp_header(
+            "dev.alice.w",
+            &["127.0.0.1".to_owned(), "localhost".to_owned(), "foo.local".to_owned()],
+            &["net.https:127.0.0.1".to_owned(), "net.https:localhost".to_owned()],
+        );
+        assert!(csp_ssrf.contains("connect-src 'none'"), "got {csp_ssrf}");
+
+        let csp_ok = build_scoped_plugin_csp_header(
+            "dev.alice.w",
+            &["api.example.com".to_owned()],
+            &["net.https:*.example.com".to_owned()],
+        );
+        assert!(
+            csp_ok.contains("connect-src https://api.example.com wss://api.example.com"),
+            "got {csp_ok}"
         );
 
         let _ = fs::remove_dir_all(&dir);

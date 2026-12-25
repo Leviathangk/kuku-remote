@@ -222,8 +222,18 @@ pub use vault::{
 };
 pub use ws::{apply_tcp_notsent_lowat, base64_decode, base64_encode, rustls_http_client_config};
 
-/// Spawns `fut` onto the active Tokio runtime when present, or onto a dedicated background runtime
-/// thread so callers outside a Tokio context (e.g. AppKit main thread in Tauri `setup`) never panic.
+static GLOBAL_CORE_RT_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> =
+    std::sync::OnceLock::new();
+
+/// Registers the host application's Tokio runtime handle so detached tasks spawned inside
+/// `kuku-remote` reuse the shared runtime instead of creating extra OS threads.
+pub fn register_runtime_handle(handle: tokio::runtime::Handle) {
+    let _ = GLOBAL_CORE_RT_HANDLE.set(handle);
+}
+
+/// Spawns `fut` onto the active Tokio runtime when present, or onto the registered host runtime
+/// handle, falling back to a single shared 2-worker background runtime so callers outside a Tokio
+/// context (e.g. AppKit main thread in Tauri `setup`) never panic or spawn one runtime per call.
 pub(crate) fn spawn_detached<F>(thread_name: &'static str, fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -232,17 +242,24 @@ where
         handle.spawn(fut);
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name(thread_name.to_owned())
-        .spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-            {
-                rt.block_on(fut);
-            }
-        });
+    if let Some(handle) = GLOBAL_CORE_RT_HANDLE.get() {
+        handle.spawn(fut);
+        return;
+    }
+    static FALLBACK_DETACHED_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let _ = thread_name;
+    let rt_opt = FALLBACK_DETACHED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("kuku-core-bg")
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(rt) = rt_opt.as_ref() {
+        drop(rt.spawn(fut));
+    }
 }
 
 /// Spawns `fut` onto a shared dedicated multi-thread Tokio runtime isolated from the caller's

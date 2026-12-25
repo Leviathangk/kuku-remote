@@ -39,7 +39,8 @@ function resolvePluginSourceRoot(rootDir: string): string | null {
 }
 
 function readProfileBundledPluginIds(rootDir: string, profile: string, srcRoot: string): string[] {
-  const effectiveProfile = profile === "store" ? "store" : "offline-full";
+  const effectiveProfile =
+    profile === "store" || profile === "offline-full" ? profile : "minimal";
   const profileCandidates = [
     path.resolve(rootDir, "..", "kuku-plugins", "profiles", `${effectiveProfile}.json`),
     path.join(rootDir, ".kuku-plugins-cache", "repo", "profiles", `${effectiveProfile}.json`),
@@ -72,6 +73,9 @@ function readProfileBundledPluginIds(rootDir: string, profile: string, srcRoot: 
     } catch {
       // Fallback below.
     }
+  }
+  if (effectiveProfile === "minimal") {
+    return [];
   }
   if (fs.existsSync(srcRoot)) {
     return fs

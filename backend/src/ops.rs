@@ -1468,7 +1468,20 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
         && !kuku_remote::portable::is_read_only_portable()
         && let Ok(bytes) = serde_json::to_vec(&nodes)
     {
-        let _ = std::fs::write(state.data_dir.join("mesh_peers_cache.json"), bytes);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_MESH_PEERS_HASH: AtomicU64 = AtomicU64::new(0);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let tag = h.max(1);
+        let target = state.data_dir.join("mesh_peers_cache.json");
+        if (LAST_MESH_PEERS_HASH.load(Ordering::Acquire) != tag || !target.exists())
+            && kuku_remote::atomic_write_bytes(&target, &bytes).is_ok()
+        {
+            LAST_MESH_PEERS_HASH.store(tag, Ordering::Release);
+        }
     }
     Ok(nodes)
 }
@@ -2348,10 +2361,11 @@ pub async fn probe_saved_custom_endpoints_tcp(
             }
         }
     }
-    // Also TCP-probe overlay mesh addresses (e.g. Tailscale 100.64.0.0/10) for cached/cloud nodes
-    // that haven't been saved as bookmarks, because cross-LAN Tailscale cold handshakes often drop
-    // initial UDP discovery probes while TCP SYN retries succeed reliably (#71).
-    if allow_overlay && candidates.len() < MAX_CUSTOM_TCP_PROBES {
+    // Also TCP-probe overlay mesh addresses (e.g. Tailscale 100.64.0.0/10) and local physical-LAN
+    // addresses for cached/cloud nodes that haven't been saved as bookmarks, so same-LAN devices
+    // flip to `online` over verified TCP `:17582` (`X-KuKu-Host-Proof` + E2EE handshake) even when
+    // Cloud `/v1/signal` and UDP `17583` broadcast discovery are unavailable (`#71`, `fb_b81b1190`).
+    if candidates.len() < MAX_CUSTOM_TCP_PROBES {
         #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
         let mut cloud_nodes = load_cached_mesh_peers(state);
         #[cfg(feature = "cloud")]
@@ -2367,9 +2381,9 @@ pub async fn probe_saved_custom_endpoints_tcp(
                 }
             }
         }
-        let mut added_overlay = 0usize;
+        let mut added_mesh_lan = 0usize;
         for node in cloud_nodes {
-            if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+            if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_mesh_lan >= 16 {
                 break;
             }
             let hid = node.device_id.trim();
@@ -2380,14 +2394,21 @@ pub async fn probe_saved_custom_endpoints_tcp(
                 continue;
             }
             for raw in &node.lan_addrs {
-                if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+                if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_mesh_lan >= 16 {
                     break;
                 }
-                if !kuku_remote::is_overlay_peer_desc(raw) {
+                let is_overlay = kuku_remote::is_overlay_peer_desc(raw);
+                let allowed_mesh_or_lan = (allow_overlay && is_overlay)
+                    || (!is_overlay
+                        && kuku_remote::discovery::is_endpoint_on_local_lan(raw, false));
+                if !allowed_mesh_or_lan {
                     continue;
                 }
                 if let Some((addr, port)) =
                     normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
+                    && !addr
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|sa| kuku_remote::ws::is_fake_tun_ipv4(sa.ip()))
                     && seen_pairs.insert((hid.to_owned(), addr.clone()))
                 {
                     candidates.push((
@@ -2397,7 +2418,7 @@ pub async fn probe_saved_custom_endpoints_tcp(
                         addr,
                         port,
                     ));
-                    added_overlay += 1;
+                    added_mesh_lan += 1;
                 }
             }
         }
@@ -8385,6 +8406,7 @@ pub fn set_network_proxy_settings(
         kuku_remote::vault::save_network_proxy_settings(&state.data_dir, &settings)?;
     }
     kuku_remote::system_proxy::set_user_proxy_override(settings.clone());
+    kuku_remote::ws::clear_tun_ws_route_preferences();
     kuku_remote::reset_network_transports();
     state.cloud.reconnect_now();
 

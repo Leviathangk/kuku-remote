@@ -21,8 +21,11 @@ import {
   HardwareH264StreamDecoder,
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
+  buildAvcCDecoderConfig,
   buildHvcCDecoderConfig,
   minHevcLevelIdcForResolution,
+  nextKeyframeRequestBackoffMs,
+  resolveAvcCodecLevelIdc,
   parseAv1SequenceHeaderCodec,
   pickAv1CodecForSize,
   pickVp9CodecForSize,
@@ -115,6 +118,10 @@ function stripEpb(nal: Uint8Array): Uint8Array {
 
 function buildTestSps(opts: {
   profileIdc: number;
+  levelIdc?: number;
+  widthMbsMinus1?: number;
+  heightMapUnitsMinus1?: number;
+  cropRight?: number;
   vuiPresent: 0 | 1;
   videoSignalPresent?: 0 | 1;
   colourDescPresent?: 0 | 1;
@@ -127,7 +134,7 @@ function buildTestSps(opts: {
   const w = new BitWriter();
   w.writeBits(opts.profileIdc, 8);
   w.writeBits(0, 8); // constraint flags
-  w.writeBits(31, 8); // level 3.1
+  w.writeBits(opts.levelIdc ?? 31, 8); // default level 3.1
   w.writeUe(0); // sps_id
   if (opts.profileIdc === 100) {
     w.writeUe(1); // chroma_format_idc = 4:2:0
@@ -141,11 +148,19 @@ function buildTestSps(opts: {
   w.writeUe(0); // log2_max_pic_order_cnt_lsb_minus4
   w.writeUe(2); // max_num_ref_frames
   w.writeBit(0); // gaps_in_frame_num_value_allowed_flag
-  w.writeUe(119); // 1920px
-  w.writeUe(67); // 1088px
+  w.writeUe(opts.widthMbsMinus1 ?? 119); // default 1920px
+  w.writeUe(opts.heightMapUnitsMinus1 ?? 67); // default 1088px
   w.writeBit(1); // frame_mbs_only_flag
   w.writeBit(1); // direct_8x8_inference_flag
-  w.writeBit(0); // frame_cropping_flag
+  if (opts.cropRight && opts.cropRight > 0) {
+    w.writeBit(1); // frame_cropping_flag
+    w.writeUe(0);
+    w.writeUe(opts.cropRight);
+    w.writeUe(0);
+    w.writeUe(0);
+  } else {
+    w.writeBit(0); // frame_cropping_flag
+  }
   w.writeBit(opts.vuiPresent);
   if (opts.vuiPresent === 1) {
     w.writeBit(0); // aspect_ratio_info_present_flag
@@ -435,9 +450,15 @@ function parseVuiColor(sps: Uint8Array): ParsedVuiColor {
   r.readBit();
   r.readUe();
   r.readUe();
+  const frameMbsOnly = r.readBit();
+  if (frameMbsOnly === 0) r.readBit();
   r.readBit();
-  r.readBit();
-  r.readBit();
+  if (r.readBit() === 1) {
+    r.readUe();
+    r.readUe();
+    r.readUe();
+    r.readUe();
+  }
 
   const vuiPresent = r.readBit();
   if (!vuiPresent) {
@@ -1162,9 +1183,9 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
   });
 
   it("keeps JS pending chunk backlog above Rust MAX_DOWNSTREAM_BURST_FRAMES (8)", () => {
-    assert.equal(resolveMaxPendingJsChunks(2), 12);
-    assert.equal(resolveMaxPendingJsChunks(1), 12);
-    assert.equal(resolveMaxPendingJsChunks(4), 14);
+    assert.equal(resolveMaxPendingJsChunks(2), 24);
+    assert.equal(resolveMaxPendingJsChunks(1), 24);
+    assert.equal(resolveMaxPendingJsChunks(4), 36);
     assert.ok(resolveMaxPendingJsChunks(2) > 8);
     assert.ok(resolveMaxPendingJsChunks(4) > 8);
   });
@@ -1221,6 +1242,54 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     dec.dispose();
   });
 
+  it("clears and restores AV1/VP9/HEVC alternative codecs across software <-> auto mode toggles", () => {
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.64002a",
+      () => {},
+      () => {},
+      () => {},
+      "prefer-hardware",
+      "hvc1.1.6.L150.B0",
+      undefined,
+      {
+        av1Codec: "av01.0.08M.08",
+        vp9Codec: "vp09.00.41.08",
+        decoderMode: "auto",
+      }
+    );
+    const internals = dec as unknown as {
+      decoderMode: string;
+      hardwareAcceleration: HardwareAcceleration;
+      av1FallbackCodec: string | null;
+      vp9FallbackCodec: string | null;
+      hevcFallbackCodec: string | null;
+      cachedHevcCodec: string | null;
+    };
+    assert.equal(internals.av1FallbackCodec, "av01.0.08M.08");
+    assert.equal(internals.vp9FallbackCodec, "vp09.00.41.08");
+    assert.equal(internals.hevcFallbackCodec, "hvc1.1.6.L150.B0");
+    assert.equal(internals.cachedHevcCodec, "hvc1.1.6.L150.B0");
+
+    dec.setDecoderMode("software", "prefer-hardware");
+    dec.setAlternativeCodecs(null, null, null);
+    assert.equal(internals.decoderMode, "software");
+    assert.equal(internals.hardwareAcceleration, "prefer-software");
+    assert.equal(internals.av1FallbackCodec, null);
+    assert.equal(internals.vp9FallbackCodec, null);
+    assert.equal(internals.hevcFallbackCodec, null);
+    assert.equal(internals.cachedHevcCodec, null);
+
+    dec.setDecoderMode("auto", "prefer-hardware");
+    dec.setAlternativeCodecs("av01.0.12M.08", "vp09.00.50.08", "hvc1.1.6.L120.B0");
+    assert.equal(internals.decoderMode, "auto");
+    assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+    assert.equal(internals.av1FallbackCodec, "av01.0.12M.08");
+    assert.equal(internals.vp9FallbackCodec, "vp09.00.50.08");
+    assert.equal(internals.hevcFallbackCodec, "hvc1.1.6.L120.B0");
+    assert.equal(internals.cachedHevcCodec, "hvc1.1.6.L120.B0");
+    dec.dispose();
+  });
+
   it("raises undersized HEVC general_level_idc to resolution floor in both codec and hvcC[12]", () => {
     assert.equal(minHevcLevelIdcForResolution(640, 360), 90);
     assert.equal(minHevcLevelIdcForResolution(1280, 720), 93);
@@ -1249,5 +1318,216 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     const untouched = buildHvcCDecoderConfig(vps, sps153, pps, undefined, 1080, 2400);
     assert.equal(untouched.codec, "hvc1.1.6.L153.B0");
     assert.equal(untouched.hvcC[12], 153);
+  });
+});
+
+describe("AVC level floor and keyframe backoff", () => {
+  it("raises bogus low AVC levels to the minimum required by size and fps", () => {
+    assert.equal(resolveAvcCodecLevelIdc(10, 1080, 2400, 60), 0x33);
+    assert.equal(resolveAvcCodecLevelIdc(0x2a, 1920, 1080, 60), 0x2a);
+    assert.equal(resolveAvcCodecLevelIdc(0x34, 1080, 2400, 60), 0x34);
+    assert.equal(resolveAvcCodecLevelIdc(10, 0, 0), 10);
+  });
+
+  it("backs off repeated keyframe requests and resets after a quiet gap", () => {
+    assert.equal(nextKeyframeRequestBackoffMs(250, 100), 500);
+    assert.equal(nextKeyframeRequestBackoffMs(1000, 100), 2000);
+    assert.equal(nextKeyframeRequestBackoffMs(2000, 100), 2000);
+    assert.equal(nextKeyframeRequestBackoffMs(2000, 5000), 250);
+  });
+
+  it("patches embedded High Profile SPS RBSP level_idc alongside avcC[3] and codec for 1080x2400", () => {
+    const pps = new Uint8Array([0x68, 0xce, 0x3c, 0x80]);
+
+    // (a) Bogus Level 1.0 (0x0a) High Profile SPS at 1080x2400 (68x150 MBs, cropRight=4 -> 1080px),
+    // tested BOTH without VUI and with existing zero-reorder VUI (exercising the early-return guard).
+    for (const vuiPresent of [0, 1] as const) {
+      const bogusSps = buildTestSps({
+        profileIdc: 100,
+        levelIdc: 0x0a,
+        widthMbsMinus1: 67,
+        heightMapUnitsMinus1: 149,
+        cropRight: 4,
+        vuiPresent,
+        maxNumReorderFrames: vuiPresent === 1 ? 0 : undefined,
+      });
+      assert.equal(bogusSps[3], 0x0a);
+
+      const built = buildAvcCDecoderConfig(bogusSps, pps, undefined, 1080, 2400);
+      assert.equal(built.codec, "avc1.640033");
+      assert.ok(built.avcC[3] >= 0x32, `expected avcC[3] >= 0x32, got 0x${built.avcC[3].toString(16)}`);
+      assert.equal(built.avcC[3], 0x33);
+
+      const spsLen = (built.avcC[6] << 8) | built.avcC[7];
+      const embeddedSps = built.avcC.subarray(8, 8 + spsLen);
+      assert.equal(embeddedSps[3], built.avcC[3]);
+      assert.ok(embeddedSps[3] >= 0x2a);
+      const parsedVui = parseVuiColor(embeddedSps);
+      assert.equal(parsedVui.vuiPresent, 1);
+      assert.equal(parsedVui.bitstreamRestriction, 1);
+      assert.equal(parsedVui.maxNumReorderFrames, 0);
+    }
+
+    // End-to-end through HardwareH264StreamDecoder.decodePacket at 1080x2400
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const configuredConfigs: Array<{ codec: string; description?: Uint8Array }> = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(cfg: { codec: string; description?: Uint8Array }): void {
+        this.state = "configured";
+        configuredConfigs.push({
+          codec: cfg.codec,
+          description: cfg.description ? new Uint8Array(cfg.description) : undefined,
+        });
+      }
+      public decode(): void {}
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const bogusSps = buildTestSps({
+        profileIdc: 100,
+        levelIdc: 0x0a,
+        widthMbsMinus1: 67,
+        heightMapUnitsMinus1: 149,
+        cropRight: 4,
+        vuiPresent: 1,
+        maxNumReorderFrames: 0,
+      });
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const nals = [bogusSps, pps, idr];
+      let bodyLen = 0;
+      for (const n of nals) bodyLen += 4 + n.byteLength;
+      const pkt = new ArrayBuffer(20 + bodyLen);
+      const dv = new DataView(pkt);
+      const bytes = new Uint8Array(pkt);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 1080, true);
+      dv.setUint32(8, 2400, true);
+      dv.setUint32(12, 1, true);
+      dv.setUint32(16, 1, true);
+      let off = 20;
+      for (const n of nals) {
+        bytes.set([0, 0, 0, 1], off);
+        off += 4;
+        bytes.set(n, off);
+        off += n.byteLength;
+      }
+
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.42e01e",
+        () => {},
+        () => {},
+        () => {}
+      );
+      assert.equal(dec.decodePacket(pkt), true);
+      assert.equal(configuredConfigs.length, 1);
+      assert.equal(configuredConfigs[0].codec, "avc1.640033");
+      const avcC = configuredConfigs[0].description!;
+      assert.ok(avcC);
+      assert.equal(avcC[3], 0x33);
+      const spsLen = (avcC[6] << 8) | avcC[7];
+      const embeddedSps = avcC.subarray(8, 8 + spsLen);
+      assert.equal(embeddedSps[3], 0x33);
+      const parsedVui = parseVuiColor(embeddedSps);
+      assert.equal(parsedVui.bitstreamRestriction, 1);
+      assert.equal(parsedVui.maxNumReorderFrames, 0);
+      dec.dispose();
+    } finally {
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+
+    // (b) An SPS already at Level 5.1 (0x33) keeps 0x33 unchanged across 1080p and 1080x2400.
+    const sps51 = buildTestSps({
+      profileIdc: 100,
+      levelIdc: 0x33,
+      vuiPresent: 0,
+    });
+    const rewritten51 = rewriteH264SpsForZeroLatency(
+      sps51,
+      false,
+      undefined,
+      resolveAvcCodecLevelIdc(0x33, 1920, 1080)
+    );
+    assert.equal(rewritten51[3], 0x33);
+    const built51At1080p = buildAvcCDecoderConfig(sps51, pps, undefined, 1920, 1080);
+    assert.equal(built51At1080p.codec, "avc1.640033");
+    assert.equal(built51At1080p.avcC[3], 0x33);
+    const embedded51Len = (built51At1080p.avcC[6] << 8) | built51At1080p.avcC[7];
+    assert.equal(built51At1080p.avcC.subarray(8, 8 + embedded51Len)[3], 0x33);
+  });
+
+  it("allows Android software H.264 fallback on 1080x2400 FHD+ while excluding 1440x3200 2K", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string };
+    };
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36" },
+      configurable: true,
+    });
+
+    try {
+      const makeDecAt = (w: number, h: number) => {
+        const dec = new HardwareH264StreamDecoder(
+          "avc1.640033",
+          () => {},
+          () => {},
+          () => {},
+          "prefer-hardware"
+        );
+        const internals = dec as unknown as {
+          configuredW: number;
+          configuredH: number;
+          configuredCodecKind: string;
+          chunksSinceLastOutput: number;
+          consecutiveSilentStalls: number;
+          hardwareAcceleration: HardwareAcceleration;
+          handleSilentStall: (reason: string) => boolean;
+        };
+        internals.configuredW = w;
+        internals.configuredH = h;
+        internals.configuredCodecKind = "h264";
+        internals.chunksSinceLastOutput = 4;
+        internals.consecutiveSilentStalls = 1; // next stall is streak=2
+        internals.handleSilentStall("zero_output_chunk_watchdog");
+        const hwAfter = internals.hardwareAcceleration;
+        dec.dispose();
+        return hwAfter;
+      };
+
+      // 1080x2400 (2,592,000 <= 1200 * 2560 = 3,072,000) -> switches to prefer-software
+      assert.equal(makeDecAt(1080, 2400), "prefer-software");
+      // 1440x3200 (4,608,000 > 1200 * 2560 = 3,072,000) -> stays prefer-hardware
+      assert.equal(makeDecAt(1440, 3200), "prefer-hardware");
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(globalThis, "navigator", origDesc);
+      } else {
+        delete g.navigator;
+      }
+    }
   });
 });

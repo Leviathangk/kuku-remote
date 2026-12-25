@@ -194,15 +194,16 @@ unsafe extern "C" {
     fn kuku_macos_capture_request_h264_keyframe();
     fn kuku_macos_capture_request_h264_keyframe_for_display(display_id: u32);
     fn kuku_macos_capture_wake(wake_fps: u32);
-    fn kuku_macos_capture_take_video_with_dirty_for_display(
+    fn kuku_macos_capture_take_video_into_for_display(
         display_id: u32,
         after_seq: u32,
+        dst_ptr: *mut u8,
+        dst_cap: usize,
         out_w: *mut u32,
         out_h: *mut u32,
         out_seq: *mut u32,
         out_is_key: *mut u8,
         out_is_hevc: *mut u8,
-        out_ptr: *mut *mut u8,
         out_len: *mut usize,
         out_dirty_cols: *mut u8,
         out_dirty_mask: *mut u8,
@@ -529,6 +530,12 @@ fn should_skip_idle_headless_spawn_on_mac(
 
 fn is_macos_unusable_for_resolution_control(p: MacDisplayHealthProbe) -> bool {
     !p.is_kuku_virtual && !p.is_builtin && (p.is_asleep || is_macos_synthetic_headless_fallback(p))
+}
+
+fn should_wake_before_headless_fallback(p: MacDisplayHealthProbe) -> bool {
+    is_macos_unusable_for_resolution_control(p)
+        && p.is_asleep
+        && !is_macos_synthetic_headless_fallback(p)
 }
 
 fn should_spawn_macos_headless_display(
@@ -2193,7 +2200,14 @@ pub fn list_monitor_display_modes(
     let mut did = monitor.native_id as u32;
     let mut is_virtual = monitor.is_virtual || unsafe { kuku_macos_is_virtual_display(did) != 0 };
     if !is_virtual && !cfg!(test) && super::is_headless_virtual_display_enabled() {
-        let probe = probe_macos_display_health(did);
+        let mut probe = probe_macos_display_health(did);
+        if should_wake_before_headless_fallback(probe) {
+            unsafe {
+                let _ = kuku_macos_wake_display();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            probe = probe_macos_display_health(did);
+        }
         if is_macos_unusable_for_resolution_control(probe) {
             let _ = ensure_headless_virtual_display_inner(true);
             let auto_did =
@@ -2386,10 +2400,22 @@ pub fn set_monitor_display_resolution(
     }
 
     if !is_virtual && !cfg!(test) {
-        let phys_offline_or_asleep = unsafe {
+        let mut phys_offline_or_asleep = unsafe {
             CGDisplayIsOnline(did) == 0 || CGDisplayIsActive(did) == 0 || CGDisplayIsAsleep(did) != 0
         };
-        let probe = probe_macos_display_health(did);
+        let mut probe = probe_macos_display_health(did);
+        if should_wake_before_headless_fallback(probe) {
+            unsafe {
+                let _ = kuku_macos_wake_display();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            phys_offline_or_asleep = unsafe {
+                CGDisplayIsOnline(did) == 0
+                    || CGDisplayIsActive(did) == 0
+                    || CGDisplayIsAsleep(did) != 0
+            };
+            probe = probe_macos_display_health(did);
+        }
         if phys_offline_or_asleep || is_macos_unusable_for_resolution_control(probe) {
             if super::is_headless_virtual_display_enabled() {
                 let _ = ensure_headless_virtual_display_inner(true);
@@ -3697,6 +3723,7 @@ struct MacAllCompShared {
     worker_alive: std::sync::atomic::AtomicBool,
     last_poll_ms: std::sync::atomic::AtomicU64,
     latest_rgba_seq: std::sync::atomic::AtomicU32,
+    last_rgba_poll_ms: std::sync::atomic::AtomicU64,
     latest_h264_seq: std::sync::atomic::AtomicU32,
     mu: std::sync::Mutex<MacAllCompProtected>,
     cv: std::sync::Condvar,
@@ -3718,6 +3745,7 @@ fn mac_all_comp() -> &'static std::sync::Arc<MacAllCompShared> {
             worker_alive: std::sync::atomic::AtomicBool::new(false),
             last_poll_ms: std::sync::atomic::AtomicU64::new(0),
             latest_rgba_seq: std::sync::atomic::AtomicU32::new(0),
+            last_rgba_poll_ms: std::sync::atomic::AtomicU64::new(0),
             latest_h264_seq: std::sync::atomic::AtomicU32::new(0),
             mu: std::sync::Mutex::new(MacAllCompProtected {
                 rgba_frame: None,
@@ -3864,20 +3892,6 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
                     &mut canvas_rgba,
                 )
             {
-                let mut next_rgba_seq = 0u32;
-                if any_dirty || shared.latest_rgba_seq.load(Ordering::Acquire) == 0 {
-                    next_rgba_seq = shared
-                        .latest_rgba_seq
-                        .fetch_add(1, Ordering::AcqRel)
-                        .wrapping_add(1);
-                    if next_rgba_seq == 0 {
-                        next_rgba_seq = shared
-                            .latest_rgba_seq
-                            .fetch_add(1, Ordering::AcqRel)
-                            .wrapping_add(1);
-                    }
-                }
-
                 let mut encoded_slot: Option<MacEncodedVideoSlot> = None;
                 if want_h264 {
                     let bps = shared
@@ -3924,6 +3938,27 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
                                 data: annex_b,
                             });
                         }
+                    }
+                }
+
+                let now_ms = now_monotonic_ms();
+                let rgba_poll_ms = shared.last_rgba_poll_ms.load(Ordering::Acquire);
+                let need_rgba_store = !want_h264
+                    || encoded_slot.is_none()
+                    || (rgba_poll_ms > 0 && now_ms.saturating_sub(rgba_poll_ms) <= 1_500);
+                let mut next_rgba_seq = 0u32;
+                if need_rgba_store
+                    && (any_dirty || shared.latest_rgba_seq.load(Ordering::Acquire) == 0)
+                {
+                    next_rgba_seq = shared
+                        .latest_rgba_seq
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if next_rgba_seq == 0 {
+                        next_rgba_seq = shared
+                            .latest_rgba_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
                     }
                 }
 
@@ -4024,7 +4059,9 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
 fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
     use std::sync::atomic::Ordering;
     let shared = mac_all_comp();
-    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
+    let now_ms = now_monotonic_ms();
+    shared.last_poll_ms.store(now_ms, Ordering::Release);
+    shared.last_rgba_poll_ms.store(now_ms, Ordering::Release);
     if !shared.worker_alive.load(Ordering::Acquire) {
         let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
@@ -4095,7 +4132,9 @@ fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
 fn take_mac_all_comp_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     use std::sync::atomic::Ordering;
     let shared = mac_all_comp();
-    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
+    let now_ms = now_monotonic_ms();
+    shared.last_poll_ms.store(now_ms, Ordering::Release);
+    shared.last_rgba_poll_ms.store(now_ms, Ordering::Release);
     if !shared.worker_alive.load(Ordering::Acquire) {
         let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
@@ -4480,21 +4519,22 @@ pub fn take_captured_video_with_dirty(
     let mut seq = 0u32;
     let mut is_key = 0u8;
     let mut is_hevc = 0u8;
-    let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut len_out: usize = 0;
     let mut dirty_cols = 0u8;
     let mut dirty_buf = [0u8; 1024];
     let mut dirty_len = 0usize;
-    let ok = unsafe {
-        kuku_macos_capture_take_video_with_dirty_for_display(
+    let mut data: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut rc = unsafe {
+        kuku_macos_capture_take_video_into_for_display(
             did,
             after_seq,
+            data.as_mut_ptr(),
+            data.capacity(),
             &mut w,
             &mut h,
             &mut seq,
             &mut is_key,
             &mut is_hevc,
-            &mut ptr_out,
             &mut len_out,
             &mut dirty_cols,
             dirty_buf.as_mut_ptr(),
@@ -4502,11 +4542,31 @@ pub fn take_captured_video_with_dirty(
             &mut dirty_len,
         )
     };
-    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+    if rc == 2 && len_out > 0 && len_out <= 32 * 1024 * 1024 {
+        data.reserve(len_out);
+        rc = unsafe {
+            kuku_macos_capture_take_video_into_for_display(
+                did,
+                after_seq,
+                data.as_mut_ptr(),
+                data.capacity(),
+                &mut w,
+                &mut h,
+                &mut seq,
+                &mut is_key,
+                &mut is_hevc,
+                &mut len_out,
+                &mut dirty_cols,
+                dirty_buf.as_mut_ptr(),
+                dirty_buf.len(),
+                &mut dirty_len,
+            )
+        };
+    }
+    if rc != 1 || len_out == 0 || len_out > data.capacity() {
         return None;
     }
-    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
-    unsafe { kuku_macos_free_buffer(ptr_out) };
+    unsafe { data.set_len(len_out) };
     let dirty_opt = if dirty_cols > 0 && dirty_len > 0 && dirty_len <= dirty_buf.len() {
         Some((dirty_cols, dirty_buf[..dirty_len].to_vec()))
     } else {
@@ -6394,10 +6454,19 @@ pub fn read_local_clipboard_bundle_ex(
         });
     }
     if !parsed.image_png_base64.is_empty()
-        && parsed.image_png_base64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
-        && let Some(png_bytes) = kuku_remote::base64_decode(&parsed.image_png_base64)
+        && parsed.image_png_base64.len() <= 24 * 1024 * 1024
+        && let Some(raw_png_bytes) = kuku_remote::base64_decode(&parsed.image_png_base64)
+        && let Some(png_bytes) = super::fit_clipboard_png_bytes(raw_png_bytes)
         && super::is_valid_png_bytes(&png_bytes)
     {
+        let image_png_base64 =
+            if parsed.image_png_base64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
+                && png_bytes.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+            {
+                parsed.image_png_base64
+            } else {
+                kuku_remote::base64_encode(&png_bytes)
+            };
         return Ok(super::LocalClipboardBundle {
             kind: "image".into(),
             text: String::new(),
@@ -6405,7 +6474,7 @@ pub fn read_local_clipboard_bundle_ex(
             seq: parsed.seq,
             updated_at_ms,
             age_ms,
-            image_png_base64: Some(parsed.image_png_base64),
+            image_png_base64: Some(image_png_base64),
             image_sha256: Some(super::sha256_hex_bytes(&png_bytes)),
         });
     }
@@ -7940,12 +8009,23 @@ mod macos_host_tests {
         assert!(is_macos_synthetic_headless_fallback(zero_modes));
         assert!(should_spawn_macos_headless_display(&[zero_modes], false));
 
-        // Asleep multi-mode physical monitor: don't spawn on passive idle probe, DO take over on active request.
+        // Asleep multi-mode physical monitor or asleep BetterDisplay virtual display: wake first
+        // before spawning a duplicate headless display, unlike dead synthetic headless fallback.
         let asleep_real = MacDisplayHealthProbe {
             is_asleep: true,
             ..real_ext
         };
+        let asleep_fallback = MacDisplayHealthProbe {
+            is_asleep: true,
+            ..fallback_unkn
+        };
         assert!(!is_macos_synthetic_headless_fallback(asleep_real));
+        assert!(should_wake_before_headless_fallback(asleep_real));
+        assert!(!should_wake_before_headless_fallback(real_ext));
+        assert!(!should_wake_before_headless_fallback(fallback_unkn));
+        assert!(!should_wake_before_headless_fallback(asleep_fallback));
+        assert!(!should_wake_before_headless_fallback(kuku_virt));
+        assert!(!should_wake_before_headless_fallback(builtin_single));
         assert!(!should_spawn_macos_headless_display(&[asleep_real], false));
         assert!(should_spawn_macos_headless_display(&[asleep_real], true));
         assert!(should_spawn_macos_headless_display(&[], false));

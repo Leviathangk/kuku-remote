@@ -485,6 +485,12 @@ fn clear_bind_wakeup_listener() {
 }
 
 fn build_oauth_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
+    static PROXIED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if no_proxy { &DIRECT_CLIENT } else { &PROXIED_CLIENT };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
     let tls = kuku_remote::rustls_http_client_config()
         .map_err(|e| format!("failed to initialize TLS root certs: {e}"))?;
     let mut b = reqwest::Client::builder()
@@ -500,8 +506,11 @@ fn build_oauth_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
             kuku_remote::system_proxy::resolve_http_proxy_for_url,
         ));
     }
-    b.build()
-        .map_err(|e| format!("failed to build OAuth HTTP client: {e}"))
+    let built = b
+        .build()
+        .map_err(|e| format!("failed to build OAuth HTTP client: {e}"))?;
+    let _ = slot.set(built.clone());
+    Ok(built)
 }
 
 fn extract_oauth_http_error(status: reqwest::StatusCode, text: &str) -> String {

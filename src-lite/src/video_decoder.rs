@@ -26,9 +26,20 @@ pub struct SharedVideoFrame {
     pub rgba: Arc<Vec<u8>>,
 }
 
+/// Pre-scaled RGBA8 frame produced off the UI thread by `kuku-lite-vdec`.
+#[derive(Clone)]
+pub struct ScaledVideoFrame {
+    pub src_revision: u64,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
 /// Thread-safe triple-free latest-frame buffer shared between the decode worker and UI `paint()`.
 pub struct RemoteVideoBuffer {
     latest: Mutex<Option<SharedVideoFrame>>,
+    latest_scaled: Mutex<Option<ScaledVideoFrame>>,
+    desired_dst_px: AtomicU64,
     last_error: Mutex<Option<String>>,
     revision: AtomicU64,
     fps: AtomicU32,
@@ -43,6 +54,8 @@ impl RemoteVideoBuffer {
     pub fn new() -> Self {
         Self {
             latest: Mutex::new(None),
+            latest_scaled: Mutex::new(None),
+            desired_dst_px: AtomicU64::new(0),
             last_error: Mutex::new(None),
             revision: AtomicU64::new(0),
             fps: AtomicU32::new(0),
@@ -52,6 +65,23 @@ impl RemoteVideoBuffer {
             fps_window_start: Mutex::new(Instant::now()),
             fps_window_frames: AtomicU32::new(0),
         }
+    }
+
+    /// Updates the packed `(dst_w_px, dst_h_px)` target viewport requested by `App::paint`.
+    pub fn set_desired_dst_size(&self, dst_w: u32, dst_h: u32) {
+        let packed = (u64::from(dst_w) << 32) | u64::from(dst_h);
+        self.desired_dst_px.store(packed, Ordering::Release);
+    }
+
+    /// Returns the packed `(dst_w_px, dst_h_px)` target viewport (`(0, 0)` when unset).
+    pub fn desired_dst_size(&self) -> (u32, u32) {
+        let packed = self.desired_dst_px.load(Ordering::Acquire);
+        ((packed >> 32) as u32, packed as u32)
+    }
+
+    /// Returns the next revision number that `publish_with_scaled` will assign.
+    pub fn next_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire).wrapping_add(1)
     }
 
     pub fn set_hybrid_active(&self, active: bool) {
@@ -100,9 +130,12 @@ impl RemoteVideoBuffer {
         }
     }
 
-    pub fn publish(&self, frame: SharedVideoFrame) {
+    pub fn publish_with_scaled(&self, frame: SharedVideoFrame, scaled: Option<ScaledVideoFrame>) {
         if let Ok(mut g) = self.latest.lock() {
             *g = Some(frame);
+        }
+        if let Ok(mut gs) = self.latest_scaled.lock() {
+            *gs = scaled;
         }
         self.clear_error();
         self.revision.fetch_add(1, Ordering::Release);
@@ -121,6 +154,17 @@ impl RemoteVideoBuffer {
 
     pub fn latest(&self) -> Option<SharedVideoFrame> {
         self.latest.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns a pre-scaled frame produced by the decode worker if it matches `(src_revision, dst_w, dst_h)`.
+    pub fn latest_scaled_for(&self, src_revision: u64, dst_w: u32, dst_h: u32) -> Option<Arc<Vec<u8>>> {
+        let gs = self.latest_scaled.lock().ok()?;
+        let item = gs.as_ref()?;
+        if item.src_revision == src_revision && item.dst_w == dst_w && item.dst_h == dst_h {
+            Some(Arc::clone(&item.rgba))
+        } else {
+            None
+        }
     }
 }
 
@@ -172,6 +216,41 @@ impl I420Scratch {
     }
 }
 
+#[cfg_attr(not(feature = "h264-decode"), allow(dead_code))]
+fn take_pooled_rgba_vec_from(
+    frame_pool: &mut [Option<Arc<Vec<u8>>>; 3],
+    needed: usize,
+) -> Vec<u8> {
+    for slot in frame_pool {
+        if let Some(arc) = slot
+            && Arc::strong_count(arc) == 1
+            && let Some(owned) = slot.take()
+            && let Ok(mut buf) = Arc::try_unwrap(owned)
+        {
+            buf.resize(needed, 0);
+            return buf;
+        }
+    }
+    vec![0u8; needed]
+}
+
+#[cfg_attr(not(feature = "h264-decode"), allow(dead_code))]
+fn store_pooled_rgba_arc_into(
+    frame_pool: &mut [Option<Arc<Vec<u8>>>; 3],
+    cursor: &mut usize,
+    arc: Arc<Vec<u8>>,
+) {
+    for slot in frame_pool.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(arc);
+            return;
+        }
+    }
+    let idx = *cursor % frame_pool.len();
+    *cursor = idx.wrapping_add(1) % frame_pool.len();
+    frame_pool[idx] = Some(arc);
+}
+
 #[cfg(feature = "h264-decode")]
 fn ensure_openh264_decoder(slot: &mut Option<Decoder>) -> Result<&mut Decoder, String> {
     if slot.is_none() {
@@ -182,6 +261,200 @@ fn ensure_openh264_decoder(slot: &mut Option<Decoder>) -> Result<&mut Decoder, S
         );
     }
     Ok(slot.as_mut().expect("openh264 decoder initialized"))
+}
+
+#[cfg(any(feature = "h264-decode", test))]
+#[inline]
+fn write_i420_bt709_pixel(y: u8, cr_r: i32, cg_uv: i32, cb_b: i32, dst_px: &mut [u8; 4]) {
+    let y_term = 76_309 * (i32::from(y) - 16) + 32_768;
+    dst_px[0] = ((y_term + cr_r) >> 16).clamp(0, 255) as u8;
+    dst_px[1] = ((y_term + cg_uv) >> 16).clamp(0, 255) as u8;
+    dst_px[2] = ((y_term + cb_b) >> 16).clamp(0, 255) as u8;
+    dst_px[3] = 255;
+}
+
+#[cfg(all(target_arch = "aarch64", any(feature = "h264-decode", test)))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_i420_bt709_2rows_neon(
+    y0_row: &[u8],
+    y1_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    d0_row: &mut [u8],
+    d1_row: &mut [u8],
+) -> usize {
+    use std::arch::aarch64::*;
+    let pairs = (y0_row.len().min(y1_row.len()) / 8).min(u_row.len().min(v_row.len()) / 4);
+    if pairs == 0 {
+        return 0;
+    }
+    unsafe {
+        let bias_y = vdupq_n_s32(16);
+        let bias_uv = vdupq_n_s32(128);
+        let k_y = vdupq_n_s32(76_309);
+        let k_y_round = vdupq_n_s32(32_768);
+        let k_cr_r = vdupq_n_s32(117_489);
+        let k_cb_g = vdupq_n_s32(-13_975);
+        let k_cr_g = vdupq_n_s32(-34_925);
+        let k_cb_b = vdupq_n_s32(138_438);
+        let zero = vdupq_n_s32(0);
+        let max_255 = vdupq_n_s32(255);
+        let alpha = vdup_n_u8(255);
+
+        let convert_half = |y_s32: int32x4_t,
+                            cr_r: int32x4_t,
+                            cg_uv: int32x4_t,
+                            cb_b: int32x4_t|
+         -> (uint16x4_t, uint16x4_t, uint16x4_t) {
+            let y_term = vaddq_s32(vmulq_s32(vsubq_s32(y_s32, bias_y), k_y), k_y_round);
+            let r = vminq_s32(vmaxq_s32(vshrq_n_s32::<16>(vaddq_s32(y_term, cr_r)), zero), max_255);
+            let g = vminq_s32(vmaxq_s32(vshrq_n_s32::<16>(vaddq_s32(y_term, cg_uv)), zero), max_255);
+            let b = vminq_s32(vmaxq_s32(vshrq_n_s32::<16>(vaddq_s32(y_term, cb_b)), zero), max_255);
+            (vqmovun_s32(r), vqmovun_s32(g), vqmovun_s32(b))
+        };
+
+        for p in 0..pairs {
+            let x = p * 8;
+            let uvx = p * 4;
+            let u4 = u32::from_le_bytes([u_row[uvx], u_row[uvx + 1], u_row[uvx + 2], u_row[uvx + 3]]);
+            let v4 = u32::from_le_bytes([v_row[uvx], v_row[uvx + 1], v_row[uvx + 2], v_row[uvx + 3]]);
+            let u8v = vreinterpret_u8_u32(vdup_n_u32(u4));
+            let v8v = vreinterpret_u8_u32(vdup_n_u32(v4));
+            let d = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(u8v)))), bias_uv);
+            let e = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(v8v)))), bias_uv);
+
+            let cr_r = vmulq_s32(e, k_cr_r);
+            let cg_uv = vaddq_s32(vmulq_s32(d, k_cb_g), vmulq_s32(e, k_cr_g));
+            let cb_b = vmulq_s32(d, k_cb_b);
+
+            let cr_r_lo = vzip1q_s32(cr_r, cr_r);
+            let cr_r_hi = vzip2q_s32(cr_r, cr_r);
+            let cg_lo = vzip1q_s32(cg_uv, cg_uv);
+            let cg_hi = vzip2q_s32(cg_uv, cg_uv);
+            let cb_lo = vzip1q_s32(cb_b, cb_b);
+            let cb_hi = vzip2q_s32(cb_b, cb_b);
+
+            // Row 0
+            let y0_u8 = vld1_u8(y0_row.as_ptr().add(x));
+            let y0_u16 = vmovl_u8(y0_u8);
+            let y0_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(y0_u16)));
+            let y0_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(y0_u16)));
+            let (r0l, g0l, b0l) = convert_half(y0_lo, cr_r_lo, cg_lo, cb_lo);
+            let (r0h, g0h, b0h) = convert_half(y0_hi, cr_r_hi, cg_hi, cb_hi);
+            let out0 = uint8x8x4_t(
+                vmovn_u16(vcombine_u16(r0l, r0h)),
+                vmovn_u16(vcombine_u16(g0l, g0h)),
+                vmovn_u16(vcombine_u16(b0l, b0h)),
+                alpha,
+            );
+            vst4_u8(d0_row.as_mut_ptr().add(x * 4), out0);
+
+            // Row 1
+            let y1_u8 = vld1_u8(y1_row.as_ptr().add(x));
+            let y1_u16 = vmovl_u8(y1_u8);
+            let y1_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(y1_u16)));
+            let y1_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(y1_u16)));
+            let (r1l, g1l, b1l) = convert_half(y1_lo, cr_r_lo, cg_lo, cb_lo);
+            let (r1h, g1h, b1h) = convert_half(y1_hi, cr_r_hi, cg_hi, cb_hi);
+            let out1 = uint8x8x4_t(
+                vmovn_u16(vcombine_u16(r1l, r1h)),
+                vmovn_u16(vcombine_u16(g1l, g1h)),
+                vmovn_u16(vcombine_u16(b1l, b1h)),
+                alpha,
+            );
+            vst4_u8(d1_row.as_mut_ptr().add(x * 4), out1);
+        }
+    }
+    pairs * 8
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "h264-decode", test)))]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_i420_bt709_2rows_sse41(
+    y0_row: &[u8],
+    y1_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    d0_row: &mut [u8],
+    d1_row: &mut [u8],
+) -> usize {
+    use std::arch::x86_64::*;
+    let pairs = (y0_row.len().min(y1_row.len()) / 4).min(u_row.len().min(v_row.len()) / 2);
+    if pairs == 0 {
+        return 0;
+    }
+    unsafe {
+        let bias_y = _mm_set1_epi32(16);
+        let bias_uv = _mm_set1_epi32(128);
+        let k_y = _mm_set1_epi32(76_309);
+        let k_y_round = _mm_set1_epi32(32_768);
+        let k_cr_r = _mm_set1_epi32(117_489);
+        let k_cb_g = _mm_set1_epi32(-13_975);
+        let k_cr_g = _mm_set1_epi32(-34_925);
+        let k_cb_b = _mm_set1_epi32(138_438);
+        let zero = _mm_setzero_si128();
+        let max_255 = _mm_set1_epi32(255);
+        let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+
+        let pack_row = |y_vec: __m128i,
+                        cr_r: __m128i,
+                        cg_uv: __m128i,
+                        cb_b: __m128i,
+                        dst: *mut u8| {
+            let y_term = _mm_add_epi32(_mm_mullo_epi32(_mm_sub_epi32(y_vec, bias_y), k_y), k_y_round);
+            let r = _mm_min_epi32(_mm_max_epi32(_mm_srai_epi32::<16>(_mm_add_epi32(y_term, cr_r)), zero), max_255);
+            let g = _mm_min_epi32(_mm_max_epi32(_mm_srai_epi32::<16>(_mm_add_epi32(y_term, cg_uv)), zero), max_255);
+            let b = _mm_min_epi32(_mm_max_epi32(_mm_srai_epi32::<16>(_mm_add_epi32(y_term, cb_b)), zero), max_255);
+            let rgba = _mm_or_si128(
+                _mm_or_si128(r, _mm_slli_epi32::<8>(g)),
+                _mm_or_si128(_mm_slli_epi32::<16>(b), alpha_mask),
+            );
+            _mm_storeu_si128(dst.cast::<__m128i>(), rgba);
+        };
+
+        for p in 0..pairs {
+            let x = p * 4;
+            let uvx = p * 2;
+            let d = _mm_sub_epi32(
+                _mm_setr_epi32(
+                    i32::from(u_row[uvx]),
+                    i32::from(u_row[uvx]),
+                    i32::from(u_row[uvx + 1]),
+                    i32::from(u_row[uvx + 1]),
+                ),
+                bias_uv,
+            );
+            let e = _mm_sub_epi32(
+                _mm_setr_epi32(
+                    i32::from(v_row[uvx]),
+                    i32::from(v_row[uvx]),
+                    i32::from(v_row[uvx + 1]),
+                    i32::from(v_row[uvx + 1]),
+                ),
+                bias_uv,
+            );
+            let cr_r = _mm_mullo_epi32(e, k_cr_r);
+            let cg_uv = _mm_add_epi32(_mm_mullo_epi32(d, k_cb_g), _mm_mullo_epi32(e, k_cr_g));
+            let cb_b = _mm_mullo_epi32(d, k_cb_b);
+
+            let y0 = _mm_setr_epi32(
+                i32::from(y0_row[x]),
+                i32::from(y0_row[x + 1]),
+                i32::from(y0_row[x + 2]),
+                i32::from(y0_row[x + 3]),
+            );
+            let y1 = _mm_setr_epi32(
+                i32::from(y1_row[x]),
+                i32::from(y1_row[x + 1]),
+                i32::from(y1_row[x + 2]),
+                i32::from(y1_row[x + 3]),
+            );
+            pack_row(y0, cr_r, cg_uv, cb_b, d0_row.as_mut_ptr().add(x * 4));
+            pack_row(y1, cr_r, cg_uv, cb_b, d1_row.as_mut_ptr().add(x * 4));
+        }
+    }
+    pairs * 4
 }
 
 /// Converts I420 planar frames (`Y`, `U`, `V`) into `RGBA8` using the exact Q16 BT.709
@@ -201,25 +474,87 @@ fn write_i420_bt709_studio_planes_to_rgba8(
     out_rgba: &mut [u8],
 ) {
     let row_rgba = width * 4;
-    for py in 0..height {
-        let y_row = &y_plane[py * y_stride..py * y_stride + width];
+    let even_h = height & !1usize;
+    let even_w = width & !1usize;
+    #[cfg(target_arch = "x86_64")]
+    let use_sse41 = std::is_x86_feature_detected!("sse4.1");
+
+    let mut py = 0usize;
+    while py < even_h {
         let uv_y = py >> 1;
         let u_row = &u_plane[uv_y * u_stride..];
         let v_row = &v_plane[uv_y * v_stride..];
-        let dst_row = &mut out_rgba[py * row_rgba..(py + 1) * row_rgba];
-        for (px, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let y0_row = &y_plane[py * y_stride..py * y_stride + width];
+        let y1_row = &y_plane[(py + 1) * y_stride..(py + 1) * y_stride + width];
+        let (d0_all, d1_all) = out_rgba[py * row_rgba..(py + 2) * row_rgba].split_at_mut(row_rgba);
+
+        let x_start: usize = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe {
+                    write_i420_bt709_2rows_neon(y0_row, y1_row, u_row, v_row, d0_all, d1_all)
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if use_sse41 {
+                    unsafe {
+                        write_i420_bt709_2rows_sse41(y0_row, y1_row, u_row, v_row, d0_all, d1_all)
+                    }
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                0
+            }
+        };
+
+        let d0_px = d0_all.as_chunks_mut::<4>().0;
+        let d1_px = d1_all.as_chunks_mut::<4>().0;
+        let mut px = x_start;
+        while px < even_w {
             let uv_x = px >> 1;
-            let c = i32::from(y_row[px]) - 16;
             let d = i32::from(u_row[uv_x]) - 128;
             let e = i32::from(v_row[uv_x]) - 128;
-            let y_term = 76_309 * c + 32_768;
-            let r = (y_term + 117_489 * e) >> 16;
-            let g = (y_term - 13_975 * d - 34_925 * e) >> 16;
-            let b = (y_term + 138_438 * d) >> 16;
-            dst_px[0] = r.clamp(0, 255) as u8;
-            dst_px[1] = g.clamp(0, 255) as u8;
-            dst_px[2] = b.clamp(0, 255) as u8;
-            dst_px[3] = 255;
+            let cr_r = 117_489 * e;
+            let cg_uv = -13_975 * d - 34_925 * e;
+            let cb_b = 138_438 * d;
+            write_i420_bt709_pixel(y0_row[px], cr_r, cg_uv, cb_b, &mut d0_px[px]);
+            write_i420_bt709_pixel(y0_row[px + 1], cr_r, cg_uv, cb_b, &mut d0_px[px + 1]);
+            write_i420_bt709_pixel(y1_row[px], cr_r, cg_uv, cb_b, &mut d1_px[px]);
+            write_i420_bt709_pixel(y1_row[px + 1], cr_r, cg_uv, cb_b, &mut d1_px[px + 1]);
+            px += 2;
+        }
+        if width > even_w {
+            let uv_x = even_w >> 1;
+            let d = i32::from(u_row[uv_x]) - 128;
+            let e = i32::from(v_row[uv_x]) - 128;
+            let cr_r = 117_489 * e;
+            let cg_uv = -13_975 * d - 34_925 * e;
+            let cb_b = 138_438 * d;
+            write_i420_bt709_pixel(y0_row[even_w], cr_r, cg_uv, cb_b, &mut d0_px[even_w]);
+            write_i420_bt709_pixel(y1_row[even_w], cr_r, cg_uv, cb_b, &mut d1_px[even_w]);
+        }
+        py += 2;
+    }
+    if height > even_h {
+        let y_row = &y_plane[even_h * y_stride..even_h * y_stride + width];
+        let uv_y = even_h >> 1;
+        let u_row = &u_plane[uv_y * u_stride..];
+        let v_row = &v_plane[uv_y * v_stride..];
+        let dst_px = out_rgba[even_h * row_rgba..(even_h + 1) * row_rgba]
+            .as_chunks_mut::<4>()
+            .0;
+        for (px, dst_p) in dst_px.iter_mut().enumerate() {
+            let uv_x = px >> 1;
+            let d = i32::from(u_row[uv_x]) - 128;
+            let e = i32::from(v_row[uv_x]) - 128;
+            let cr_r = 117_489 * e;
+            let cg_uv = -13_975 * d - 34_925 * e;
+            let cb_b = 138_438 * d;
+            write_i420_bt709_pixel(y_row[px], cr_r, cg_uv, cb_b, dst_p);
         }
     }
 }
@@ -254,7 +589,8 @@ pub struct SoftwareVideoDecoder {
     tile_watermarks: kuku_remote::gfx_hybrid::HybridTileWatermarkTracker,
     tile_canvas_rgba: Vec<u8>,
     pending_seed_rgba: Option<Arc<Vec<u8>>>,
-    frame_pool: [Option<Arc<Vec<u8>>>; 2],
+    frame_pool: [Option<Arc<Vec<u8>>>; 3],
+    frame_pool_cursor: usize,
     tile_canvas_w: u32,
     tile_canvas_h: u32,
     last_tile_decode_us: u32,
@@ -273,7 +609,8 @@ impl SoftwareVideoDecoder {
             tile_watermarks: kuku_remote::gfx_hybrid::HybridTileWatermarkTracker::new(),
             tile_canvas_rgba: Vec::new(),
             pending_seed_rgba: None,
-            frame_pool: [None, None],
+            frame_pool: [None, None, None],
+            frame_pool_cursor: 0,
             tile_canvas_w: 0,
             tile_canvas_h: 0,
             last_tile_decode_us: 0,
@@ -301,7 +638,8 @@ impl SoftwareVideoDecoder {
         self.tile_canvas_rgba.clear();
         self.tile_canvas_rgba.shrink_to_fit();
         self.pending_seed_rgba = None;
-        self.frame_pool = [None, None];
+        self.frame_pool = [None, None, None];
+        self.frame_pool_cursor = 0;
         self.tile_canvas_w = 0;
         self.tile_canvas_h = 0;
     }
@@ -356,6 +694,11 @@ impl SoftwareVideoDecoder {
         self.tile_canvas_rgba.len() == expected
     }
 
+    #[cfg_attr(not(feature = "h264-decode"), allow(dead_code))]
+    fn store_pooled_rgba_arc(&mut self, arc: Arc<Vec<u8>>) {
+        store_pooled_rgba_arc_into(&mut self.frame_pool, &mut self.frame_pool_cursor, arc);
+    }
+
     fn snapshot_canvas_arc(&mut self) -> Arc<Vec<u8>> {
         for slot in &mut self.frame_pool {
             if let Some(arc) = slot
@@ -368,17 +711,7 @@ impl SoftwareVideoDecoder {
             }
         }
         let fresh = Arc::new(self.tile_canvas_rgba.clone());
-        let mut stored = false;
-        for slot in &mut self.frame_pool {
-            if slot.is_none() {
-                *slot = Some(Arc::clone(&fresh));
-                stored = true;
-                break;
-            }
-        }
-        if !stored {
-            self.frame_pool[0] = Some(Arc::clone(&fresh));
-        }
+        self.store_pooled_rgba_arc(Arc::clone(&fresh));
         fresh
     }
 
@@ -410,7 +743,8 @@ impl SoftwareVideoDecoder {
                 self.tile_canvas_rgba.clear();
                 self.tile_canvas_rgba.shrink_to_fit();
                 self.pending_seed_rgba = None;
-                self.frame_pool = [None, None];
+                self.frame_pool = [None, None, None];
+                self.frame_pool_cursor = 0;
                 self.tile_canvas_w = 0;
                 self.tile_canvas_h = 0;
                 self.last_tile_decode_us = 0;
@@ -513,7 +847,8 @@ impl SoftwareVideoDecoder {
                 .and_then(|px| px.checked_mul(4))
                 .ok_or_else(|| "tile canvas dimensions overflow".to_owned())?;
             self.pending_seed_rgba = None;
-            self.frame_pool = [None, None];
+            self.frame_pool = [None, None, None];
+            self.frame_pool_cursor = 0;
             self.tile_canvas_w = bw;
             self.tile_canvas_h = bh;
             self.tile_canvas_rgba.clear();
@@ -701,6 +1036,9 @@ impl SoftwareVideoDecoder {
             }
 
             let dec = ensure_openh264_decoder(&mut self.h264)?;
+            let frame_pool = &mut self.frame_pool;
+            let frame_pool_cursor = &mut self.frame_pool_cursor;
+            let aux_scratch = &self.aux_scratch;
             let mut units = nal_units(main_bytes).peekable();
             let iter: Box<dyn Iterator<Item = &[u8]>> = if units.peek().is_some() {
                 Box::new(units)
@@ -721,11 +1059,11 @@ impl SoftwareVideoDecoder {
                             continue;
                         }
                         let needed = w.saturating_mul(h).saturating_mul(4);
-                        let mut raw_rgba = vec![0u8; needed];
+                        let mut raw_rgba = take_pooled_rgba_vec_from(frame_pool, needed);
                         let mut reconstructed_444 = false;
                         if aux_ready
-                            && self.aux_scratch.width == w
-                            && self.aux_scratch.height == h
+                            && aux_scratch.width == w
+                            && aux_scratch.height == h
                             && w >= 2
                             && h >= 2
                             && w.is_multiple_of(2)
@@ -740,7 +1078,7 @@ impl SoftwareVideoDecoder {
                                 yuv.v(),
                                 mvs,
                             );
-                            let aux_view = self.aux_scratch.as_view();
+                            let aux_view = aux_scratch.as_view();
                             if reconstruct_yuv444_from_dual_nv12(
                                 w as u32,
                                 h as u32,
@@ -757,10 +1095,23 @@ impl SoftwareVideoDecoder {
                             write_i420_bt709_studio_rgba8(&yuv, &mut raw_rgba);
                         }
 
-                        let (out_w, out_h, rgba) = if rotation_deg.is_multiple_of(360) {
-                            (w as u32, h as u32, raw_rgba)
+                        let (out_w, out_h, rgba_arc) = if rotation_deg.is_multiple_of(360) {
+                            let arc = Arc::new(raw_rgba);
+                            store_pooled_rgba_arc_into(
+                                frame_pool,
+                                frame_pool_cursor,
+                                Arc::clone(&arc),
+                            );
+                            (w as u32, h as u32, arc)
                         } else {
-                            rotate_rgba(w as u32, h as u32, &raw_rgba, rotation_deg)
+                            let (rw, rh, rotated) =
+                                rotate_rgba(w as u32, h as u32, &raw_rgba, rotation_deg);
+                            store_pooled_rgba_arc_into(
+                                frame_pool,
+                                frame_pool_cursor,
+                                Arc::new(raw_rgba),
+                            );
+                            (rw, rh, Arc::new(rotated))
                         };
 
                         latest = Some(SharedVideoFrame {
@@ -772,7 +1123,7 @@ impl SoftwareVideoDecoder {
                                 "H.264 (OpenH264)"
                             },
                             last_frame_yuv444: reconstructed_444,
-                            rgba: Arc::new(rgba),
+                            rgba: rgba_arc,
                         });
                     }
                     Ok(None) => {}
@@ -875,14 +1226,33 @@ fn rotate_rgba(w: u32, h: u32, src: &[u8], deg: u16) -> (u32, u32, Vec<u8>) {
     }
 }
 
-/// Fast 8-bit fixed-point bilinear RGBA8 resampler with alpha set to 255.
-/// Eliminates nearest-neighbor text shimmering when remote desktop resolution differs from viewport pixels.
-pub fn resample_rgba_bilinear(
+fn build_bilinear_x_table(
+    sw: usize,
+    dw: usize,
+    x_table: &mut Vec<(usize, usize, u32, u32)>,
+) {
+    x_table.clear();
+    x_table.reserve(dw);
+    let max_x_256 = ((sw as i64) - 1) * 256;
+    for dx in 0..dw {
+        let gx = (((dx as i64 * 2 + 1) * (sw as i64) * 256) / (2 * dw as i64) - 128)
+            .clamp(0, max_x_256);
+        let x0 = (gx >> 8) as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let wx = (gx & 0xFF) as u32;
+        x_table.push((x0 * 4, x1 * 4, 256 - wx, wx));
+    }
+}
+
+/// Fast 8-bit fixed-point bilinear RGBA8 resampler with alpha set to 255, reusing a caller-owned
+/// `x_table` lookup buffer across frames.
+pub fn resample_rgba_bilinear_with_table(
     src: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    x_table: &mut Vec<(usize, usize, u32, u32)>,
     out: &mut Vec<u8>,
 ) {
     let sw = src_w as usize;
@@ -902,19 +1272,11 @@ pub fn resample_rgba_bilinear(
     }
 
     out.resize(needed_dst, 255);
-
-    let max_x_256 = ((sw as i64) - 1) * 256;
-    let max_y_256 = ((sh as i64) - 1) * 256;
-    let mut x_table: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dw);
-    for dx in 0..dw {
-        let gx = (((dx as i64 * 2 + 1) * (sw as i64) * 256) / (2 * dw as i64) - 128)
-            .clamp(0, max_x_256);
-        let x0 = (gx >> 8) as usize;
-        let x1 = (x0 + 1).min(sw - 1);
-        let wx = (gx & 0xFF) as u32;
-        x_table.push((x0 * 4, x1 * 4, 256 - wx, wx));
+    if x_table.len() != dw {
+        build_bilinear_x_table(sw, dw, x_table);
     }
 
+    let max_y_256 = ((sh as i64) - 1) * 256;
     let row_stride = sw * 4;
     for dy in 0..dh {
         let gy = (((dy as i64 * 2 + 1) * (sh as i64) * 256) / (2 * dh as i64) - 128)
@@ -963,6 +1325,21 @@ pub fn resample_rgba_bilinear(
     }
 }
 
+/// Fast 8-bit fixed-point bilinear RGBA8 resampler with alpha set to 255.
+/// Eliminates nearest-neighbor text shimmering when remote desktop resolution differs from viewport pixels.
+#[cfg(test)]
+pub fn resample_rgba_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut Vec<u8>,
+) {
+    let mut x_table = Vec::new();
+    resample_rgba_bilinear_with_table(src, src_w, src_h, dst_w, dst_h, &mut x_table, out);
+}
+
 /// Caches the most recent bilinear-scaled RGBA framebuffer keyed by `(session_uid, revision, src_dims, dst_dims)`
 /// so UI hover/repaint ticks over a static screen reuse the already filtered buffer at 0 CPU cost
 /// without bleeding stale scaled pixels across concurrent remote session tabs.
@@ -974,6 +1351,9 @@ pub struct ScaledVideoCache {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    x_table_src_w: u32,
+    x_table_dst_w: u32,
+    x_table: Vec<(usize, usize, u32, u32)>,
     rgba: Vec<u8>,
 }
 
@@ -1007,12 +1387,18 @@ impl ScaledVideoCache {
             || self.dst_h != dst_h
             || self.rgba.len() != expected_dst
         {
-            resample_rgba_bilinear(
+            if self.x_table_src_w != frame.width || self.x_table_dst_w != dst_w {
+                build_bilinear_x_table(frame.width as usize, dst_w as usize, &mut self.x_table);
+                self.x_table_src_w = frame.width;
+                self.x_table_dst_w = dst_w;
+            }
+            resample_rgba_bilinear_with_table(
                 &frame.rgba,
                 frame.width,
                 frame.height,
                 dst_w,
                 dst_h,
+                &mut self.x_table,
                 &mut self.rgba,
             );
             self.session_uid = session_uid;
@@ -1023,6 +1409,87 @@ impl ScaledVideoCache {
             self.dst_h = dst_h;
         }
         &self.rgba
+    }
+}
+
+/// Worker-side pooled bilinear scaler owned by `kuku-lite-vdec` so `App::paint` blits
+/// pre-scaled frames in `< 0.5 ms` with zero per-frame allocation.
+#[derive(Default)]
+pub struct BackgroundFrameScaler {
+    x_table_src_w: u32,
+    x_table_dst_w: u32,
+    x_table: Vec<(usize, usize, u32, u32)>,
+    pool: [Option<Arc<Vec<u8>>>; 3],
+    cursor: usize,
+}
+
+impl BackgroundFrameScaler {
+    pub fn scale_frame(
+        &mut self,
+        src_revision: u64,
+        frame: &SharedVideoFrame,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<ScaledVideoFrame> {
+        let expected_src = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4);
+        if dst_w == 0
+            || dst_h == 0
+            || (dst_w == frame.width && dst_h == frame.height)
+            || frame.rgba.len() < expected_src
+        {
+            return None;
+        }
+        let needed_dst = (dst_w as usize)
+            .checked_mul(dst_h as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        if self.x_table_src_w != frame.width || self.x_table_dst_w != dst_w {
+            build_bilinear_x_table(frame.width as usize, dst_w as usize, &mut self.x_table);
+            self.x_table_src_w = frame.width;
+            self.x_table_dst_w = dst_w;
+        }
+        let mut buf = None;
+        for slot in &mut self.pool {
+            if let Some(arc) = slot
+                && Arc::strong_count(arc) == 1
+                && let Some(owned) = slot.take()
+                && let Ok(vec) = Arc::try_unwrap(owned)
+            {
+                buf = Some(vec);
+                break;
+            }
+        }
+        let mut dst = buf.unwrap_or_else(|| Vec::with_capacity(needed_dst));
+        resample_rgba_bilinear_with_table(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            dst_w,
+            dst_h,
+            &mut self.x_table,
+            &mut dst,
+        );
+        let arc = Arc::new(dst);
+        let mut stored = false;
+        for slot in &mut self.pool {
+            if slot.is_none() {
+                *slot = Some(Arc::clone(&arc));
+                stored = true;
+                break;
+            }
+        }
+        if !stored {
+            let idx = self.cursor % self.pool.len();
+            self.cursor = idx.wrapping_add(1) % self.pool.len();
+            self.pool[idx] = Some(Arc::clone(&arc));
+        }
+        Some(ScaledVideoFrame {
+            src_revision,
+            dst_w,
+            dst_h,
+            rgba: arc,
+        })
     }
 }
 
@@ -1561,5 +2028,60 @@ mod tests {
         let scaled_b = cache.get_or_scale(2, 7, &frame_b, 2, 2);
         assert_eq!(scaled_b.len(), 2 * 2 * 4);
         assert_eq!(&scaled_b[0..4], &[20, 40, 230, 255]);
+    }
+
+    #[test]
+    fn i420_bt709_simd_matches_reference_scalar_on_even_and_odd_dims() {
+        let reference = |w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8]| -> Vec<u8> {
+            let uv_w = w.div_ceil(2);
+            let mut out = vec![0u8; w * h * 4];
+            for py in 0..h {
+                for px in 0..w {
+                    let c = i32::from(y[py * w + px]) - 16;
+                    let d = i32::from(u[(py >> 1) * uv_w + (px >> 1)]) - 128;
+                    let e = i32::from(v[(py >> 1) * uv_w + (px >> 1)]) - 128;
+                    let y_term = 76_309 * c + 32_768;
+                    let off = (py * w + px) * 4;
+                    out[off] = ((y_term + 117_489 * e) >> 16).clamp(0, 255) as u8;
+                    out[off + 1] = ((y_term - 13_975 * d - 34_925 * e) >> 16).clamp(0, 255) as u8;
+                    out[off + 2] = ((y_term + 138_438 * d) >> 16).clamp(0, 255) as u8;
+                    out[off + 3] = 255;
+                }
+            }
+            out
+        };
+
+        for (w, h) in [(16usize, 8usize), (18, 6), (17, 7), (15, 5), (2, 2), (1, 1)] {
+            let uv_w = w.div_ceil(2);
+            let uv_h = h.div_ceil(2);
+            let y: Vec<u8> = (0..(w * h)).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+            let u: Vec<u8> = (0..(uv_w * uv_h)).map(|i| ((i * 53 + 29) % 256) as u8).collect();
+            let v: Vec<u8> = (0..(uv_w * uv_h)).map(|i| ((i * 71 + 97) % 256) as u8).collect();
+            let expected = reference(w, h, &y, &u, &v);
+            let mut actual = vec![0u8; w * h * 4];
+            write_i420_bt709_studio_planes_to_rgba8(w, h, &y, w, &u, uv_w, &v, uv_w, &mut actual);
+            assert_eq!(actual, expected, "mismatch for {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn background_frame_scaler_reuses_pool_and_matches_cache() {
+        let mut scaler = BackgroundFrameScaler::default();
+        let src = SharedVideoFrame {
+            width: 8,
+            height: 8,
+            codec_label: "H.264 (OpenH264)",
+            last_frame_yuv444: false,
+            rgba: Arc::new((0..(8 * 8 * 4)).map(|i| (i % 251) as u8).collect()),
+        };
+        let s1 = scaler.scale_frame(1, &src, 6, 4).expect("scaled 1");
+        let ptr1 = s1.rgba.as_ptr();
+        drop(s1);
+        let s2 = scaler.scale_frame(2, &src, 6, 4).expect("scaled 2");
+        assert_eq!(s2.rgba.as_ptr(), ptr1, "scaler pool must reuse freed buffer");
+
+        let mut cache = ScaledVideoCache::default();
+        let expected = cache.get_or_scale(1, 2, &src, 6, 4);
+        assert_eq!(s2.rgba.as_slice(), expected);
     }
 }

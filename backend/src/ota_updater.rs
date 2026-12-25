@@ -324,12 +324,10 @@ pub fn cleanup_stale_old_executables() {
         {
             // On Windows, `apply_windows_core_patch_in_place` spawns the new `.exe` right before
             // `app.exit(0)`; retry once after 1.5s once the old process releases its image lock.
-            let _ = std::thread::Builder::new()
-                .name("kuku-ota-old-sweep".into())
-                .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    sweep_stale_ota_artifacts_in_dirs(Some(&parent_buf), None);
-                });
+            let _ = crate::thread_guard::spawn_guarded_once("kuku-ota-old-sweep", move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                sweep_stale_ota_artifacts_in_dirs(Some(&parent_buf), None);
+            });
         }
     }
 }

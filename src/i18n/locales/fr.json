@@ -1311,6 +1311,7 @@
     "winEncoderSavedToast": "Préférence d'encodeur enregistrée. Active dès l'image suivante.",
     "hybridGfxLabsSectionTitle": "Fonctions expérimentales (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX revenu en vidéo classique ({reason})",
+    "degradedP2pSwitchedRelayToast": "Latence P2P élevée détectée — bascule automatique vers le relais",
     "telemGfxMode": "Mode GFX",
     "telemSharpCoverage": "Zone nette",
     "telemTilePerf": "Débit/Décod. tuiles",
@@ -3714,7 +3715,18 @@
     "dismissOnlyBtn": "Compris (sans avis)",
     "sendFeedbackBtn": "Envoyer avis",
     "submittingBtn": "Envoi…",
-    "feedbackSubmittedToast": "Avis envoyé (ticket {id})"
+    "feedbackSubmittedToast": "Avis envoyé (ticket {id})",
+    "historyBtn": "Versions précédentes",
+    "historyTitle": "Versions précédentes et retour arrière manuel",
+    "historyDesc": "Les mises à niveau natives complètes ne conservent pas d'instantané local de retour rapide. Vous pouvez télécharger manuellement une version officielle antérieure ci-dessous.",
+    "historyAndroidHint": "Sur Android, vous devez désinstaller l'APK actuel avant d'installer une version antérieure. Votre compte cloud et vos appareils liés restent intacts, mais les réglages locaux et autorisations seront réinitialisés.",
+    "historySkipTip": "Après la rétrogradation, cliquez sur « Ignorer cette version » dans l'avis de mise à jour pour éviter une mise à jour automatique.",
+    "historyPlatformLabel": "Plateforme : {platform}",
+    "historyLoading": "Chargement des versions précédentes…",
+    "historyEmpty": "Aucune version antérieure trouvée pour le moment. Vous pouvez consulter toutes les versions sur GitHub Releases.",
+    "historyCdnBtn": "Téléchargement CDN",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "Toutes les versions GitHub"
   },
   "oauthBind": {
     "cardTitle": "Comptes liés",

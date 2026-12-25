@@ -6,11 +6,9 @@ use std::time::{Duration, Instant};
 
 use cpui::{Key, KeyCode, Mods, Rect, Response, Shortcut, Ui};
 use kuku_proto::{
-    InputAckStatus, RemoteTargetSummary, SelfHostedRelayNode, StreamQualityPreset,
-    TransportPathKind, VideoFrameAck, VideoFrameCodec,
+    InputAckStatus, MeshNodeSummary, RemoteTargetSummary, SelfHostedRelayNode,
+    StreamQualityPreset, TransportPathKind, VideoFrameAck, VideoFrameCodec,
 };
-#[cfg(any(feature = "cloud", test))]
-use kuku_proto::MeshNodeSummary;
 #[cfg(feature = "cloud")]
 use kuku_remote::{CloudClient, smart_connect_mesh_node_with_options};
 #[cfg(all(not(feature = "cloud"), test))]
@@ -167,34 +165,67 @@ pub const ALL_REMOTE_KEYS: &[Key] = &[
     Key::F12,
 ];
 
-/// Converts `cpui` scroll deltas into KRP wire wheel scroll parameters `(line_units, dx, dy)`,
-/// returning `None` when both axes are effectively zero.
-pub fn compute_remote_wheel_scroll(
+const REMOTE_WHEEL_DELTA_PER_NOTCH: f32 = 120.0;
+const REMOTE_WHEEL_DELTA_CLAMP: f32 = 480.0;
+
+fn compute_remote_wheel_scroll_with_platform(
     scroll_x: f32,
     scroll_y: f32,
     scroll_notches: bool,
+    notch_px: f32,
+    smooth_mult: f32,
 ) -> Option<(bool, f32, f32)> {
     let has_x = scroll_x.is_finite() && scroll_x.abs() > 0.01;
     let has_y = scroll_y.is_finite() && scroll_y.abs() > 0.01;
     if !has_x && !has_y {
         return None;
     }
-    let mult = if scroll_notches || cfg!(target_os = "windows") {
+    let scale_axis = |s: f32| -> f32 {
+        if scroll_notches {
+            let notches = (s.abs() / notch_px).round().max(1.0);
+            (-s.signum() * notches * REMOTE_WHEEL_DELTA_PER_NOTCH)
+                .clamp(-REMOTE_WHEEL_DELTA_CLAMP, REMOTE_WHEEL_DELTA_CLAMP)
+        } else {
+            (-s * smooth_mult).clamp(-REMOTE_WHEEL_DELTA_CLAMP, REMOTE_WHEEL_DELTA_CLAMP)
+        }
+    };
+    let dx = if has_x { scale_axis(scroll_x) } else { 0.0 };
+    let dy = if has_y { scale_axis(scroll_y) } else { 0.0 };
+    Some((false, dx, dy))
+}
+
+/// Converts `cpui` scroll deltas into KRP wire wheel scroll parameters `(line_units, dx, dy)`,
+/// returning `None` when both axes are effectively zero.
+///
+/// - Discrete physical mouse wheel notches (`scroll_notches == true`): `cpui` converts
+///   `MouseScrollDelta::LineDelta` using `10.0` logical px/notch on macOS (`apple::wheel_line()`)
+///   and `63.0` logical px/notch (`3 lines * 21px`) on Windows/Linux. Each discrete tick snaps to
+///   an integer multiple of `WHEEL_DELTA` (`120.0`, clamped to `[-480.0, 480.0]`) so regular
+///   Windows Win32 apps, Windows Android emulators (`quantize_120`), and Linux
+///   (`PIXELS_PER_WHEEL_NOTCH = 120.0`) hosts scroll 1:1 with zero remainder drift.
+/// - Smooth trackpad / pixel scroll (`scroll_notches == false`): preserves continuous pixel deltas.
+pub fn compute_remote_wheel_scroll(
+    scroll_x: f32,
+    scroll_y: f32,
+    scroll_notches: bool,
+) -> Option<(bool, f32, f32)> {
+    let notch_px = if cfg!(target_os = "macos") {
+        10.0
+    } else {
+        63.0
+    };
+    let smooth_mult = if cfg!(target_os = "windows") {
         2.2
     } else {
         4.2
     };
-    let dx = if has_x {
-        (-scroll_x * mult).clamp(-480.0, 480.0)
-    } else {
-        0.0
-    };
-    let dy = if has_y {
-        (-scroll_y * mult).clamp(-480.0, 480.0)
-    } else {
-        0.0
-    };
-    Some((false, dx, dy))
+    compute_remote_wheel_scroll_with_platform(
+        scroll_x,
+        scroll_y,
+        scroll_notches,
+        notch_px,
+        smooth_mult,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +329,7 @@ pub struct ActiveRemoteSession {
     pub auto_clipboard: bool,
     pub auto_clipboard_flag: Arc<AtomicBool>,
     pub hibernated_flag: Arc<AtomicBool>,
+    pub hibernated_tx: watch::Sender<bool>,
     pub hibernation_epoch: Arc<AtomicU64>,
     pub hibernation_rpc_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_synced_local_clip_seq: Arc<AtomicU64>,
@@ -368,6 +400,7 @@ impl ActiveRemoteSession {
         if prev == hibernated {
             return;
         }
+        let _ = self.hibernated_tx.send(hibernated);
         let my_epoch = self.hibernation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let rpc_lock = Arc::clone(&self.hibernation_rpc_lock);
         let hib_epoch = Arc::clone(&self.hibernation_epoch);
@@ -467,6 +500,534 @@ impl ActiveRemoteSession {
         self.client.disconnect();
         self.registry_guard.unregister();
     }
+
+    pub fn silent_upgrade_snapshot(&self) -> LiteSilentUpgradeSnapshot {
+        LiteSilentUpgradeSnapshot {
+            host_id: self.host_id.clone(),
+            session_uid: self.session_uid,
+            existing_client: Arc::clone(&self.client),
+            transport_kind: self.transport_kind,
+            source_node: self.source_node.clone(),
+            hibernated: self.is_hibernated(),
+            selected_target_id: self.selected_target_id.clone(),
+            quality_preset: self.quality_preset,
+            max_fps: self.max_fps,
+            yuv444_enabled: self.yuv444_enabled,
+            data_saver: self.data_saver,
+        }
+    }
+
+    /// Hot-swaps the underlying KRP transport client in-place (e.g. Relay -> Direct P2P) while
+    /// keeping `self.video_buf` intact so the last rendered frame stays visible until the new
+    /// path's first IDR decodes (`0ms` black screen).
+    pub fn apply_hot_upgraded_client(
+        &mut self,
+        new_client: Arc<KrpRemoteClient>,
+        transport_kind: TransportPathKind,
+        probe_node: Option<MeshNodeSummary>,
+        backend: &Arc<RemoteAppState>,
+        ui_port: Arc<LiteUiPort>,
+        tx: UnboundedSender<LiteMsg>,
+    ) {
+        // 1) Stop old pump tasks first so tearing down old client never emits RemoteDisconnected.
+        let _ = self.stop_tx.send(true);
+
+        // 2) Register `new_client` in `backend.clients` and create its registry guard.
+        if let Ok(mut g) = backend.clients.lock() {
+            g.insert(self.host_id.clone(), Arc::clone(&new_client));
+        }
+        let new_registry_guard = Arc::new(ClientRegistryGuard {
+            clients: Arc::clone(&backend.clients),
+            host_id: self.host_id.clone(),
+            client: Arc::clone(&new_client),
+        });
+
+        // 3) Detach and close old client (`unregister` checks `Arc::ptr_eq`, keeping `new_client`).
+        self.client.set_clipboard_bundle_callback(None);
+        self.client.release_held_inputs_now();
+        self.client.disconnect();
+        self.registry_guard.unregister();
+
+        // 4) Re-install clipboard callback onto `new_client`.
+        install_lite_clipboard_callback(
+            &new_client,
+            &self.auto_clipboard_flag,
+            &self.last_remote_written_clip_seq,
+            &self.last_synced_local_clip_seq,
+            &self.clip_sync_lock,
+        );
+
+        // 5) Swap transport/client fields in-place while preserving `self.video_buf`.
+        self.addr = new_client.addr.clone();
+        self.transport_kind = transport_kind;
+        if probe_node.is_some() {
+            self.source_node = probe_node;
+        }
+        new_client.ensure_input_target_bound(Some(&self.selected_target_id));
+        self.client = Arc::clone(&new_client);
+        self.registry_guard = new_registry_guard;
+
+        // 6) Launch fresh video pump with `initial_reset_decoder = true`.
+        let (new_stop_tx, new_stop_rx) = watch::channel(false);
+        self.stop_tx = new_stop_tx;
+        spawn_video_pump(self, new_stop_rx, Arc::clone(&ui_port), tx.clone(), true);
+
+        // 7) Re-negotiate KuKu-GFX hybrid mode on `new_client` when active and not hibernated.
+        if self.hybrid_gfx_enabled && !self.is_hibernated() {
+            let tid = self.selected_target_id.clone();
+            let hid = self.host_id.clone();
+            let max_kbps = self.hybrid_max_patch_kbps;
+            let target_supports_hybrid_v1 = self
+                .targets
+                .iter()
+                .find(|t| t.id == tid)
+                .is_some_and(|t| t.capabilities.media.supports_hybrid_gfx_v1);
+            let allow_pure_tile_lite =
+                self.codec_pref == CodecPref::LosslessZlib || !target_supports_hybrid_v1;
+            let cli = Arc::clone(&new_client);
+            let ui_p = Arc::clone(&ui_port);
+            let msg_tx = tx;
+            drop(kuku_remote_backend::spawn_bg(async move {
+                if let Ok((active_pipeline, fallback_reason)) = cli
+                    .set_hybrid_gfx_mode(&tid, None, true, true, Some(max_kbps), allow_pure_tile_lite)
+                    .await
+                {
+                    let _ = msg_tx.send(LiteMsg::RemoteHybridGfxAck {
+                        host_id: hid,
+                        target_id: tid,
+                        active_pipeline,
+                        fallback_reason,
+                    });
+                    ui_p.wake();
+                }
+            }));
+        }
+    }
+}
+
+fn seed_initial_relay_fallback_backoff(backend: &RemoteAppState, host_id: &str) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = backend.silent_upgrade_backoff.lock() {
+        g.insert(
+            clean.to_owned(),
+            kuku_remote_backend::SilentUpgradeBackoffState {
+                failures: 0,
+                next_allowed_at: Instant::now() + Duration::from_millis(2_500),
+                last_udp_rebind_at: None,
+                udp_rebind_failures: 0,
+            },
+        );
+    }
+}
+
+/// Exponential backoff schedule (`8s -> 20s -> 45s -> 120s -> 300s`, capped at `45s` for same-LAN
+/// peers) applied after failed background Relay-to-DirectP2P silent upgrade probes.
+pub fn lite_silent_upgrade_backoff_duration(failures: u32, same_lan: bool) -> Duration {
+    let secs = match failures {
+        0 | 1 => 8,
+        2 => 20,
+        3 => 45,
+        4 => 120,
+        _ => 300,
+    };
+    let base = Duration::from_secs(secs);
+    if same_lan {
+        base.min(Duration::from_secs(45))
+    } else {
+        base
+    }
+}
+
+fn record_lite_silent_upgrade_failure(backend: &RemoteAppState, host_id: &str, same_lan: bool) {
+    let now = Instant::now();
+    if let Ok(mut g) = backend.silent_upgrade_backoff.lock() {
+        let entry = g
+            .entry(host_id.to_owned())
+            .or_insert(kuku_remote_backend::SilentUpgradeBackoffState {
+                failures: 0,
+                next_allowed_at: now,
+                last_udp_rebind_at: None,
+                udp_rebind_failures: 0,
+            });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next_allowed_at = now + lite_silent_upgrade_backoff_duration(entry.failures, same_lan);
+    }
+}
+
+/// Extracts sanitized `(lan_addrs, wan_addrs)` direct endpoint candidates from a saved bookmark,
+/// filtering out `ws://`, `wss://`, `peer:`, and stale ephemeral WAN `udp://` endpoints.
+pub fn collect_lite_silent_upgrade_bookmark_addrs(
+    bm: &kuku_remote::SavedHostBookmark,
+) -> (Vec<String>, Vec<String>) {
+    let mut lan_addrs: Vec<String> = Vec::new();
+    let mut wan_addrs: Vec<String> = Vec::new();
+    let mut push_norm = |norm: String, scope: kuku_remote::vault::SavedHostEndpointScope| {
+        let dest = match scope {
+            kuku_remote::vault::SavedHostEndpointScope::LocalLan
+            | kuku_remote::vault::SavedHostEndpointScope::OverlayMesh => &mut lan_addrs,
+            kuku_remote::vault::SavedHostEndpointScope::Custom => &mut wan_addrs,
+        };
+        if !dest.iter().any(|a| a.eq_ignore_ascii_case(&norm)) {
+            dest.push(norm);
+        }
+    };
+    if let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(&bm.addr) {
+        let scope = kuku_remote::vault::classify_endpoint_scope(&norm);
+        push_norm(norm, scope);
+    }
+    for ep in &bm.endpoints {
+        let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(&ep.addr) else {
+            continue;
+        };
+        push_norm(norm, ep.scope);
+    }
+    (lan_addrs, wan_addrs)
+}
+
+pub struct LiteSilentUpgradeSnapshot {
+    pub host_id: String,
+    pub session_uid: u64,
+    pub existing_client: Arc<KrpRemoteClient>,
+    pub transport_kind: TransportPathKind,
+    pub source_node: Option<MeshNodeSummary>,
+    pub hibernated: bool,
+    pub selected_target_id: String,
+    pub quality_preset: StreamQualityPreset,
+    pub max_fps: u32,
+    pub yuv444_enabled: bool,
+    pub data_saver: bool,
+}
+
+/// Silently probes Direct P2P paths in the background for an active Relay session, pre-warms the
+/// stream & verifies an initial decodable video frame, and emits [`LiteMsg::RemoteUpgraded`] for
+/// zero-black-screen in-place client cutover on the UI loop.
+pub async fn try_lite_silent_upgrade(
+    snap: LiteSilentUpgradeSnapshot,
+    backend: Arc<RemoteAppState>,
+    ui_port: Arc<LiteUiPort>,
+    tx: UnboundedSender<LiteMsg>,
+) {
+    Box::pin(kuku_remote::with_auto_reconnect_connect(
+        true,
+        try_lite_silent_upgrade_inner(snap, backend, ui_port, tx),
+    ))
+    .await;
+}
+
+async fn try_lite_silent_upgrade_inner(
+    snap: LiteSilentUpgradeSnapshot,
+    backend: Arc<RemoteAppState>,
+    ui_port: Arc<LiteUiPort>,
+    tx: UnboundedSender<LiteMsg>,
+) {
+    let clean_hid = snap.host_id.trim().to_owned();
+    let self_device_id = effective_local_device_id(&backend);
+    if clean_hid.is_empty()
+        || snap.hibernated
+        || !snap.existing_client.is_connected()
+        || snap.transport_kind == TransportPathKind::DirectP2p
+        || backend.device_route_override(&clean_hid)
+            == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
+        || kuku_remote::p2p_config::active_connection_route_mode()
+            == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
+        || kuku_remote::active_network_profile().force_relay_only
+        || (!self_device_id.is_empty() && clean_hid.eq_ignore_ascii_case(&self_device_id))
+        || kuku_remote_backend::ops::ensure_not_circular_control_target(&backend, &clean_hid)
+            .is_err()
+        || backend.active_kicked_host_reason(&clean_hid).is_some()
+    {
+        return;
+    }
+
+    let lock = backend.connect_lock_for(&format!("silent_upgrade:{clean_hid}"));
+    let Ok(_guard) = lock.try_lock() else {
+        return;
+    };
+
+    let now = Instant::now();
+    let blocked_by_backoff = backend
+        .silent_upgrade_backoff
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&clean_hid).map(|st| now < st.next_allowed_at))
+        .unwrap_or(false);
+    if blocked_by_backoff {
+        return;
+    }
+
+    kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
+
+    let pin_opt = backend.bookmarks.read().ok().and_then(|bms| {
+        bms.iter()
+            .find(|b| b.host_id == clean_hid)
+            .and_then(|b| b.security_pin.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    let (cloud_url, access_token, user_id) = backend
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
+
+    let active_sh = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None);
+    let active_sh_id = (snap.transport_kind == TransportPathKind::SelfHostedRelay)
+        .then(|| {
+            let relays = backend
+                .self_hosted_relays
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
+                &relays,
+                active_sh.as_ref(),
+                &snap.existing_client.addr,
+            )
+        })
+        .flatten();
+    let sh_for_punch = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(
+        &backend,
+        active_sh_id.as_deref(),
+    )
+    .or(active_sh);
+    if sh_for_punch.as_ref().is_some_and(|sh| {
+        sh.connection_mode
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
+    }) {
+        return;
+    }
+
+    #[cfg(feature = "cloud")]
+    let cloud_client = cloud_url.as_deref().map(CloudClient::new);
+    let effective_uid = user_id.or_else(|| {
+        sh_for_punch
+            .as_ref()
+            .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+    });
+
+    let mut fresh_node_opt: Option<MeshNodeSummary> = None;
+    #[cfg(feature = "cloud")]
+    if let (Some(cc), Some(tok)) = (
+        cloud_client.as_ref(),
+        access_token.as_deref().filter(|s| !s.trim().is_empty()),
+    ) && let Ok(Ok(nodes)) =
+        tokio::time::timeout(Duration::from_millis(1_800), cc.list_nodes(tok)).await
+    {
+        fresh_node_opt = nodes.into_iter().find(|n| n.device_id == clean_hid);
+    }
+    #[cfg(not(feature = "cloud"))]
+    let _ = (&cloud_url, &access_token);
+
+    if fresh_node_opt.is_none() {
+        fresh_node_opt = kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&backend)
+            .and_then(|nodes| nodes.into_iter().find(|n| n.device_id == clean_hid));
+    }
+
+    let probe_node = fresh_node_opt.or(snap.source_node).unwrap_or_else(|| {
+        let (fallback_lan_addrs, fallback_wan_addrs) = backend
+            .bookmarks
+            .read()
+            .ok()
+            .and_then(|bms| {
+                bms.iter()
+                    .find(|b| b.host_id == clean_hid)
+                    .map(collect_lite_silent_upgrade_bookmark_addrs)
+            })
+            .unwrap_or_default();
+        MeshNodeSummary {
+            device_id: clean_hid.clone(),
+            user_id: effective_uid.clone().unwrap_or_default(),
+            display_name: snap.existing_client.current_host_name(),
+            os_platform: snap.existing_client.host_platform.clone(),
+            node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: snap.existing_client.host_identity_pubkey_hex.clone(),
+            online: true,
+            krp_port: kuku_proto::DEFAULT_KRP_PORT,
+            lan_addrs: fallback_lan_addrs,
+            wan_addrs: fallback_wan_addrs,
+            wol_enabled: false,
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
+            requires_pin: pin_opt.is_some(),
+            targets: snap.existing_client.cached_targets(),
+            last_seen_ms: 0,
+            ext: kuku_proto::KrpExtBag::new(),
+        }
+    });
+
+    let same_lan_peer = kuku_remote::is_endpoint_on_local_lan(
+        &snap.existing_client.addr,
+        snap.existing_client.via_relay,
+    ) || probe_node
+        .lan_addrs
+        .iter()
+        .any(|a| kuku_remote::is_endpoint_on_local_lan(a, false));
+
+    let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
+    let self_os = kuku_remote_backend::current_os_label();
+
+    #[cfg(feature = "cloud")]
+    let direct_probe_res = kuku_remote::cloud::probe_direct_p2p_only_with_self_hosted(
+        cloud_client.as_ref(),
+        access_token.as_deref(),
+        effective_uid.as_deref(),
+        &self_device_id,
+        &self_name,
+        self_os,
+        &probe_node,
+        pin_opt,
+        sh_for_punch.as_ref(),
+    )
+    .await;
+    #[cfg(not(feature = "cloud"))]
+    let direct_probe_res = kuku_remote::cloud::probe_direct_p2p_local(
+        effective_uid.as_deref(),
+        &self_device_id,
+        &self_name,
+        self_os,
+        &probe_node,
+        pin_opt,
+        sh_for_punch.as_ref(),
+    )
+    .await;
+
+    let direct_client = match direct_probe_res {
+        Ok(client) => client,
+        Err(err) => {
+            if same_lan_peer {
+                let safe_err = kuku_remote::cloud::format_probe_error_sample(&clean_hid, &err);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.p2p",
+                    &format!(
+                        "silent_upgrade failed for same_lan peer target={clean_hid} err={safe_err}"
+                    ),
+                );
+            }
+            record_lite_silent_upgrade_failure(&backend, &clean_hid, same_lan_peer);
+            return;
+        }
+    };
+
+    if !snap.existing_client.is_connected() {
+        direct_client.disconnect();
+        return;
+    }
+
+    if direct_client.host_id != clean_hid
+        || kuku_remote_backend::ops::ensure_not_circular_control_target(
+            &backend,
+            &direct_client.host_id,
+        )
+        .is_err()
+    {
+        direct_client.disconnect();
+        record_lite_silent_upgrade_failure(&backend, &clean_hid, same_lan_peer);
+        return;
+    }
+
+    let relay_rtt = {
+        let r = snap.existing_client.live_rtt_ms();
+        (r > 0).then_some(r)
+    };
+    let direct_rtt = {
+        let r = direct_client.live_rtt_ms();
+        (r > 0).then_some(r)
+    };
+    if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+        snap.transport_kind,
+        relay_rtt,
+        direct_rtt,
+    ) {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.p2p",
+            &format!(
+                "silent_upgrade rejected due to degraded P2P RTT target={clean_hid} prev_kind={:?} relay_rtt={:?}ms direct_rtt={:?}ms",
+                snap.transport_kind, relay_rtt, direct_rtt
+            ),
+        );
+        direct_client.disconnect();
+        record_lite_silent_upgrade_failure(&backend, &clean_hid, same_lan_peer);
+        return;
+    }
+
+    // 1) Pre-warm stream subscription & state before cutover.
+    direct_client
+        .clone_stream_state_from(&snap.existing_client)
+        .await;
+    // 2) Re-apply Lite CPU OpenH264 stream quality cap so upgrading off `OfficialRelay` never
+    // floods single-threaded software decode with 144fps/4K frames.
+    let max_height_px =
+        crate::ui_remote::stream_quality_max_height_px(snap.quality_preset, snap.data_saver);
+    let _ = direct_client
+        .set_stream_quality_with_saver(
+            &snap.selected_target_id,
+            snap.quality_preset,
+            Some(snap.max_fps),
+            max_height_px,
+            None,
+            Some(true),
+            Some(snap.yuv444_enabled && !snap.data_saver),
+            Some(snap.data_saver),
+        )
+        .await;
+    // 3) Require a real decodable initial video frame before replacing the working Relay stream.
+    let require_initial_frame = snap.existing_client.is_stream_subscribed()
+        || snap.existing_client.frames.has_decodable_initial_frame();
+    let is_lan_direct = direct_client
+        .direct_network()
+        .is_some_and(kuku_remote::DirectNetwork::is_lan);
+    let initial_frame_timeout = Duration::from_millis(if is_lan_direct { 1_400 } else { 2_600 });
+    if require_initial_frame
+        && !direct_client
+            .wait_for_initial_video_frame(initial_frame_timeout)
+            .await
+    {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "lite.p2p",
+            &format!(
+                "silent_upgrade initial video frame timed out target={clean_hid} timeout={}ms",
+                initial_frame_timeout.as_millis()
+            ),
+        );
+        direct_client.disconnect();
+        record_lite_silent_upgrade_failure(&backend, &clean_hid, same_lan_peer);
+        return;
+    }
+
+    if !snap.existing_client.is_connected() {
+        direct_client.disconnect();
+        return;
+    }
+
+    if let Err(send_err) = tx.send(LiteMsg::RemoteUpgraded {
+        host_id: clean_hid,
+        session_uid: snap.session_uid,
+        new_client: crate::state::DebugClientRef(direct_client),
+        transport_kind: TransportPathKind::DirectP2p,
+        probe_node: Some(probe_node),
+    }) {
+        if let LiteMsg::RemoteUpgraded { new_client, .. } = send_err.0 {
+            new_client.0.disconnect();
+        }
+        return;
+    }
+    ui_port.wake();
 }
 
 pub async fn connect_direct(
@@ -808,6 +1369,11 @@ pub async fn connect_mesh_node(
     let mut session =
         setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
     session.source_node = Some(node);
+    if transport_kind != TransportPathKind::DirectP2p {
+        seed_initial_relay_fallback_backoff(&backend, &session.host_id);
+    } else {
+        backend.clear_silent_upgrade_backoff(&session.host_id);
+    }
     kuku_remote_backend::ops::record_connected_host_bookmark_with_candidates(
         &backend,
         &session.host_id,
@@ -894,6 +1460,11 @@ pub async fn connect_self_hosted_peer(
     }
     let session =
         setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
+    if transport_kind != TransportPathKind::DirectP2p {
+        seed_initial_relay_fallback_backoff(&backend, &session.host_id);
+    } else {
+        backend.clear_silent_upgrade_backoff(&session.host_id);
+    }
     kuku_remote_backend::ops::record_connected_host_bookmark_with_candidates(
         &backend,
         &session.host_id,
@@ -1393,53 +1964,14 @@ async fn setup_session_after_connect(
     let last_synced_local_file_clip_seq = Arc::new(AtomicU64::new(0));
     let last_remote_written_clip_seq = Arc::new(AtomicU64::new(0));
     let clip_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
-    {
-        let cb_enabled = Arc::clone(&auto_clipboard_flag);
-        let cb_last_remote = Arc::clone(&last_remote_written_clip_seq);
-        let cb_last_synced = Arc::clone(&last_synced_local_clip_seq);
-        let cb_clip_lock = Arc::clone(&clip_sync_lock);
-        client.set_clipboard_bundle_callback(Some(Arc::new(move |bundle| {
-            if !cb_enabled.load(Ordering::Acquire) {
-                return;
-            }
-            let enabled = Arc::clone(&cb_enabled);
-            let lr = Arc::clone(&cb_last_remote);
-            let ls = Arc::clone(&cb_last_synced);
-            let cl = Arc::clone(&cb_clip_lock);
-            drop(kuku_remote_backend::spawn_bg(async move {
-                let _clip_guard = cl.lock().await;
-                if !enabled.load(Ordering::Acquire) {
-                    return;
-                }
-                let enabled_blk = Arc::clone(&enabled);
-                let _ = tokio::task::spawn_blocking(move || {
-                    if !enabled_blk.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let wrote = if let Some(ref b64) = bundle.image_png_base64
-                        && !b64.trim().is_empty()
-                        && let Some(png) = kuku_remote::ws::base64_decode(b64.trim())
-                        && png.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
-                    {
-                        kuku_remote_backend::desktop_host::write_local_clipboard_image(&png).is_ok()
-                    } else if !bundle.text.is_empty() {
-                        kuku_remote_backend::desktop_host::set_clipboard(&bundle.text).is_ok()
-                    } else {
-                        false
-                    };
-                    if wrote {
-                        let new_seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
-                        if new_seq > 0 {
-                            lr.store(new_seq, Ordering::Release);
-                            ls.store(new_seq, Ordering::Release);
-                        }
-                    }
-                })
-                .await;
-            }));
-        })));
-        let _ = client.set_auto_clipboard(true).await;
-    }
+    install_lite_clipboard_callback(
+        &client,
+        &auto_clipboard_flag,
+        &last_remote_written_clip_seq,
+        &last_synced_local_clip_seq,
+        &clip_sync_lock,
+    );
+    let _ = client.set_auto_clipboard(true).await;
     let host_plat_lower = client.host_platform.to_ascii_lowercase();
     let virtual_display_hidpi =
         host_plat_lower.contains("mac") || host_plat_lower.contains("darwin");
@@ -1489,6 +2021,7 @@ async fn setup_session_after_connect(
         auto_clipboard: true,
         auto_clipboard_flag,
         hibernated_flag: Arc::new(AtomicBool::new(false)),
+        hibernated_tx: watch::channel(false).0,
         hibernation_epoch: Arc::new(AtomicU64::new(0)),
         hibernation_rpc_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_synced_local_clip_seq,
@@ -1503,8 +2036,61 @@ async fn setup_session_after_connect(
         rotated_frame_cache: None,
     };
 
-    spawn_video_pump(&session, stop_rx, ui_port, tx);
+    spawn_video_pump(&session, stop_rx, ui_port, tx, false);
     Ok(session)
+}
+
+fn install_lite_clipboard_callback(
+    client: &Arc<KrpRemoteClient>,
+    auto_clipboard_flag: &Arc<AtomicBool>,
+    last_remote_written_clip_seq: &Arc<AtomicU64>,
+    last_synced_local_clip_seq: &Arc<AtomicU64>,
+    clip_sync_lock: &Arc<tokio::sync::Mutex<()>>,
+) {
+    let cb_enabled = Arc::clone(auto_clipboard_flag);
+    let cb_last_remote = Arc::clone(last_remote_written_clip_seq);
+    let cb_last_synced = Arc::clone(last_synced_local_clip_seq);
+    let cb_clip_lock = Arc::clone(clip_sync_lock);
+    client.set_clipboard_bundle_callback(Some(Arc::new(move |bundle| {
+        if !cb_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let enabled = Arc::clone(&cb_enabled);
+        let lr = Arc::clone(&cb_last_remote);
+        let ls = Arc::clone(&cb_last_synced);
+        let cl = Arc::clone(&cb_clip_lock);
+        drop(kuku_remote_backend::spawn_bg(async move {
+            let _clip_guard = cl.lock().await;
+            if !enabled.load(Ordering::Acquire) {
+                return;
+            }
+            let enabled_blk = Arc::clone(&enabled);
+            let _ = tokio::task::spawn_blocking(move || {
+                if !enabled_blk.load(Ordering::Acquire) {
+                    return;
+                }
+                let wrote = if let Some(ref b64) = bundle.image_png_base64
+                    && !b64.trim().is_empty()
+                    && let Some(png) = kuku_remote::ws::base64_decode(b64.trim())
+                    && png.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+                {
+                    kuku_remote_backend::desktop_host::write_local_clipboard_image(&png).is_ok()
+                } else if !bundle.text.is_empty() {
+                    kuku_remote_backend::desktop_host::set_clipboard(&bundle.text).is_ok()
+                } else {
+                    false
+                };
+                if wrote {
+                    let new_seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+                    if new_seq > 0 {
+                        lr.store(new_seq, Ordering::Release);
+                        ls.store(new_seq, Ordering::Release);
+                    }
+                }
+            })
+            .await;
+        }));
+    })));
 }
 
 fn effective_local_device_id(backend: &RemoteAppState) -> String {
@@ -1570,13 +2156,14 @@ fn spawn_video_pump(
     mut stop_rx: watch::Receiver<bool>,
     ui_port: Arc<LiteUiPort>,
     tx: UnboundedSender<LiteMsg>,
+    initial_reset_decoder: bool,
 ) {
     let client = Arc::clone(&session.client);
     let video_buf = Arc::clone(&session.video_buf);
     let host_id = session.host_id.clone();
 
-    // Bounded sync_channel(16): preserves contiguous H.264 P-frame sequences while capping decode backlog.
-    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(16);
+    // Bounded sync_channel(4): low-latency decode backlog while preserving contiguous H.264 P-frames.
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
     let dec_buf = Arc::clone(&video_buf);
     let dec_ui_port = Arc::clone(&ui_port);
     let dec_client = Arc::clone(&client);
@@ -1588,6 +2175,7 @@ fn spawn_video_pump(
     let dec_hibernated = Arc::clone(&session.hibernated_flag);
     let dec_hib_epoch = Arc::clone(&session.hibernation_epoch);
     let pump_hibernated = Arc::clone(&session.hibernated_flag);
+    let mut pump_hib_rx = session.hibernated_tx.subscribe();
     let pump_hib_epoch = Arc::clone(&session.hibernation_epoch);
     let pump_auto_clip = Arc::clone(&session.auto_clipboard_flag);
     let pump_last_synced_clip = Arc::clone(&session.last_synced_local_clip_seq);
@@ -1598,7 +2186,17 @@ fn spawn_video_pump(
         .name("kuku-lite-vdec".to_owned())
         .spawn(move || {
             let mut decoder = SoftwareVideoDecoder::new();
+            let mut bg_scaler = crate::video_decoder::BackgroundFrameScaler::default();
             let mut tile_history_cache = kuku_remote::gfx_hybrid::KukuTileHistoryCache::new();
+            let publish_with_bg_scale =
+                |buf: &RemoteVideoBuffer,
+                 scaler: &mut crate::video_decoder::BackgroundFrameScaler,
+                 frame: crate::video_decoder::SharedVideoFrame| {
+                    let (dst_w, dst_h) = buf.desired_dst_size();
+                    let next_rev = buf.next_revision();
+                    let scaled = scaler.scale_frame(next_rev, &frame, dst_w, dst_h);
+                    buf.publish_with_scaled(frame, scaled);
+                };
             let mut first_h264_logged = false;
             let mut first_raw_logged = false;
             let mut last_dims: Option<(u32, u32)> = None;
@@ -1680,7 +2278,7 @@ fn spawn_video_pump(
                                         ),
                                     );
                                 }
-                                dec_buf.publish(composited);
+                                publish_with_bg_scale(&dec_buf, &mut bg_scaler, composited);
                                 dec_ui_port.wake();
                                 let _ = dec_client.send_video_ack(VideoFrameAck {
                                     acked_seq: seq,
@@ -1779,7 +2377,7 @@ fn spawn_video_pump(
                                                 decoder.sharp_coverage_pct(),
                                                 decoder.last_tile_decode_us(),
                                             );
-                                            dec_buf.publish(converged);
+                                            publish_with_bg_scale(&dec_buf, &mut bg_scaler, converged);
                                             dec_ui_port.wake();
                                         }
                                         Ok(None) => {}
@@ -1859,7 +2457,7 @@ fn spawn_video_pump(
                                     ),
                                 );
                             }
-                            dec_buf.publish(frame);
+                            publish_with_bg_scale(&dec_buf, &mut bg_scaler, frame);
                             dec_ui_port.wake();
                             let _ = dec_client.send_video_ack(VideoFrameAck {
                                 acked_seq: seq,
@@ -1925,7 +2523,7 @@ fn spawn_video_pump(
         let mut last_tile_seq = 0u32;
         let mut last_raw_seq = 0u32;
         let mut observed_epoch = active_frames.stream_epoch();
-        let mut reset_decoder = false;
+        let mut reset_decoder = initial_reset_decoder;
         let mut observed_hib_epoch = pump_hib_epoch.load(Ordering::Acquire);
         let mut last_kf_req = Instant::now() - Duration::from_secs(5);
         let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -1935,6 +2533,9 @@ fn spawn_video_pump(
                 break;
             }
             if !client.is_connected() || *disc_rx.borrow() {
+                if *stop_rx.borrow() {
+                    break;
+                }
                 let reason = client
                     .kicked_by_host_reason()
                     .unwrap_or_else(|| "Connection closed by remote host".to_owned());
@@ -1952,7 +2553,7 @@ fn spawn_video_pump(
                         }
                     }
                     _ = disc_rx.changed() => {}
-                    _ = tick.tick() => {}
+                    _ = pump_hib_rx.changed() => {}
                 }
                 continue;
             }
@@ -2035,6 +2636,10 @@ fn spawn_video_pump(
                         })
                         .is_err()
                     {
+                        if last_kf_req.elapsed() >= Duration::from_millis(500) {
+                            let _ = client.request_keyframe_with_loss_hint();
+                            last_kf_req = Instant::now();
+                        }
                         break;
                     }
                     // Advance seq ONLY after queuing succeeds so contiguous P-frames are never dropped.
@@ -3922,19 +4527,81 @@ mod tests {
         assert_eq!(compute_remote_wheel_scroll(0.0, 0.0, true), None);
         assert_eq!(compute_remote_wheel_scroll(0.005, -0.009, false), None);
 
-        let notched = compute_remote_wheel_scroll(0.0, 40.0, true).expect("notched y");
-        assert!(!notched.0);
-        assert_eq!(notched.1, 0.0);
-        assert!((notched.2 - (-88.0)).abs() < 0.01);
+        // Current host discrete wheel notches snap to exact multiples of `WHEEL_DELTA = 120.0`.
+        let host_notch_px = if cfg!(target_os = "macos") {
+            10.0
+        } else {
+            63.0
+        };
+        assert_eq!(
+            compute_remote_wheel_scroll(0.0, host_notch_px, true),
+            Some((false, 0.0, -120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll(0.0, -host_notch_px, true),
+            Some((false, 0.0, 120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll(0.0, host_notch_px * 2.0, true),
+            Some((false, 0.0, -240.0))
+        );
 
+        // Cross-OS verification: Windows & Linux (`notch_px = 63.0`: `3 lines * 21px`).
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, 40.0, true, 63.0, 2.2),
+            Some((false, 0.0, -120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, 63.0, true, 63.0, 2.2),
+            Some((false, 0.0, -120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, -63.0, true, 63.0, 2.2),
+            Some((false, 0.0, 120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, 126.0, true, 63.0, 4.2),
+            Some((false, 0.0, -240.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(-63.0, 126.0, true, 63.0, 2.2),
+            Some((false, 120.0, -240.0))
+        );
+
+        // Cross-OS verification: macOS (`notch_px = 10.0`: `apple::wheel_line()`).
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, 10.0, true, 10.0, 4.2),
+            Some((false, 0.0, -120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, 1.0, true, 10.0, 4.2),
+            Some((false, 0.0, -120.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(0.0, 20.0, true, 10.0, 4.2),
+            Some((false, 0.0, -240.0))
+        );
+
+        // Smooth pixel/trackpad scroll (`scroll_notches == false`) preserves existing multipliers.
         let expected_smooth_mult = if cfg!(target_os = "windows") { 2.2 } else { 4.2 };
         let smooth = compute_remote_wheel_scroll(-10.0, 20.0, false).expect("smooth xy");
         assert!(!smooth.0);
         assert!((smooth.1 - 10.0 * expected_smooth_mult).abs() < 0.01);
         assert!((smooth.2 - (-20.0 * expected_smooth_mult)).abs() < 0.01);
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(-10.0, 20.0, false, 63.0, 2.2),
+            Some((false, 22.0, -44.0))
+        );
+        assert_eq!(
+            compute_remote_wheel_scroll_with_platform(-10.0, 20.0, false, 10.0, 4.2),
+            Some((false, 42.0, -84.0))
+        );
 
         let clamped = compute_remote_wheel_scroll(-500.0, 500.0, true).expect("clamped");
         assert_eq!(clamped, (false, 480.0, -480.0));
+        let clamped_smooth =
+            compute_remote_wheel_scroll(-500.0, 500.0, false).expect("clamped smooth");
+        assert_eq!(clamped_smooth, (false, 480.0, -480.0));
     }
 
     #[test]
@@ -5250,5 +5917,123 @@ mod tests {
         session.shutdown();
         let _ = stop_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lite_silent_upgrade_backoff_schedule_caps_lan_vs_wan() {
+        assert_eq!(lite_silent_upgrade_backoff_duration(0, false), Duration::from_secs(8));
+        assert_eq!(lite_silent_upgrade_backoff_duration(1, false), Duration::from_secs(8));
+        assert_eq!(lite_silent_upgrade_backoff_duration(2, false), Duration::from_secs(20));
+        assert_eq!(lite_silent_upgrade_backoff_duration(3, false), Duration::from_secs(45));
+        assert_eq!(lite_silent_upgrade_backoff_duration(4, false), Duration::from_secs(120));
+        assert_eq!(lite_silent_upgrade_backoff_duration(5, false), Duration::from_secs(300));
+        assert_eq!(lite_silent_upgrade_backoff_duration(99, false), Duration::from_secs(300));
+
+        // Same-LAN peers share initial steps but cap at 45s instead of 300s.
+        assert_eq!(lite_silent_upgrade_backoff_duration(0, true), Duration::from_secs(8));
+        assert_eq!(lite_silent_upgrade_backoff_duration(1, true), Duration::from_secs(8));
+        assert_eq!(lite_silent_upgrade_backoff_duration(2, true), Duration::from_secs(20));
+        assert_eq!(lite_silent_upgrade_backoff_duration(3, true), Duration::from_secs(45));
+        assert_eq!(lite_silent_upgrade_backoff_duration(4, true), Duration::from_secs(45));
+        assert_eq!(lite_silent_upgrade_backoff_duration(5, true), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn collect_lite_silent_upgrade_bookmark_addrs_filters_relays_and_stale_wan_udp() {
+        use kuku_remote::vault::{SavedHostEndpoint, SavedHostEndpointScope};
+
+        let bm = kuku_remote::SavedHostBookmark {
+            host_id: "kcremote-test-1".to_owned(),
+            host_name: "Test Host".to_owned(),
+            addr: "peer:123456789".to_owned(),
+            security_pin: None,
+            host_identity_pubkey_hex: None,
+            peer_code: Some("123456789".to_owned()),
+            updated_at_ms: 1,
+            endpoints: vec![
+                SavedHostEndpoint {
+                    addr: "ws://relay.example.com:8080/v1/self-relay".to_owned(),
+                    scope: SavedHostEndpointScope::Custom,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "wss://relay.kukuvm.com/v1/relay/room".to_owned(),
+                    scope: SavedHostEndpointScope::Custom,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "peer:987654321".to_owned(),
+                    scope: SavedHostEndpointScope::Custom,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "udp://203.0.113.55:49152".to_owned(),
+                    scope: SavedHostEndpointScope::Custom,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "192.168.1.42:17582".to_owned(),
+                    scope: SavedHostEndpointScope::LocalLan,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "udp://192.168.1.42:17582".to_owned(),
+                    scope: SavedHostEndpointScope::LocalLan,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "100.64.10.2:17582".to_owned(),
+                    scope: SavedHostEndpointScope::OverlayMesh,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "203.0.113.55:17582".to_owned(),
+                    scope: SavedHostEndpointScope::Custom,
+                    last_ok_ms: 1,
+                },
+                SavedHostEndpoint {
+                    addr: "tcp://host.example.com:17582".to_owned(),
+                    scope: SavedHostEndpointScope::Custom,
+                    last_ok_ms: 1,
+                },
+            ],
+        };
+
+        let (lan_addrs, wan_addrs) = collect_lite_silent_upgrade_bookmark_addrs(&bm);
+        assert_eq!(
+            lan_addrs,
+            vec![
+                "192.168.1.42:17582".to_owned(),
+                "100.64.10.2:17582".to_owned(),
+            ]
+        );
+        assert_eq!(
+            wan_addrs,
+            vec![
+                "203.0.113.55:17582".to_owned(),
+                "host.example.com:17582".to_owned(),
+            ]
+        );
+
+        // Also verifies direct `bm.addr` is picked up when `endpoints` is empty, while relay `bm.addr` is ignored.
+        let direct_only_bm = kuku_remote::SavedHostBookmark {
+            host_id: "kcremote-test-2".to_owned(),
+            host_name: "LAN Only".to_owned(),
+            addr: "10.0.0.15:17582".to_owned(),
+            ..Default::default()
+        };
+        let (lan2, wan2) = collect_lite_silent_upgrade_bookmark_addrs(&direct_only_bm);
+        assert_eq!(lan2, vec!["10.0.0.15:17582".to_owned()]);
+        assert!(wan2.is_empty());
+
+        let wan_udp_bm = kuku_remote::SavedHostBookmark {
+            host_id: "kcremote-test-3".to_owned(),
+            host_name: "Stale WAN UDP".to_owned(),
+            addr: "udp://198.51.100.7:54321".to_owned(),
+            ..Default::default()
+        };
+        let (lan3, wan3) = collect_lite_silent_upgrade_bookmark_addrs(&wan_udp_bm);
+        assert!(lan3.is_empty());
+        assert!(wan3.is_empty());
     }
 }

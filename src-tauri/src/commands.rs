@@ -3545,8 +3545,6 @@ const SILENT_UPGRADE_BLACKHOLE_STRIKE_THRESHOLD: u32 = 2;
 const SILENT_UPGRADE_BLACKHOLE_FORCE_CLEAR_MIN_AGE: std::time::Duration =
     std::time::Duration::from_secs(15);
 const FORCE_RESUME_PROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const INITIAL_RELAY_FALLBACK_RECENT_DIRECT_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug)]
 struct DirectP2pBlackholeEntry {
@@ -4129,7 +4127,10 @@ async fn reconnect_host_via_relay_inner(
         let mut exclude_ids: Vec<String> = Vec::new();
         let mut next_standby_hint: Option<String> = None;
         let mut last_relay_err = String::new();
-        for _attempt in 0..2u8 {
+        let mut tried_official_node = false;
+        let mut max_attempts: usize = 2;
+        let mut attempt: usize = 0;
+        while attempt < max_attempts {
             let ticket = match cloud
                 .open_relay_session_smart_with_controller(
                     &tok,
@@ -4149,12 +4150,42 @@ async fn reconnect_host_via_relay_inner(
                     break;
                 }
             };
+            let is_community_node = ticket
+                .relay_node_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("usrnode-"));
+            if !is_community_node {
+                tried_official_node = true;
+            }
             if !ticket.standby_candidates.is_empty() {
-                next_standby_hint = ticket
-                    .standby_candidates
-                    .iter()
-                    .find(|cand| !exclude_ids.contains(&cand.node_id))
-                    .map(|cand| cand.node_id.clone());
+                max_attempts = 3;
+                let cur_id = ticket.relay_node_id.as_deref();
+                next_standby_hint = if !tried_official_node && is_community_node {
+                    ticket
+                        .standby_candidates
+                        .iter()
+                        .find(|cand| {
+                            !cand.node_id.starts_with("usrnode-")
+                                && !exclude_ids.contains(&cand.node_id)
+                                && cur_id != Some(cand.node_id.as_str())
+                        })
+                        .or_else(|| {
+                            ticket.standby_candidates.iter().find(|cand| {
+                                !exclude_ids.contains(&cand.node_id)
+                                    && cur_id != Some(cand.node_id.as_str())
+                            })
+                        })
+                        .map(|cand| cand.node_id.clone())
+                } else {
+                    ticket
+                        .standby_candidates
+                        .iter()
+                        .find(|cand| {
+                            !exclude_ids.contains(&cand.node_id)
+                                && cur_id != Some(cand.node_id.as_str())
+                        })
+                        .map(|cand| cand.node_id.clone())
+                };
                 kuku_remote::cloud::cache_standby_official_relay_candidates(
                     cloud.base_url(),
                     ticket.standby_candidates.clone(),
@@ -4162,8 +4193,34 @@ async fn reconnect_host_via_relay_inner(
             } else {
                 next_standby_hint = None;
             }
+            let cloud_is_local = cloud.base_url().contains("127.0.0.1")
+                || cloud.base_url().contains("localhost")
+                || cloud.base_url().contains("[::1]");
             let ctrl_ws_url = ticket.controller_ws_url();
-            match KrpRemoteClient::connect_via_relay_with_account(
+            if !cloud_is_local {
+                if kuku_remote::cloud::is_ssrf_internal_ws_target(&ctrl_ws_url, false) {
+                    last_relay_err = "blocked unsafe non-global relay target".to_owned();
+                    if let Some(failed_id) = ticket.relay_node_id {
+                        exclude_ids.push(failed_id);
+                        attempt += 1;
+                        continue;
+                    }
+                    break;
+                }
+                kuku_remote::ws::mark_public_wan_relay_target(&ctrl_ws_url);
+            }
+            let ctrl_meter =
+                kuku_remote::ws::get_or_create_relay_byte_meter(&ticket.session_id, "controller");
+            let mut meter_guard = kuku_remote::cloud::RelayMeterDropGuard::new(
+                ticket.session_id.clone(),
+                "controller",
+            );
+            let e2ee_wait_override = Some(std::time::Duration::from_millis(if attempt == 0 {
+                4_500
+            } else {
+                6_000
+            }));
+            match kuku_remote::cloud::connect_via_relay_with_account_and_e2ee_wait(
                 &ctrl_ws_url,
                 TransportPathKind::OfficialRelay,
                 &local_client_name,
@@ -4171,6 +4228,7 @@ async fn reconnect_host_via_relay_inner(
                 pin_opt.clone(),
                 Some(tok.clone()),
                 uid_opt.clone(),
+                e2ee_wait_override,
             )
             .await
             {
@@ -4244,9 +4302,23 @@ async fn reconnect_host_via_relay_inner(
                     ) {
                         return Ok(live_view);
                     }
+                    meter_guard.defuse();
+                    kuku_remote::cloud::spawn_controller_relay_receipt_reporter(
+                        cloud.clone(),
+                        tok.clone(),
+                        ticket.session_id.clone(),
+                        ctrl_meter,
+                    );
                     return Ok(view);
                 }
                 Err(err) => {
+                    drop(meter_guard);
+                    if kuku_remote::cloud::is_terminal_host_auth_error(&err) {
+                        if let Some(ref mut p) = pin_opt {
+                            kuku_remote::zeroize_string(p);
+                        }
+                        return Err(err);
+                    }
                     last_relay_err = err;
                     if let Some(failed_id) = ticket.relay_node_id {
                         exclude_ids.push(failed_id);
@@ -4255,6 +4327,7 @@ async fn reconnect_host_via_relay_inner(
                     }
                 }
             }
+            attempt += 1;
         }
         if let Some(ref mut p) = pin_opt {
             kuku_remote::zeroize_string(p);
@@ -4284,11 +4357,20 @@ fn is_private_lan_endpoint_str(addr: &str) -> bool {
     };
     match sa.ip() {
         std::net::IpAddr::V4(v4) => {
+            let is_unattached_sdwan_10_126 = v4.octets()[0] == 10
+                && v4.octets()[1] == 126
+                && kuku_remote::discovery::find_local_physical_lan_bind_v4(v4).is_none();
             v4.is_loopback()
                 || (kuku_remote::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
-                    && !kuku_remote::discovery::is_cgnat_or_sdwan_ipv4(v4))
+                    && !kuku_remote::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                    && !kuku_remote::is_overlay_ip(std::net::IpAddr::V4(v4))
+                    && !is_unattached_sdwan_10_126)
         }
-        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || ((v6.is_unicast_link_local() || v6.is_unique_local())
+                    && !kuku_remote::is_overlay_ip(std::net::IpAddr::V6(v6)))
+        }
     }
 }
 
@@ -4329,19 +4411,20 @@ fn finalize_direct_dial_order(
     dial_order
 }
 
-/// Exponential backoff schedule (`25s -> 60s -> 150s -> 300s` cap) applied after each failed
+/// Exponential backoff schedule (`8s -> 20s -> 45s -> 120s -> 300s` cap) applied after each failed
 /// background Relay-to-DirectP2P upgrade probe when local NICs have not changed.
 pub(crate) fn silent_upgrade_probe_backoff_duration(failures: u32) -> std::time::Duration {
     let secs = match failures {
-        0 | 1 => 25,
-        2 => 60,
-        3 => 150,
+        0 | 1 => 8,
+        2 => 20,
+        3 => 45,
+        4 => 120,
         _ => 300,
     };
     std::time::Duration::from_secs(secs)
 }
 
-/// Locality-aware silent upgrade backoff: caps `SameLan` peers at `<= 60s` so local LAN recovery
+/// Locality-aware silent upgrade backoff: caps `SameLan` peers at `<= 45s` so local LAN recovery
 /// after Wi-Fi/TUN wake jitter does not stall for 5 minutes.
 pub(crate) fn silent_upgrade_probe_backoff_duration_for_locality(
     failures: u32,
@@ -4349,7 +4432,7 @@ pub(crate) fn silent_upgrade_probe_backoff_duration_for_locality(
 ) -> std::time::Duration {
     let base = silent_upgrade_probe_backoff_duration(failures);
     if same_lan {
-        base.min(std::time::Duration::from_secs(60))
+        base.min(std::time::Duration::from_secs(45))
     } else {
         base
     }
@@ -4371,22 +4454,19 @@ fn record_initial_relay_fallback_backoff(
     host_id: &str,
     was_recently_direct: bool,
 ) {
-    if was_recently_direct {
-        let now = std::time::Instant::now();
-        if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
-            let entry = g
-                .entry(host_id.to_owned())
-                .or_insert(crate::SilentUpgradeBackoffState {
-                    failures: 0,
-                    next_allowed_at: now,
-                    last_udp_rebind_at: None,
-                    udp_rebind_failures: 0,
-                });
-            entry.failures = 0;
-            entry.next_allowed_at = now + INITIAL_RELAY_FALLBACK_RECENT_DIRECT_GRACE;
-        }
-    } else {
-        record_silent_upgrade_failure(state, host_id);
+    let now = std::time::Instant::now();
+    if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
+        let entry = g
+            .entry(host_id.to_owned())
+            .or_insert(crate::SilentUpgradeBackoffState {
+                failures: 0,
+                next_allowed_at: now,
+                last_udp_rebind_at: None,
+                udp_rebind_failures: 0,
+            });
+        entry.failures = 0;
+        entry.next_allowed_at =
+            now + std::time::Duration::from_millis(if was_recently_direct { 1_500 } else { 2_200 });
     }
 }
 
@@ -4567,30 +4647,46 @@ async fn try_silent_upgrade_connection_inner(
                             .and_then(|b| b.security_pin.clone())
                     })
                 });
-            let (_url_opt, token_opt, self_uid_opt) = state
+            let (token_opt, effective_uid, lease_opt, effective_client_id) = state
                 .account
                 .read()
-                .map(|a| {
+                .map(|acc| {
+                    let cid = if acc.signed_in
+                        && acc.trust_mode == "piv_portable"
+                        && !acc.device_id.trim().is_empty()
+                    {
+                        acc.device_id.trim().to_owned()
+                    } else {
+                        state.device_id.clone()
+                    };
                     (
-                        a.cloud_url.clone(),
-                        a.access_token.clone(),
-                        a.lease.as_ref().map(|l| l.user_id.clone()),
+                        acc.access_token.clone(),
+                        acc.lease.as_ref().map(|l| l.user_id.clone()),
+                        acc.lease.clone(),
+                        cid,
                     )
                 })
-                .unwrap_or((None, None, None));
-            let effective_uid = self_uid_opt;
+                .unwrap_or_else(|_| (None, None, None, state.device_id.clone()));
             let local_client_name = crate::resolve_local_device_name(&state.data_dir);
             if let Some(lan_addr) =
                 kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
                 && let Ok(Ok(lan_client)) = tokio::time::timeout(
                     std::time::Duration::from_millis(650),
-                    KrpRemoteClient::connect_with_account(
-                        &lan_addr,
-                        &local_client_name,
-                        current_os_label(),
-                        pin_opt,
-                        token_opt,
-                        effective_uid,
+                    kuku_remote::cloud::with_expected_target_host_id(
+                        clean_hid,
+                        KrpRemoteClient::connect_probe_with_handoff(
+                            &lan_addr,
+                            Some(clean_hid),
+                            &effective_client_id,
+                            &local_client_name,
+                            pin_opt.as_deref(),
+                            token_opt.as_deref(),
+                            effective_uid.as_deref(),
+                            lease_opt.as_ref(),
+                            false,
+                            None,
+                            2,
+                        ),
                     ),
                 )
                 .await
@@ -14958,20 +15054,24 @@ mod ipc_stack_budget_tests {
     #[test]
     fn silent_upgrade_and_udp_rebind_backoff_schedules_enforce_anti_storm_caps() {
         assert_eq!(
+            silent_upgrade_probe_backoff_duration(0),
+            std::time::Duration::from_secs(8)
+        );
+        assert_eq!(
             silent_upgrade_probe_backoff_duration(1),
-            std::time::Duration::from_secs(25)
+            std::time::Duration::from_secs(8)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(2),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_secs(20)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(3),
-            std::time::Duration::from_secs(150)
+            std::time::Duration::from_secs(45)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(4),
-            std::time::Duration::from_secs(300)
+            std::time::Duration::from_secs(120)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(5),
@@ -14983,19 +15083,19 @@ mod ipc_stack_budget_tests {
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration_for_locality(1, true),
-            std::time::Duration::from_secs(25)
+            std::time::Duration::from_secs(8)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration_for_locality(2, true),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_secs(20)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration_for_locality(3, true),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_secs(45)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration_for_locality(99, true),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_secs(45)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration_for_locality(99, false),
@@ -15018,6 +15118,19 @@ mod ipc_stack_budget_tests {
             udp_rebind_backoff_duration(50),
             std::time::Duration::from_secs(120)
         );
+    }
+
+    #[test]
+    fn private_lan_endpoint_excludes_easytier_and_tailscale_overlays() {
+        assert!(is_private_lan_endpoint_str("127.0.0.1:17582"));
+        assert!(is_private_lan_endpoint_str("[::1]:17582"));
+        assert!(is_private_lan_endpoint_str("192.168.1.25:17582"));
+        assert!(!is_private_lan_endpoint_str("100.81.12.3:17582"));
+        assert!(!is_private_lan_endpoint_str("26.14.88.5:17582"));
+        assert!(!is_private_lan_endpoint_str("10.126.126.9:17582"));
+        assert!(!is_private_lan_endpoint_str("[fd7a:115c:a1e0::202]:17582"));
+        assert!(!is_private_lan_endpoint_str("[2408:821a:1111:2222::8]:17582"));
+        assert!(!is_private_lan_endpoint_str("wss://relay.kukuvm.com/v1/relay/s1"));
     }
 
     #[test]
@@ -15858,7 +15971,28 @@ mod tests {
             .expect("grace entry must be inserted");
         assert_eq!(st.failures, 0);
         let grace = st.next_allowed_at.saturating_duration_since(before);
-        assert!(grace >= std::time::Duration::from_secs(2) && grace <= std::time::Duration::from_secs(4));
+        assert!(
+            grace >= std::time::Duration::from_millis(1_000)
+                && grace <= std::time::Duration::from_millis(1_700),
+            "expected ~1.5s recent-direct grace, got {grace:?}"
+        );
+
+        let before_cold = std::time::Instant::now();
+        record_initial_relay_fallback_backoff(&state, hid, false);
+        let st_cold = state
+            .silent_upgrade_backoff
+            .lock()
+            .unwrap()
+            .get(hid)
+            .cloned()
+            .expect("cold initial fallback entry must be inserted");
+        assert_eq!(st_cold.failures, 0);
+        let cold_grace = st_cold.next_allowed_at.saturating_duration_since(before_cold);
+        assert!(
+            cold_grace >= std::time::Duration::from_millis(1_700)
+                && cold_grace <= std::time::Duration::from_millis(2_400),
+            "expected ~2.2s initial fallback grace so t=3s App probe runs on schedule, got {cold_grace:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

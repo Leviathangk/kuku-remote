@@ -457,6 +457,25 @@ pub fn generate_stride_predicted_ports(base_port: u16, stride: i16, count: usize
     out
 }
 
+/// Advances the stride anchor past any remaining unanswered in-flight STUN probes transmitted
+/// after `last_observed_idx` so predicted ports target the peer's next NAT flow rather than
+/// already-consumed STUN slots.
+pub(crate) fn compute_stride_predicted_ports_after_batch(
+    total_sent: usize,
+    last_observed_idx: usize,
+    last_port: u16,
+    stride: i16,
+    count: usize,
+) -> Vec<u16> {
+    if stride == 0 || stride.unsigned_abs() > 64 || count == 0 {
+        return Vec::new();
+    }
+    let unacked_tail = total_sent.saturating_sub(1).saturating_sub(last_observed_idx) as i32;
+    let anchor_raw = i32::from(last_port) + i32::from(stride) * unacked_tail;
+    let anchor_port = anchor_raw.clamp(1024, 65535) as u16;
+    generate_stride_predicted_ports(anchor_port, stride, count)
+}
+
 /// Generates distinct pseudo-random UDP target ports (`1024..=65535`) for Birthday Paradox hole
 /// punching against `SymmetricHard` NATs, biasing ~85% into the peer's ephemeral allocation band.
 pub fn generate_birthday_probe_ports(observed_port_hint: Option<u16>, count: usize) -> Vec<u16> {
@@ -1566,9 +1585,15 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
         }
     }
     if stride != 0
-        && let Some(&last_sa) = ordered_addrs.last()
+        && let Some(&(last_idx, last_sa, _)) = observed.last()
     {
-        for p in generate_stride_predicted_ports(last_sa.port(), stride, 3) {
+        for p in compute_stride_predicted_ports_after_batch(
+            sent_reqs.len(),
+            last_idx,
+            last_sa.port(),
+            stride,
+            5,
+        ) {
             let cand = SocketAddr::new(last_sa.ip(), p);
             if !out.contains(&cand) {
                 out.push(cand);
@@ -2029,5 +2054,27 @@ mod tests {
             (NatBehaviorKind::SymmetricEasyInc, 2)
         );
         assert!(generate_stride_predicted_ports(40000, i16::MIN, 4).is_empty());
+    }
+
+    #[test]
+    fn stride_prediction_advances_past_inflight_unanswered_stun_probes() {
+        // 6 STUN probes sent (indices 0..=5), last observed is idx=2 at port 40004 with stride +2:
+        // unacked tail = 3 (indices 3, 4, 5) -> anchor = 40010 -> predicts starting at 40012.
+        let inc = compute_stride_predicted_ports_after_batch(6, 2, 40004, 2, 5);
+        assert_eq!(inc, generate_stride_predicted_ports(40010, 2, 5));
+        assert!(inc.contains(&40012));
+
+        // Negative stride -1: 5 sent, last observed idx=1 at port 40010:
+        // unacked tail = 3 (indices 2, 3, 4) -> anchor = 40007 -> predicts starting at 40006.
+        let dec = compute_stride_predicted_ports_after_batch(5, 1, 40010, -1, 5);
+        assert_eq!(dec, generate_stride_predicted_ports(40007, -1, 5));
+        assert!(dec.contains(&40006));
+
+        // When the last transmitted probe itself replied (no unanswered tail), anchor stays unchanged.
+        let no_tail = compute_stride_predicted_ports_after_batch(4, 3, 45000, 3, 5);
+        assert_eq!(no_tail, generate_stride_predicted_ports(45000, 3, 5));
+
+        assert!(compute_stride_predicted_ports_after_batch(4, 1, 40000, 0, 5).is_empty());
+        assert!(compute_stride_predicted_ports_after_batch(4, 1, 40000, 2, 0).is_empty());
     }
 }

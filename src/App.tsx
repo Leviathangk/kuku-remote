@@ -118,6 +118,7 @@ import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
   EXT_ID_GFX_TILE_PATCH_BATCH_V1,
   EXT_ID_GFX_TILE_PATCH_BATCH_V2,
+  getLastTileBatchParseErrorReason,
   KukuCursorBitmapLruCache,
   KukuTileDecoder,
   KukuTileHistoryCache,
@@ -596,10 +597,18 @@ function formatActiveCodecLabel(codec: ActiveVideoCodecKind): string {
   return "H.264 Zero-Delay";
 }
 
+export function resolveEffectiveWirePreferredCodec(
+  pref: PreferredVideoCodec,
+  decoderMode: VideoDecoderMode
+): PreferredVideoCodec {
+  return decoderMode === "software" ? (pref === "auto" ? "auto" : "h264") : pref;
+}
+
 function computeCodecSubscriptionFlags(
   support: H264CodecSupport | null,
   pref: PreferredVideoCodec,
-  failed: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean }
+  failed: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean },
+  decoderMode?: VideoDecoderMode
 ): {
   preferH264: boolean;
   preferHevc: boolean;
@@ -608,6 +617,17 @@ function computeCodecSubscriptionFlags(
   preferredCodec: PreferredVideoCodec;
 } {
   const canH264 = Boolean(support && !failed.h264);
+  if (decoderMode === "software") {
+    // Alt codecs (HEVC/AV1/VP9) have no usable WebCodecs software path on most devices; negotiating
+    // them only causes a failed configure, a resubscribe and an extra IDR on every connect.
+    return {
+      preferH264: canH264,
+      preferHevc: false,
+      preferAv1: false,
+      preferVp9: false,
+      preferredCodec: resolveEffectiveWirePreferredCodec(pref, decoderMode),
+    };
+  }
   const canHevc = Boolean(canH264 && support?.hevcCodec && !failed.hevc);
   const canAv1 = Boolean(canH264 && support?.av1Codec && !failed.av1);
   const canVp9 = Boolean(canH264 && support?.vp9Codec && !failed.vp9);
@@ -1675,6 +1695,7 @@ export default function App() {
     untilMs: 0,
     remainingDrops: 0,
   });
+  const tileHistorySelfHealTimestampsRef = useRef<number[]>([]);
   const armTileHistoryEpochGrace = useCallback((nowPerf?: number) => {
     const base = typeof nowPerf === "number" ? nowPerf : performance.now();
     epochResetGraceRef.current = {
@@ -2070,6 +2091,8 @@ export default function App() {
   const [stageWindowPayload, setStageWindowPayload] = useState<StageWindowTabsPayload | null>(null);
   const [stageMergeHover, setStageMergeHover] = useState<StageTabMergeHoverEvent | null>(null);
   const [mainWindowVisible, setMainWindowVisible] = useState<boolean>(true);
+  const mainWindowVisibleRef = useRef<boolean>(true);
+  mainWindowVisibleRef.current = mainWindowVisible;
   const stageWindowPayloadRef = useRef<StageWindowTabsPayload | null>(null);
   stageWindowPayloadRef.current = stageWindowPayload;
   const selectedTargetIdRef = useRef<string | null>(selectedTargetId);
@@ -2204,6 +2227,8 @@ export default function App() {
   const lastRxH264SeqRef = useRef<number>(0);
   const latestBackendFrameSeqRef = useRef<number>(0);
   const checkWedgedFrameWsRef = useRef<(() => void) | null>(null);
+  const wsLaggingSinceMsRef = useRef<number>(0);
+  const wsWedgedRecoveryCountRef = useRef<number>(0);
   const zeroFrameRelayFailoverHostRef = useRef<{
     hostId: string;
     untilMs: number;
@@ -2218,12 +2243,37 @@ export default function App() {
     }
     return true;
   };
+  const DEGRADED_P2P_RELAY_HOLD_MS = 10 * 60_000;
+  const DEGRADED_P2P_TRANSIENT_RETRY_MS = 60_000;
+  const DEGRADED_P2P_HIGH_RTT_THRESHOLD_MS = 850;
+  const DEGRADED_P2P_HIGH_RTT_STREAK_LIMIT = 5;
+  const degradedP2pRelayHoldByHostRef = useRef<Map<string, number>>(new Map());
+  const zeroFrameFailoverConsentHostRef = useRef<string | null>(null);
+  const degradedP2pHighRttStreakRef = useRef<{ hostId: string; streak: number }>({
+    hostId: "",
+    streak: 0,
+  });
+  const isDegradedP2pRelayHoldActive = (hostId: string): boolean => {
+    const until = degradedP2pRelayHoldByHostRef.current.get(hostId);
+    if (!until) return false;
+    if (Date.now() >= until) {
+      degradedP2pRelayHoldByHostRef.current.delete(hostId);
+      return false;
+    }
+    return true;
+  };
   const zeroFrameRelayFailoverPromiseRef = useRef<{
     hostId: string;
     promise: Promise<boolean>;
   } | null>(null);
   const triggerZeroFrameRelayFailoverRef = useRef<
-    ((hostId: string, preferredTargetId?: string | null) => Promise<boolean>) | null
+    | ((
+        hostId: string,
+        preferredTargetId?: string | null,
+        allowOfficialFallback?: boolean,
+        onConsentApproved?: (switched: boolean) => void
+      ) => Promise<boolean>)
+    | null
   >(null);
   const renderedFramesInSessionRef = useRef<number>(0);
   // Bounded 6-entry LRU cache of detached snapshot canvases for instant multi-tab host switching.
@@ -2661,10 +2711,10 @@ export default function App() {
     const pollMcpStates = (isPeriodic = false) => {
       if (isStandaloneSession) return;
       if (typeof document !== "undefined") {
-        if (document.hidden) return;
-        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
+        if (document.hidden || !mainWindowVisibleRef.current) return;
+        if (isPeriodic && !document.hasFocus()) {
           const now = Date.now();
-          if (now - lastUnfocusedMcpPollAt < 15000) return;
+          if (now - lastUnfocusedMcpPollAt < 30000) return;
           lastUnfocusedMcpPollAt = now;
         }
       }
@@ -5676,10 +5726,10 @@ export default function App() {
     let lastUnfocusedAgentPollAt = 0;
     const pollAgentHostStatus = (isPeriodic = false) => {
       if (typeof document !== "undefined") {
-        if (document.hidden) return;
-        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
+        if (document.hidden || !mainWindowVisibleRef.current) return;
+        if (isPeriodic && !document.hasFocus()) {
           const now = Date.now();
-          if (now - lastUnfocusedAgentPollAt < 15000) return;
+          if (now - lastUnfocusedAgentPollAt < 30000) return;
           lastUnfocusedAgentPollAt = now;
         }
       }
@@ -5834,12 +5884,15 @@ export default function App() {
     const jitterMs = Math.floor(Math.random() * 5000);
     let lastFocusCloudSyncAt = 0;
     const syncCloud = (isPeriodic = false) => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      if (
+        typeof document !== "undefined" &&
+        (document.hidden || !mainWindowVisibleRef.current)
+      ) {
+        return;
+      }
       if (isPeriodic && lastCloudNodesSyncedAtRef.current > 0) {
         const isUnfocused =
-          typeof document !== "undefined" &&
-          hostsLatestRef.current.length > 0 &&
-          !document.hasFocus();
+          typeof document !== "undefined" && !document.hasFocus();
         const targetIntervalMs = (isUnfocused ? 60_000 : 30_000) + jitterMs;
         if (Date.now() - lastCloudNodesSyncedAtRef.current < targetIntervalMs) {
           return;
@@ -5914,7 +5967,9 @@ export default function App() {
       if (busy) return;
       if (
         typeof document !== "undefined" &&
-        (document.hidden || document.visibilityState === "hidden")
+        (document.hidden ||
+          document.visibilityState === "hidden" ||
+          !mainWindowVisibleRef.current)
       ) {
         return;
       }
@@ -5922,10 +5977,10 @@ export default function App() {
       if (isPeriodic) {
         const minInterval =
           activeSection !== "devices"
-            ? 20_000
+            ? 30_000
             : typeof document !== "undefined" && !document.hasFocus()
-              ? 15_000
-              : 10_000;
+              ? 60_000
+              : 20_000;
         if (now - lastScanAt < minInterval - 500) {
           return;
         }
@@ -6033,10 +6088,11 @@ export default function App() {
       return [pair.slice(0, idx), pair.slice(idx + 2)] as const;
     });
 
+    const knownDhash = new Map<string, string>();
     const captureAll = async () => {
       if (
         typeof document !== "undefined" &&
-        (document.hidden || !document.hasFocus())
+        (document.hidden || !document.hasFocus() || !mainWindowVisibleRef.current)
       ) {
         return;
       }
@@ -6044,11 +6100,18 @@ export default function App() {
         pairs.map(async ([hostId, targetId]) => {
           if (cancelled) return;
           try {
-            const dataUrl = await remoteApi.captureTargetThumbnail(hostId, targetId, 384);
-            if (!cancelled && dataUrl) {
-              const thumbKey = `${hostId}:${targetId}`;
+            const thumbKey = `${hostId}:${targetId}`;
+            const res = await remoteApi.captureTargetThumbnailIfChanged(
+              hostId,
+              targetId,
+              384,
+              knownDhash.get(thumbKey) ?? null
+            );
+            const nextUrl = res?.data_url;
+            if (!cancelled && res && !res.unchanged && nextUrl) {
+              if (res.dhash_hex) knownDhash.set(thumbKey, res.dhash_hex);
               setThumbnails((prev) =>
-                prev[thumbKey] === dataUrl ? prev : { ...prev, [thumbKey]: dataUrl }
+                prev[thumbKey] === nextUrl ? prev : { ...prev, [thumbKey]: nextUrl }
               );
             }
           } catch {
@@ -6448,9 +6511,14 @@ export default function App() {
                   .catch(() => {});
               }
             }
+            const failoverActiveForStage = Boolean(
+              curStageHostId &&
+                zeroFrameRelayFailoverPromiseRef.current?.hostId === curStageHostId
+            );
             if (
               stageContextActiveRef.current &&
               curStageHostId &&
+              !failoverActiveForStage &&
               !isForceRelayEnforcedForHost(curStageHostId)
             ) {
               triggerSilentDirectUpgradeRef.current?.(true);
@@ -6461,7 +6529,12 @@ export default function App() {
                   (h) => h.host_id === curStageHostId && h.connected
                 )
             );
-            if (curStageHostId && !curStageConnected && !stageReconnectingBusyRef.current) {
+            if (
+              curStageHostId &&
+              !curStageConnected &&
+              !failoverActiveForStage &&
+              !stageReconnectingBusyRef.current
+            ) {
               setStageReconnectTrigger((n) => n + 1);
             }
           })
@@ -6535,7 +6608,18 @@ export default function App() {
       const targetHost = snap.host;
       const targetId = snap.target.id;
       const hostId = targetHost.host_id;
-      if (zeroFrameRelayFailoverPromiseRef.current?.hostId === hostId) {
+      const yieldToActiveRelayFailover = (): boolean => {
+        const inFlight = zeroFrameRelayFailoverPromiseRef.current;
+        if (!inFlight || inFlight.hostId !== hostId) return false;
+        setStageReconnectStatus(null);
+        void inFlight.promise.then((switched) => {
+          if (!switched && !cancelled) {
+            setStageReconnectTrigger((n) => n + 1);
+          }
+        });
+        return true;
+      };
+      if (yieldToActiveRelayFailover()) {
         return;
       }
       pendingReconnectRef.current.delete(hostId);
@@ -6548,11 +6632,10 @@ export default function App() {
       const transientRejectStart = { streak: 0, firstAtMs: 0 };
       let confirmedOfflineStreak = 0;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        if (
-          cancelled ||
-          manualDisconnectIdsRef.current.has(hostId) ||
-          zeroFrameRelayFailoverPromiseRef.current?.hostId === hostId
-        ) {
+        if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+          return;
+        }
+        if (yieldToActiveRelayFailover()) {
           return;
         }
         setStageReconnectStatus({
@@ -6568,13 +6651,16 @@ export default function App() {
           if (autoConnectingIdsRef.current.has(hostId)) {
             await new Promise((r) => window.setTimeout(r, 400));
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
+            if (yieldToActiveRelayFailover()) return;
             if (autoConnectingIdsRef.current.has(hostId)) continue;
           }
+          if (yieldToActiveRelayFailover()) return;
           autoConnectingIdsRef.current.add(hostId);
           ownsAutoConnectToken = true;
           if (attempt >= 2) {
             await remoteApi.resetNetworkStack(hostId, false).catch(() => {});
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
+            if (yieldToActiveRelayFailover()) return;
           }
 
           await new Promise((r) =>
@@ -6592,6 +6678,7 @@ export default function App() {
             )
           );
           if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
+          if (yieldToActiveRelayFailover()) return;
 
           let reconnectedView: ConnectedHostView | null = null;
           let kickedOrPausedByHost: unknown = null;
@@ -6749,6 +6836,7 @@ export default function App() {
                 : Promise.resolve(null),
             ]);
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
+            if (yieldToActiveRelayFailover()) return;
             if (!forceRelayForHost && lanScanSucceeded) {
               setDiscovered((prev) => (isSameJsonArray(prev, lanPeers) ? prev : lanPeers));
             }
@@ -6953,6 +7041,7 @@ export default function App() {
           if (
             stageContextActiveRef.current &&
             pendingHostId &&
+            zeroFrameRelayFailoverPromiseRef.current?.hostId !== pendingHostId &&
             !manualDisconnectIdsRef.current.has(pendingHostId) &&
             !hostsLatestRef.current.some((h) => h.host_id === pendingHostId && h.connected)
           ) {
@@ -9200,6 +9289,8 @@ export default function App() {
             setStageReconnectStatus(null);
             setStreamStale(false);
             lastSeqRef.current = 0;
+            lastRxH264SeqRef.current = 0;
+            wsLaggingSinceMsRef.current = 0;
             activeH264DecoderRef.current?.resetForResubscribe();
 
             if (nextTarget) {
@@ -9226,7 +9317,7 @@ export default function App() {
                   hevc: hevcRuntimeFailedRef.current,
                   av1: av1RuntimeFailedRef.current,
                   vp9: vp9RuntimeFailedRef.current,
-                }
+                }, videoDecoderModeRef.current
               );
               subscribedHostInWindowRef.current = reconnectedView.host_id;
               void remoteApi
@@ -12201,6 +12292,7 @@ export default function App() {
 
     lastSeqRef.current = 0;
     lastRxH264SeqRef.current = 0;
+    wsLaggingSinceMsRef.current = 0;
     latestBackendFrameSeqRef.current = 0;
     activePointersRef.current.clear();
     if (switchedHost) {
@@ -12355,9 +12447,9 @@ export default function App() {
     let wsOpenedAtMs = 0;
     let lastWsBinaryAtMs = 0;
     let lastWsKeepaliveAtMs = 0;
-    let wsLaggingSinceMs = 0;
+    wsLaggingSinceMsRef.current = 0;
     let wsHealthySinceMs = 0;
-    let wsWedgedRecoveryCount = 0;
+    wsWedgedRecoveryCountRef.current = 0;
     let pendingBuf: ArrayBuffer | null = null;
     let pendingVideoFrame: { frame: VideoFrame; w: number; h: number; seq: number } | null = null;
     let pendingYuv444: { planes: DualYuv444Planes; w: number; h: number; seq: number } | null = null;
@@ -12372,7 +12464,6 @@ export default function App() {
     let inputOnlyStallSinceAt = 0;
     let pollingBusy = false;
     let delivered = 0;
-    let lastMeasuredFps = 0;
     let windowStart = performance.now();
     let lastFrameAt = performance.now();
     const startedAt = performance.now();
@@ -12403,7 +12494,7 @@ export default function App() {
       const decMs = glRenderer.getHybridTileDecodeMs();
       setHybridTileDecodeMs((prev) => (Math.abs(prev - decMs) < 0.01 ? prev : decMs));
     };
-    const handleRendererHybridCircuitBreak = (reason: string) => {
+    const handleRendererHybridCircuitBreak = (reason: string, subReason?: string) => {
       if (cancelled) return;
       const snap = renderer?.takeHybridDiagSnapshot(false) ?? activeRendererRef.current?.takeHybridDiagSnapshot(false);
       sessionHybridBlockedRef.current = true;
@@ -12412,7 +12503,7 @@ export default function App() {
       logDiag(
         "warn",
         "video.gfx",
-        `KuKu-GFX circuit breaker tripped: reason=${reason} host=${activeHostId} backend=${snap?.backend ?? "none"} wasm=${snap?.wasmAccel ?? false} frame=${snap?.frameW ?? 0}x${snap?.frameH ?? 0} canvas=${snap?.backingW ?? 0}x${snap?.backingH ?? 0} sharp_pct=${snap?.sharpPct ?? 0} dec_ema_ms=${snap?.decodeEmaMs ?? 0}`
+        `KuKu-GFX circuit breaker tripped: reason=${reason}${subReason ? ` sub_reason=${subReason}` : ""} host=${activeHostId} backend=${snap?.backend ?? "none"} wasm=${snap?.wasmAccel ?? false} frame=${snap?.frameW ?? 0}x${snap?.frameH ?? 0} canvas=${snap?.backingW ?? 0}x${snap?.backingH ?? 0} sharp_pct=${snap?.sharpPct ?? 0} dec_ema_ms=${snap?.decodeEmaMs ?? 0}`
       );
       showToast(tFuncRef.current("stage.hybridGfxFallbackToast", { reason }));
       const tid = activeTargetIdRef.current;
@@ -12434,6 +12525,7 @@ export default function App() {
         renderer.dispose();
         renderer = next;
         lastSeqRef.current = 0;
+        wsLaggingSinceMsRef.current = 0;
         void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
       } else if (!renderer) {
         renderer = new CrispFrameRenderer(canvas, canvasForce2dRef.current);
@@ -12491,7 +12583,7 @@ export default function App() {
         cancelled ||
         hasFirstFrameRef.current ||
         renderedFramesInSessionRef.current > 0 ||
-        nowPerf - startedAt < 5500
+        nowPerf - startedAt < 8000
       ) {
         return false;
       }
@@ -12534,10 +12626,6 @@ export default function App() {
         };
         return false;
       }
-      zeroFrameRelayFailoverHostRef.current = {
-        hostId: activeHostId,
-        untilMs: Date.now() + ZERO_FRAME_RELAY_FAILOVER_COOLDOWN_MS,
-      };
       logDiag(
         "warn",
         "video.watchdog",
@@ -12549,6 +12637,42 @@ export default function App() {
       );
       return true;
     };
+    const resolveLiveResubscribeCodecFlags = () => {
+      const rgb565Fallback =
+        h264RuntimeFailedRef.current ||
+        (subscribeDispatched &&
+          !negotiatedPreferH264 &&
+          !negotiatedPreferHevc &&
+          !negotiatedPreferAv1 &&
+          !negotiatedPreferVp9);
+      if (rgb565Fallback) {
+        return {
+          preferH264: false,
+          preferHevc: false,
+          preferAv1: false,
+          preferVp9: false,
+          preferredCodec: "auto" as PreferredVideoCodec,
+        };
+      }
+      const flags = computeCodecSubscriptionFlags(
+        h264CodecRef.current,
+        preferredCodecRef.current,
+        {
+          h264: h264RuntimeFailedRef.current,
+          hevc: hevcRuntimeFailedRef.current,
+          av1: av1RuntimeFailedRef.current,
+          vp9: vp9RuntimeFailedRef.current,
+        },
+        videoDecoderModeRef.current
+      );
+      if (!flags.preferH264 && !flags.preferHevc && !flags.preferAv1 && !flags.preferVp9) {
+        return {
+          ...flags,
+          preferredCodec: "auto" as PreferredVideoCodec,
+        };
+      }
+      return flags;
+    };
     const armFirstFrameWatchdog = (initialDelayMs = 280) => {
       if (cancelled || renderedFramesInSessionRef.current > 0 || firstFrameWatchdogTimer) return;
       const runFirstFrameCheck = () => {
@@ -12557,15 +12681,18 @@ export default function App() {
         const decodedSoFar = h264Decoder ? h264Decoder.getDecodedFrameCount() : 0;
         if (decodedSoFar > 0 && renderedFramesInSessionRef.current > 0) return;
         firstFrameRetryCount += 1;
+        const nowCheck = performance.now();
         if (
-          firstFrameRetryCount >= 14 &&
-          maybeFailoverZeroFrameDirectP2p(performance.now())
+          firstFrameRetryCount >= 22 &&
+          nowCheck - startedAt >= 8000 &&
+          maybeFailoverZeroFrameDirectP2p(nowCheck)
         ) {
           return;
         }
         void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
         const curTid = activeTargetIdRef.current;
         if ((firstFrameRetryCount === 8 || firstFrameRetryCount === 16) && curTid) {
+          const liveCodecFlags = resolveLiveResubscribeCodecFlags();
           subscribedHostInWindowRef.current = activeHostId;
           activeStreamTargetIdInSessionRef.current = curTid;
           void remoteApi
@@ -12573,16 +12700,16 @@ export default function App() {
               activeHostId,
               curTid,
               negotiatedFps,
-              negotiatedPreferH264 && !h264RuntimeFailedRef.current,
-              negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
+              liveCodecFlags.preferH264,
+              liveCodecFlags.preferHevc,
               isDedicatedSlotWindow,
-              negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
-              negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
-              preferredCodecRef.current
+              liveCodecFlags.preferAv1,
+              liveCodecFlags.preferVp9,
+              liveCodecFlags.preferredCodec
             )
             .catch(() => {});
         }
-        if (firstFrameRetryCount < 16 && !cancelled && renderedFramesInSessionRef.current === 0) {
+        if (firstFrameRetryCount < 24 && !cancelled && renderedFramesInSessionRef.current === 0) {
           firstFrameWatchdogTimer = window.setTimeout(runFirstFrameCheck, 350);
         }
       };
@@ -12659,7 +12786,6 @@ export default function App() {
       const elapsed = now - windowStart;
       if (elapsed >= 1000) {
         const nextFps = Math.round((delivered * 1000) / elapsed);
-        lastMeasuredFps = nextFps;
         setStreamStats((prev) =>
           prev.fps === nextFps && prev.w === w && prev.h === h
             ? prev
@@ -12846,25 +12972,11 @@ export default function App() {
         }
         return;
       }
-      const desiredFps = Math.max(
-        15,
-        latestQualityConfigRef.current.targetStreamFps ||
-          targetStreamFpsRef.current ||
-          activeTargetRefreshRef.current ||
-          negotiatedFps ||
-          60
-      );
-      const highFpsActive =
-        desiredFps > 60 || lastMeasuredFps > 65 || inSystemPipRef.current;
-      const minGapMs = highFpsActive
-        ? Math.max(3.0, Math.min(4.5, 500 / Math.max(90, desiredFps)))
-        : 10.0;
-      const elapsedSinceLastDraw = nowDraw - lastFrameAt;
+      const isBg =
+        (typeof document !== "undefined" && document.hidden) ||
+        inSystemPipRef.current;
       if (drawScheduled) {
-        if (
-          nowDraw - drawScheduledAt >= 90 ||
-          (highFpsActive && elapsedSinceLastDraw >= minGapMs)
-        ) {
+        if (isBg && nowDraw - drawScheduledAt >= 90) {
           if (rafId) {
             cancelAnimationFrame(rafId);
             rafId = 0;
@@ -12875,9 +12987,9 @@ export default function App() {
         }
         return;
       }
-      if (elapsedSinceLastDraw >= minGapMs || inSystemPipRef.current) {
+      if (isBg) {
         drawLatest();
-      } else {
+      } else if (!cancelled) {
         drawScheduled = true;
         drawScheduledAt = nowDraw;
         rafId = requestAnimationFrame(drawLatest);
@@ -12927,7 +13039,7 @@ export default function App() {
               hevc: hevcRuntimeFailedRef.current,
               av1: av1RuntimeFailedRef.current,
               vp9: vp9RuntimeFailedRef.current,
-            }
+            }, videoDecoderModeRef.current
           );
           negotiatedPreferH264 = nextFlags.preferH264;
           negotiatedPreferHevc = nextFlags.preferHevc;
@@ -12972,18 +13084,27 @@ export default function App() {
               setLiveYuv444(decoderLiveYuv444);
             }
             if (pktIsHevc && !hevcRuntimeFailedRef.current) {
-              if (decodeMs >= 34 && remainingBacklog === 0) {
+              if (
+                (decodeMs >= 34 && remainingBacklog === 0) ||
+                (decodeMs >= 28 && remainingBacklog >= 6) ||
+                (decodeMs >= 16 && remainingBacklog >= 12)
+              ) {
                 slowHevcStreak++;
                 if (slowHevcStreak >= 6) {
-                  logDiag("warn", "video.hevc", `HEVC decode slow (${decodeMs}ms x6), switching to H.264 Zero-Delay`);
+                  logDiag(
+                    "warn",
+                    "video.hevc",
+                    `HEVC decode slow (${decodeMs}ms, backlog=${remainingBacklog}, x${slowHevcStreak}), switching to H.264 Zero-Delay`
+                  );
                   resubscribeAfterCodecFallback("hevc");
                 }
-              } else if (decodeMs < 34) {
-                slowHevcStreak = 0;
+              } else if (decodeMs < 24 && remainingBacklog <= 2) {
+                slowHevcStreak = Math.max(0, slowHevcStreak - 1);
               }
             }
+            const queueWaitMs = h264Decoder?.getLastFrameQueueWaitMs() ?? 0;
             pendingAckSeq = seq;
-            pendingAckDecodeMs = decodeMs;
+            pendingAckDecodeMs = Math.min(500, Math.round(decodeMs + queueWaitMs));
             if (remainingBacklog === 0 && !ackFlushScheduled) {
               flushCoalescedVideoAck();
             } else if (!ackFlushScheduled) {
@@ -13005,6 +13126,10 @@ export default function App() {
           () => {
             if (cancelled || h264RuntimeFailedRef.current) return;
             h264RuntimeFailedRef.current = true;
+            negotiatedPreferH264 = false;
+            negotiatedPreferHevc = false;
+            negotiatedPreferAv1 = false;
+            negotiatedPreferVp9 = false;
             logDiag("error", "video.decoder", "H.264 WebCodecs fatal fallback to RGB565-Fast");
             setActiveCodecLabel("RGB565-Fast");
             setLiveYuv444(false);
@@ -13023,7 +13148,7 @@ export default function App() {
                   isDedicatedSlotWindow,
                   false,
                   false,
-                  preferredCodecRef.current
+                  "auto"
                 )
                 .catch(() => {});
             }
@@ -13032,11 +13157,19 @@ export default function App() {
             videoDecoderModeRef.current,
             support.hardwareAcceleration
           ),
-          !hevcRuntimeFailedRef.current ? support.hevcCodec ?? null : null,
+          !hevcRuntimeFailedRef.current && videoDecoderModeRef.current !== "software"
+            ? support.hevcCodec ?? null
+            : null,
           () => resubscribeAfterCodecFallback("hevc"),
           {
-            av1Codec: !av1RuntimeFailedRef.current ? support.av1Codec ?? null : null,
-            vp9Codec: !vp9RuntimeFailedRef.current ? support.vp9Codec ?? null : null,
+            av1Codec:
+              !av1RuntimeFailedRef.current && videoDecoderModeRef.current !== "software"
+                ? support.av1Codec ?? null
+                : null,
+            vp9Codec:
+              !vp9RuntimeFailedRef.current && videoDecoderModeRef.current !== "software"
+                ? support.vp9Codec ?? null
+                : null,
             decoderMode: videoDecoderModeRef.current,
             onActiveCodecChange: (codec) => {
               if (cancelled) return;
@@ -13077,8 +13210,9 @@ export default function App() {
             lastReportedHevc = false;
             setActiveCodecLabel("H.264 Zero-Delay");
           }
+          const queueWaitMs = h264Decoder?.getLastFrameQueueWaitMs() ?? 0;
           pendingAckSeq = seq;
-          pendingAckDecodeMs = decodeMs;
+          pendingAckDecodeMs = Math.min(500, Math.round(decodeMs + queueWaitMs));
           if (remainingBacklog === 0 && !ackFlushScheduled) {
             flushCoalescedVideoAck();
           } else if (!ackFlushScheduled) {
@@ -13111,7 +13245,7 @@ export default function App() {
           hevc: hevcRuntimeFailedRef.current,
           av1: av1RuntimeFailedRef.current,
           vp9: vp9RuntimeFailedRef.current,
-        }
+        }, videoDecoderModeRef.current
       );
       const { preferH264, preferHevc, preferAv1, preferVp9 } = codecFlags;
       const hostObj = activeHostObjRef.current;
@@ -13139,6 +13273,8 @@ export default function App() {
       activeStreamTargetIdInSessionRef.current = targetIdToSub;
       if (isHotMonitorSwitch) {
         lastSeqRef.current = 0;
+        lastRxH264SeqRef.current = 0;
+        wsLaggingSinceMsRef.current = 0;
         midSessionStallStreak = 0;
         inputOnlyStallSinceAt = 0;
         setStreamStale((prev) => (prev ? false : prev));
@@ -13625,9 +13761,12 @@ export default function App() {
           ) {
             if ((ipcFlags & LIVE_TILE_PATCH_FLAG_EPOCH_RESET) !== 0) {
               tileHistoryCache.clear();
+              lastRxH264SeqRef.current = 0;
+              const curGrace = epochResetGraceRef.current;
+              const prevActive = curGrace.untilMs > nowPerf;
               epochResetGraceRef.current = {
-                untilMs: nowPerf + 1200,
-                remainingDrops: 2,
+                untilMs: Math.max(curGrace.untilMs, nowPerf + 1200),
+                remainingDrops: prevActive ? Math.max(curGrace.remainingDrops, 2) : 2,
               };
             }
             if ((ipcFlags & LIVE_TILE_PATCH_FLAG_RING_GAP) !== 0) {
@@ -13637,18 +13776,59 @@ export default function App() {
             }
             const batch = parseLiveTilePatchPacket(buf, tileHistoryCache);
             if (!batch) {
+              const parseReason = getLastTileBatchParseErrorReason();
               const grace = epochResetGraceRef.current;
               if (nowPerf <= grace.untilMs && grace.remainingDrops > 0) {
                 grace.remainingDrops -= 1;
                 logDiag(
                   "info",
                   "video.gfx",
-                  `dropped stale post-epoch-reset tile batch host=${activeHostId} remaining_grace=${grace.remainingDrops}`
+                  `dropped stale post-epoch-reset tile batch host=${activeHostId} sub_reason=${parseReason ?? "unknown"} remaining_grace=${grace.remainingDrops}`
                 );
                 return;
               }
               tileHistoryCache.clear();
-              handleRendererHybridCircuitBreak("tile_batch_parse_error");
+              if (parseReason === "history_cache_miss") {
+                const nowWall = Date.now();
+                const windowStartWall = nowWall - 60_000;
+                const recent = tileHistorySelfHealTimestampsRef.current.filter(
+                  (ts) => ts >= windowStartWall
+                );
+                if (recent.length < 3) {
+                  recent.push(nowWall);
+                  tileHistorySelfHealTimestampsRef.current = recent;
+                  armTileHistoryEpochGrace(nowPerf);
+                  const curTid = activeTargetIdRef.current;
+                  if (curTid) {
+                    const targetMediaCaps = activeTargetObjRef.current?.capabilities?.media;
+                    const canUseHybridVideo =
+                      Boolean(targetMediaCaps?.supports_hybrid_gfx_v1) &&
+                      !h264RuntimeFailedRef.current;
+                    const allowPureTileLite =
+                      !canUseHybridVideo && Boolean(targetMediaCaps?.supports_pure_tile_lite);
+                    void remoteApi
+                      .setRemoteHybridGfxMode(
+                        activeHostId,
+                        curTid,
+                        true,
+                        true,
+                        getEffectiveHybridMaxPatchKbps(),
+                        allowPureTileLite
+                      )
+                      .catch(() => {});
+                  }
+                  logDiag(
+                    "warn",
+                    "video.gfx",
+                    `KuKu-GFX history cache miss self-heal (${recent.length}/3 in 60s) host=${activeHostId}; cleared cache & requested host resync`
+                  );
+                  return;
+                }
+              }
+              handleRendererHybridCircuitBreak(
+                "tile_batch_parse_error",
+                parseReason ?? "unknown"
+              );
               return;
             }
             lastVideoPacketAt = nowPerf;
@@ -13713,7 +13893,7 @@ export default function App() {
                 isDedicatedSlotWindow,
                 false,
                 false,
-                preferredCodecRef.current
+                "auto"
               )
               .catch(() => {});
           }
@@ -13770,7 +13950,7 @@ export default function App() {
     let wsReconnectTimer = 0;
     let wsReconnectAttempt = 0;
     const scheduleWsReconnect = () => {
-      if (cancelled || wsReconnectTimer || wsConnected || wsWedgedRecoveryCount > 2) return;
+      if (cancelled || wsReconnectTimer || wsConnected || wsWedgedRecoveryCountRef.current > 2) return;
       const delay = wsReconnectAttempt === 0 ? 220 : wsReconnectAttempt === 1 ? 550 : 1200;
       wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 6);
       wsReconnectTimer = window.setTimeout(() => {
@@ -13784,7 +13964,7 @@ export default function App() {
     const closeWedgedFrameSocket = (reason: string) => {
       if (cancelled) return;
       wsConnected = false;
-      wsLaggingSinceMs = 0;
+      wsLaggingSinceMsRef.current = 0;
       wsHealthySinceMs = 0;
       wsOpenedAtMs = 0;
       lastWsKeepaliveAtMs = 0;
@@ -13805,7 +13985,7 @@ export default function App() {
           // ignore
         }
       }
-      wsWedgedRecoveryCount += 1;
+      wsWedgedRecoveryCountRef.current += 1;
       logDiag("warn", "video.frame_ws", reason);
       scheduleFallbackPoll(16);
       scheduleWsReconnect();
@@ -13815,31 +13995,29 @@ export default function App() {
       if (cancelled) return;
       const now = performance.now();
       const backendSeq = latestBackendFrameSeqRef.current;
+      const localFrontierSeq = Math.max(lastSeqRef.current, lastRxH264SeqRef.current);
       if (wsConnected) {
-        if (backendSeq > lastSeqRef.current) {
+        if (backendSeq > localFrontierSeq) {
           if (lastWsBinaryAtMs > 0 && now - lastWsBinaryAtMs > 1400) {
             wsHealthySinceMs = 0;
-            if (
-              lastSeqRef.current === 0 ||
-              (wsLaggingSinceMs > 0 && now - wsLaggingSinceMs >= 300)
-            ) {
+            if (wsLaggingSinceMsRef.current > 0 && now - wsLaggingSinceMsRef.current >= 600) {
               closeWedgedFrameSocket(
-                `frame_ws stalled (${Math.round(now - lastWsBinaryAtMs)}ms silent, backendSeq=${backendSeq} > localSeq=${lastSeqRef.current}); falling back to IPC poll`
+                `frame_ws stalled (${Math.round(now - lastWsBinaryAtMs)}ms silent, backendSeq=${backendSeq} > localSeq=${localFrontierSeq} [rendered=${lastSeqRef.current}, rxH264=${lastRxH264SeqRef.current}]); falling back to IPC poll`
               );
               return;
             }
           }
-          if (wsLaggingSinceMs === 0) {
-            wsLaggingSinceMs = now;
+          if (wsLaggingSinceMsRef.current === 0) {
+            wsLaggingSinceMsRef.current = now;
             if (wsLaggingCheckTimer === null) {
               wsLaggingCheckTimer = window.setTimeout(() => {
                 wsLaggingCheckTimer = null;
                 checkWedgedFrameWs();
-              }, 350);
+              }, 650);
             }
           }
         } else {
-          wsLaggingSinceMs = 0;
+          wsLaggingSinceMsRef.current = 0;
         }
       } else if (
         ws !== null &&
@@ -13880,7 +14058,7 @@ export default function App() {
         wsOpenedAtMs = 0;
         lastWsBinaryAtMs = 0;
         lastWsKeepaliveAtMs = 0;
-        wsLaggingSinceMs = 0;
+        wsLaggingSinceMsRef.current = 0;
         wsHealthySinceMs = 0;
 
         socket.onopen = () => {
@@ -13913,12 +14091,17 @@ export default function App() {
               lastWsKeepaliveAtMs = nowMsg;
               return;
             }
+            if (ev.data.byteLength === 7 && new Uint8Array(ev.data)[0] === 0x08) {
+              // 7-byte OP_CURSOR_SHAPE_SYNC (0x08) must not mark the media socket connected or mask video stalls.
+              enqueueBuffer(ev.data);
+              return;
+            }
             lastWsBinaryAtMs = nowMsg;
-            wsLaggingSinceMs = 0;
+            wsLaggingSinceMsRef.current = 0;
             if (wsHealthySinceMs === 0) {
               wsHealthySinceMs = nowMsg;
-            } else if (wsWedgedRecoveryCount > 0 && nowMsg - wsHealthySinceMs >= 10_000) {
-              wsWedgedRecoveryCount = 0;
+            } else if (wsWedgedRecoveryCountRef.current > 0 && nowMsg - wsHealthySinceMs >= 10_000) {
+              wsWedgedRecoveryCountRef.current = 0;
             }
             if (!wsConnected && ws === socket && !cancelled) {
               wsConnected = true;
@@ -14065,7 +14248,7 @@ export default function App() {
               activeStreamTargetIdInSessionRef.current = curTid;
               lastSeqRef.current = 0;
               lastRxH264SeqRef.current = 0;
-              wsLaggingSinceMs = 0;
+              wsLaggingSinceMsRef.current = 0;
               lastWsBinaryAtMs = 0;
               if (wsLaggingCheckTimer !== null) {
                 window.clearTimeout(wsLaggingCheckTimer);
@@ -14075,17 +14258,18 @@ export default function App() {
                 return;
               }
               h264Decoder?.resetForResubscribe();
+              const liveCodecFlags = resolveLiveResubscribeCodecFlags();
               void remoteApi
                 .subscribeRemoteStream(
                   activeHostId,
                   curTid,
                   resubFps,
-                  negotiatedPreferH264 && !h264RuntimeFailedRef.current,
-                  negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
+                  liveCodecFlags.preferH264,
+                  liveCodecFlags.preferHevc,
                   isDedicatedSlotWindow,
-                  negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
-                  negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
-                  preferredCodecRef.current
+                  liveCodecFlags.preferAv1,
+                  liveCodecFlags.preferVp9,
+                  liveCodecFlags.preferredCodec
                 )
                 .then(() => {
                   if (cancelled) return;
@@ -14106,6 +14290,10 @@ export default function App() {
                     qCfg.customBitrateMbps != null
                       ? Math.round(qCfg.customBitrateMbps * 1000)
                       : null;
+                  const stallEffectivePreferredCodec = resolveEffectiveWirePreferredCodec(
+                    preferredCodecRef.current,
+                    videoDecoderModeRef.current
+                  );
                   const stallQualitySig = buildStreamQualitySignature(
                     wirePreset,
                     resubFps,
@@ -14114,7 +14302,7 @@ export default function App() {
                     qCfg.userStreamFps == null,
                     qCfg.preferYuv444,
                     qCfg.dataSaver,
-                    preferredCodecRef.current
+                    stallEffectivePreferredCodec
                   );
                   lastAppliedStreamQualityRef.current = {
                     hostId: activeHostId,
@@ -14130,7 +14318,7 @@ export default function App() {
                     qCfg.userStreamFps == null,
                     qCfg.preferYuv444,
                     qCfg.dataSaver,
-                    preferredCodecRef.current
+                    stallEffectivePreferredCodec
                   ).catch(() => {
                     if (
                       lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
@@ -14147,7 +14335,7 @@ export default function App() {
         }
       } else {
         checkWedgedFrameWs();
-        if (now - startedAt >= 5500) {
+        if (now - startedAt >= 8000) {
           maybeFailoverZeroFrameDirectP2p(now);
         }
         if (
@@ -14168,6 +14356,7 @@ export default function App() {
         return;
       }
       if (!wsConnected) {
+        wsWedgedRecoveryCountRef.current = 0;
         wsReconnectAttempt = 0;
         if (wsReconnectTimer) {
           window.clearTimeout(wsReconnectTimer);
@@ -14210,18 +14399,20 @@ export default function App() {
         activeStreamTargetIdInSessionRef.current = curTid;
         lastSeqRef.current = 0;
         lastRxH264SeqRef.current = 0;
+        wsLaggingSinceMsRef.current = 0;
         h264Decoder?.resetForResubscribe();
+        const liveCodecFlags = resolveLiveResubscribeCodecFlags();
         void remoteApi
           .subscribeRemoteStream(
             activeHostId,
             curTid,
             resubFps,
-            negotiatedPreferH264 && !h264RuntimeFailedRef.current,
-            negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
+            liveCodecFlags.preferH264,
+            liveCodecFlags.preferHevc,
             isDedicatedSlotWindow,
-            negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
-            negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
-            preferredCodecRef.current
+            liveCodecFlags.preferAv1,
+            liveCodecFlags.preferVp9,
+            liveCodecFlags.preferredCodec
           )
           .then(() => {
             if (cancelled) return;
@@ -14240,6 +14431,10 @@ export default function App() {
             );
             const wakeBitrateKbps =
               qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null;
+            const wakeEffectivePreferredCodec = resolveEffectiveWirePreferredCodec(
+              preferredCodecRef.current,
+              videoDecoderModeRef.current
+            );
             const wakeQualitySig = buildStreamQualitySignature(
               wirePreset,
               resubFps,
@@ -14248,7 +14443,7 @@ export default function App() {
               qCfg.userStreamFps == null,
               qCfg.preferYuv444,
               qCfg.dataSaver,
-              preferredCodecRef.current
+              wakeEffectivePreferredCodec
             );
             lastAppliedStreamQualityRef.current = {
               hostId: activeHostId,
@@ -14264,7 +14459,7 @@ export default function App() {
               qCfg.userStreamFps == null,
               qCfg.preferYuv444,
               qCfg.dataSaver,
-              preferredCodecRef.current
+              wakeEffectivePreferredCodec
             ).catch(() => {
               if (
                 lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
@@ -16180,7 +16375,8 @@ export default function App() {
     (
       hostId: string,
       preferredTargetId?: string | null,
-      allowOfficialFallback = false
+      allowOfficialFallback = false,
+      onConsentApproved?: (switched: boolean) => void
     ): Promise<boolean> => {
       if (!hostId) return Promise.resolve(false);
       if (
@@ -16188,6 +16384,12 @@ export default function App() {
         zeroFrameRelayFailoverPromiseRef.current?.hostId === hostId
       ) {
         return zeroFrameRelayFailoverPromiseRef.current.promise;
+      }
+      if (!allowOfficialFallback && isZeroFrameRelayFailoverActive(hostId)) {
+        return Promise.resolve(false);
+      }
+      if (zeroFrameFailoverConsentHostRef.current === hostId) {
+        zeroFrameFailoverConsentHostRef.current = null;
       }
       zeroFrameRelayFailoverHostRef.current = {
         hostId,
@@ -16200,12 +16402,19 @@ export default function App() {
           : undefined) ??
         (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
 
+      const ownsFailoverAutoToken = !autoConnectingIdsRef.current.has(hostId);
+      if (ownsFailoverAutoToken) {
+        autoConnectingIdsRef.current.add(hostId);
+      }
       const promise = remoteApi
         .reconnectHostViaRelay(hostId, savedPin, allowOfficialFallback)
         .then(async (nextView) => {
           if (!nextView || !nextView.connected) {
             return false;
           }
+          pendingReconnectRef.current.delete(nextView.host_id);
+          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+          setStageReconnectStatus(null);
           if (nextView.transport_kind) {
             liveTransportKindRef.current = nextView.transport_kind;
           }
@@ -16256,11 +16465,13 @@ export default function App() {
                 hevc: hevcRuntimeFailedRef.current,
                 av1: av1RuntimeFailedRef.current,
                 vp9: vp9RuntimeFailedRef.current,
-              }
+              }, videoDecoderModeRef.current
             );
             subscribedHostInWindowRef.current = nextView.host_id;
             activeStreamTargetIdInSessionRef.current = tid;
             lastSeqRef.current = 0;
+            lastRxH264SeqRef.current = 0;
+            wsLaggingSinceMsRef.current = 0;
             latestBackendFrameSeqRef.current = 0;
             activeH264DecoderRef.current?.resetForResubscribe();
             await remoteApi
@@ -16282,29 +16493,44 @@ export default function App() {
           return true;
         })
         .catch((err) => {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (/OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY|\b403\b|Forbidden/i.test(errMsg)) {
+            zeroFrameRelayFailoverHostRef.current = {
+              hostId,
+              untilMs: Date.now() + ZERO_FRAME_RELAY_FAILOVER_COOLDOWN_MS,
+            };
+          }
           const fb = parseFallbackConsentError(err);
           if (fb && !allowOfficialFallback) {
+            zeroFrameFailoverConsentHostRef.current = hostId;
             setFallbackConsentPrompt({
               relayName: fb.relayName,
               detail: fb.detail,
               targetLabel: curHost?.host_name,
               onApproveOnce: () => {
-                void remoteApi
-                  .reconnectHostViaRelay(hostId, savedPin, true)
-                  .then(() => refreshHosts())
-                  .catch((retryErr) => showToast(localizeRemoteError(retryErr, t)));
+                void triggerZeroFrameRelayFailoverRef.current
+                  ?.(hostId, preferredTargetId, true, onConsentApproved)
+                  .then((approvedSwitched) => {
+                    onConsentApproved?.(approvedSwitched);
+                  });
               },
             });
             return false;
           }
+          if (allowOfficialFallback) {
+            showToast(localizeRemoteError(err, t));
+          }
           logDiag(
             "warn",
             "video.failover",
-            `zero-frame direct_p2p -> relay failover rejected: ${err instanceof Error ? err.message : String(err)}`
+            `zero-frame direct_p2p -> relay failover rejected: ${errMsg}`
           );
           return false;
         })
         .finally(() => {
+          if (ownsFailoverAutoToken) {
+            autoConnectingIdsRef.current.delete(hostId);
+          }
           if (zeroFrameRelayFailoverPromiseRef.current?.promise === promise) {
             zeroFrameRelayFailoverPromiseRef.current = null;
           }
@@ -16378,7 +16604,6 @@ export default function App() {
     ) => {
       const cleanId = deviceId.trim();
       if (!cleanId) return;
-      setDeviceRouteModeOverride(cleanId, nextMode);
       const modeLabel =
         nextMode === "force_relay"
           ? t("bento.routeModeForceRelay")
@@ -16390,6 +16615,13 @@ export default function App() {
         (h) => h.host_id === cleanId && h.connected
       );
       if (!isCurrentlyConnected) {
+        setDeviceRouteModeOverride(cleanId, nextMode);
+        if (nextMode !== "force_relay") {
+          degradedP2pRelayHoldByHostRef.current.delete(cleanId);
+          if (degradedP2pHighRttStreakRef.current.hostId === cleanId) {
+            degradedP2pHighRttStreakRef.current.streak = 0;
+          }
+        }
         showToast(t("bento.routeModeSavedToast"));
         return;
       }
@@ -16445,6 +16677,13 @@ export default function App() {
           if (!nextView || !nextView.connected) {
             return;
           }
+          setDeviceRouteModeOverride(cleanId, nextMode);
+          if (nextMode !== "force_relay") {
+            degradedP2pRelayHoldByHostRef.current.delete(cleanId);
+            if (degradedP2pHighRttStreakRef.current.hostId === cleanId) {
+              degradedP2pHighRttStreakRef.current.streak = 0;
+            }
+          }
           if (nextView.transport_kind) {
             liveTransportKindRef.current = nextView.transport_kind;
           }
@@ -16497,11 +16736,13 @@ export default function App() {
                   hevc: hevcRuntimeFailedRef.current,
                   av1: av1RuntimeFailedRef.current,
                   vp9: vp9RuntimeFailedRef.current,
-                }
+                }, videoDecoderModeRef.current
               );
               subscribedHostInWindowRef.current = nextView.host_id;
               activeStreamTargetIdInSessionRef.current = tid;
               lastSeqRef.current = 0;
+              lastRxH264SeqRef.current = 0;
+              wsLaggingSinceMsRef.current = 0;
               latestBackendFrameSeqRef.current = 0;
               activeH264DecoderRef.current?.resetForResubscribe();
               await remoteApi
@@ -16563,7 +16804,11 @@ export default function App() {
         pendingResumeProbeRef.current = false;
         return Promise.resolve(false);
       }
-      if (!nicChanged && isZeroFrameRelayFailoverActive(activeHostId)) {
+      if (
+        !nicChanged &&
+        (isZeroFrameRelayFailoverActive(activeHostId) ||
+          isDegradedP2pRelayHoldActive(activeHostId))
+      ) {
         return Promise.resolve(false);
       }
       if (!nicChanged && liveTransportKindRef.current === "direct_p2p") {
@@ -16638,7 +16883,7 @@ export default function App() {
   );
   triggerSilentDirectUpgradeRef.current = triggerSilentDirectUpgrade;
 
-  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`3s -> 15s -> 45s -> 120s -> 300s`).
+  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`3s -> 12s -> 30s -> 90s -> 240s`).
   // Skips polling entirely when `transportKind === "direct_p2p"` or when Force-Relay is active (global or per-device),
   // and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
@@ -16660,7 +16905,7 @@ export default function App() {
     if (lastDirectAt > 0 && Date.now() - lastDirectAt > RECENT_DIRECT_P2P_TTL_MS) {
       recentDirectP2pAtRef.current.delete(activeHostId);
     }
-    const SILENT_UPGRADE_BACKOFF_MS = [3_000, 15_000, 45_000, 120_000, 300_000] as const;
+    const SILENT_UPGRADE_BACKOFF_MS = [3_000, 12_000, 30_000, 90_000, 240_000] as const;
     let cancelled = false;
     let timer = 0;
     let step = 0;
@@ -16708,7 +16953,10 @@ export default function App() {
             scheduleNext(3_000);
             return;
           }
-          if (isZeroFrameRelayFailoverActive(activeHostId)) {
+          if (
+            isZeroFrameRelayFailoverActive(activeHostId) ||
+            isDegradedP2pRelayHoldActive(activeHostId)
+          ) {
             scheduleNext(
               Math.max(
                 SILENT_UPGRADE_BACKOFF_MS[Math.min(step, SILENT_UPGRADE_BACKOFF_MS.length - 1)],
@@ -16745,6 +16993,11 @@ export default function App() {
   useEffect(() => {
     lastTargetsHashRef.current = 0;
     latestBackendFrameSeqRef.current = 0;
+    tileHistorySelfHealTimestampsRef.current = [];
+    degradedP2pHighRttStreakRef.current = { hostId: activeHostId ?? "", streak: 0 };
+    return () => {
+      tileHistorySelfHealTimestampsRef.current = [];
+    };
   }, [activeHostId]);
   useEffect(() => {
     if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
@@ -16758,7 +17011,10 @@ export default function App() {
         .then((meta) => {
           if (cancelled) return;
           latestBackendFrameSeqRef.current = meta.latest_frame_seq ?? 0;
-          if (latestBackendFrameSeqRef.current > lastSeqRef.current) {
+          if (
+            latestBackendFrameSeqRef.current >
+            Math.max(lastSeqRef.current, lastRxH264SeqRef.current)
+          ) {
             checkWedgedFrameWsRef.current?.();
           }
           if (meta.transport_kind) {
@@ -16772,6 +17028,10 @@ export default function App() {
             lastLocalNicHashRef.current = meta.local_nic_hash;
             if (prevHash !== 0 && prevHash !== meta.local_nic_hash) {
               zeroFrameRelayFailoverHostRef.current = null;
+              degradedP2pRelayHoldByHostRef.current.delete(activeHostId);
+              if (degradedP2pHighRttStreakRef.current.hostId === activeHostId) {
+                degradedP2pHighRttStreakRef.current.streak = 0;
+              }
               if (!isForceRelayEnforcedForHost(activeHostId)) {
                 setSilentUpgradeEpoch((n) => n + 1);
                 triggerSilentDirectUpgradeRef.current?.(true);
@@ -16815,6 +17075,92 @@ export default function App() {
           if (typeof meta.live_rtt_ms === "number" && meta.live_rtt_ms > 0) {
             liveTelemetryRef.current.rttMs = meta.live_rtt_ms;
             setLiveRttMs((prev) => (prev === meta.live_rtt_ms ? prev : meta.live_rtt_ms!));
+          }
+          {
+            const curMetaTransport =
+              meta.transport_kind ?? liveTransportKindRef.current ?? activeHostTransport;
+            const curMetaIsLan =
+              typeof meta.is_lan === "boolean" ? meta.is_lan : activeHostLan;
+            const isAutoRoute =
+              getDeviceRouteModeOverride(activeHostId) === "inherit" &&
+              connectionRouteModeRef.current !== "force_relay" &&
+              !isForceRelayEnforcedForHost(activeHostId) &&
+              !getDevicePreferredEndpoint(activeHostId);
+            const isCloudSignedIn = Boolean(accountLatestRef.current?.signed_in);
+            const activeRelayId = selectedSelfHostedLatestRef.current;
+            const hasActiveSelfHostedRelay =
+              activeRelayId !== OFFICIAL_RELAY_OVERRIDE_ID &&
+              (Boolean(privateCloudLatestRef.current?.enabled) ||
+                selfHostedNodesLatestRef.current.some((node) =>
+                  Boolean(node.ws_url?.trim() || node.https_url?.trim())
+                ));
+            const relayAvailable = isCloudSignedIn || hasActiveSelfHostedRelay;
+            if (
+              !curMetaIsLan &&
+              curMetaTransport === "direct_p2p" &&
+              isAutoRoute &&
+              relayAvailable &&
+              hasFirstFrameRef.current &&
+              !stageReconnectingBusyRef.current &&
+              !isZeroFrameRelayFailoverActive(activeHostId) &&
+              !isDegradedP2pRelayHoldActive(activeHostId) &&
+              zeroFrameRelayFailoverPromiseRef.current?.hostId !== activeHostId &&
+              typeof meta.live_rtt_ms === "number" &&
+              meta.live_rtt_ms >= DEGRADED_P2P_HIGH_RTT_THRESHOLD_MS
+            ) {
+              const prevStreak =
+                degradedP2pHighRttStreakRef.current.hostId === activeHostId
+                  ? degradedP2pHighRttStreakRef.current.streak
+                  : 0;
+              const nextStreak = prevStreak + 1;
+              degradedP2pHighRttStreakRef.current = {
+                hostId: activeHostId,
+                streak: nextStreak,
+              };
+              if (nextStreak >= DEGRADED_P2P_HIGH_RTT_STREAK_LIMIT) {
+                degradedP2pHighRttStreakRef.current = { hostId: activeHostId, streak: 0 };
+                degradedP2pRelayHoldByHostRef.current.set(
+                  activeHostId,
+                  Date.now() + DEGRADED_P2P_RELAY_HOLD_MS
+                );
+                logDiag(
+                  "warn",
+                  "video.failover",
+                  `degraded direct_p2p high RTT (${meta.live_rtt_ms}ms for ${nextStreak} polls) host=${activeHostId}; auto-switching to relay with 10m hold`
+                );
+                void triggerZeroFrameRelayFailoverRef.current
+                  ?.(activeHostId, activeTargetIdRef.current, false, (approvedSwitched) => {
+                    if (approvedSwitched) {
+                      degradedP2pRelayHoldByHostRef.current.set(
+                        activeHostId,
+                        Date.now() + DEGRADED_P2P_RELAY_HOLD_MS
+                      );
+                      showToast(t("stage.degradedP2pSwitchedRelayToast"));
+                    } else {
+                      degradedP2pRelayHoldByHostRef.current.set(
+                        activeHostId,
+                        Date.now() + DEGRADED_P2P_TRANSIENT_RETRY_MS
+                      );
+                    }
+                  })
+                  .then((switched) => {
+                    if (switched) {
+                      degradedP2pRelayHoldByHostRef.current.set(
+                        activeHostId,
+                        Date.now() + DEGRADED_P2P_RELAY_HOLD_MS
+                      );
+                      showToast(t("stage.degradedP2pSwitchedRelayToast"));
+                    } else if (zeroFrameFailoverConsentHostRef.current !== activeHostId) {
+                      degradedP2pRelayHoldByHostRef.current.set(
+                        activeHostId,
+                        Date.now() + DEGRADED_P2P_TRANSIENT_RETRY_MS
+                      );
+                    }
+                  });
+              }
+            } else {
+              degradedP2pHighRttStreakRef.current = { hostId: activeHostId, streak: 0 };
+            }
           }
           if (typeof meta.udp_active === "boolean") {
             liveTelemetryRef.current.udpActive = meta.udp_active;
@@ -17040,6 +17386,10 @@ export default function App() {
       prevTrigger.minAutoShortPx === nextTrigger.minAutoShortPx;
     const targetBitrateKbps =
       customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null;
+    const effectivePreferredCodec = resolveEffectiveWirePreferredCodec(
+      preferredCodecRef.current,
+      videoDecoderModeRef.current
+    );
     const nextQualitySig = buildStreamQualitySignature(
       wirePreset,
       reqFps,
@@ -17048,7 +17398,7 @@ export default function App() {
       isDynamicFps,
       currentYuv444,
       dataSaver,
-      preferredCodecRef.current
+      effectivePreferredCodec
     );
     if (
       sameConnectedHost &&
@@ -17082,7 +17432,7 @@ export default function App() {
         isDynamicFps,
         currentYuv444,
         dataSaver,
-        preferredCodecRef.current
+        effectivePreferredCodec
       )
         .then(() => {
           if (forceNative1To1Stream && !activeHostIsMeteredRelay && !dataSaver) {
@@ -17372,6 +17722,8 @@ export default function App() {
           }
         }
         lastSeqRef.current = 0;
+        lastRxH264SeqRef.current = 0;
+        wsLaggingSinceMsRef.current = 0;
         if (cssRotated90Ref.current !== 0) {
           cssRotated90Ref.current = 0;
           setCssRotated90(0);
@@ -17689,6 +18041,10 @@ export default function App() {
         yuv444: resolvedYuv444,
       });
       const customBitrateKbps = customMbps != null ? Math.round(customMbps * 1000) : null;
+      const effectivePreferredCodec = resolveEffectiveWirePreferredCodec(
+        preferredCodecRef.current,
+        videoDecoderModeRef.current
+      );
       const nextQualitySig = buildStreamQualitySignature(
         wirePreset,
         fpsVal,
@@ -17697,7 +18053,7 @@ export default function App() {
         isDynamicFps,
         resolvedYuv444,
         resolvedDataSaver,
-        preferredCodecRef.current
+        effectivePreferredCodec
       );
       lastAppliedStreamQualityRef.current = {
         hostId: activeHost.host_id,
@@ -17713,7 +18069,7 @@ export default function App() {
         isDynamicFps,
         resolvedYuv444,
         resolvedDataSaver,
-        preferredCodecRef.current
+        effectivePreferredCodec
       )
         .then(() => {
           if (nextYuv444 !== undefined || nextDataSaver !== undefined) {
@@ -18015,7 +18371,7 @@ export default function App() {
         hevc: hevcRuntimeFailedRef.current,
         av1: av1RuntimeFailedRef.current,
         vp9: vp9RuntimeFailedRef.current,
-      });
+      }, videoDecoderModeRef.current);
       const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(qualityPreset, {
         ...latestQualityWireOptionsRef.current,
         isRelay: isRelayPath,
@@ -18042,6 +18398,10 @@ export default function App() {
         .then(() => {
           const codecBitrateKbps =
             customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null;
+          const effectivePreferredCodec = resolveEffectiveWirePreferredCodec(
+            saved,
+            videoDecoderModeRef.current
+          );
           const codecQualitySig = buildStreamQualitySignature(
             wirePreset,
             fpsVal,
@@ -18050,7 +18410,7 @@ export default function App() {
             isDynamicFps,
             preferYuv444,
             dataSaver,
-            saved
+            effectivePreferredCodec
           );
           lastAppliedStreamQualityRef.current = {
             hostId: activeHost.host_id,
@@ -18066,7 +18426,7 @@ export default function App() {
             isDynamicFps,
             preferYuv444,
             dataSaver,
-            saved
+            effectivePreferredCodec
           ).catch((err) => {
             if (
               lastAppliedStreamQualityRef.current?.hostId === activeHost.host_id &&
@@ -18170,20 +18530,36 @@ export default function App() {
   const handleChangeVideoDecoderMode = useCallback(
     (next: VideoDecoderMode) => {
       const targetHostId = activeHost?.host_id ?? activeHostIdRef.current;
+      const prevDecoderMode = videoDecoderModeRef.current;
       const saved = saveVideoDecoderMode(next, targetHostId);
       setVideoDecoderMode(saved);
       videoDecoderModeRef.current = saved;
       if (activeH264DecoderRef.current) {
+        const support = h264CodecRef.current;
         activeH264DecoderRef.current.setDecoderMode(
           saved,
-          h264CodecRef.current?.hardwareAcceleration ?? "prefer-hardware"
+          support?.hardwareAcceleration ?? "prefer-hardware"
         );
+        if (saved === "software") {
+          activeH264DecoderRef.current.setAlternativeCodecs(null, null, null);
+        } else {
+          activeH264DecoderRef.current.setAlternativeCodecs(
+            !av1RuntimeFailedRef.current ? support?.av1Codec ?? null : null,
+            !vp9RuntimeFailedRef.current ? support?.vp9Codec ?? null : null,
+            !hevcRuntimeFailedRef.current ? support?.hevcCodec ?? null : null
+          );
+        }
       }
       if (activeHost?.host_id && activeHost.connected) {
-        void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+        if ((prevDecoderMode === "software") !== (saved === "software")) {
+          // Software mode negotiates H.264 only; re-subscribe so the host stops/starts sending HEVC/AV1/VP9.
+          handleChangePreferredCodec(preferredCodecRef.current);
+        } else {
+          void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+        }
       }
     },
-    [activeHost]
+    [activeHost, handleChangePreferredCodec]
   );
 
   const handleChangeDesktopCursorMode = useCallback(
@@ -19827,6 +20203,8 @@ export default function App() {
           handleResetViewport();
         }
         lastSeqRef.current = 0;
+        lastRxH264SeqRef.current = 0;
+        wsLaggingSinceMsRef.current = 0;
         selectedHostIdRef.current = activeEntry.hostId;
         selectedTargetIdRef.current = activeEntry.targetId;
         setSelectedHostId(activeEntry.hostId);
@@ -20407,23 +20785,25 @@ export default function App() {
       if (!cleanId) return;
       const shouldPersist = payload.persist !== false;
       const cleanAddr = payload.forceRelay ? null : payload.addr?.trim() || null;
-
-      if (shouldPersist) {
-        if (payload.forceRelay) {
-          setDeviceRouteModeOverride(cleanId, "force_relay");
-        } else {
-          setDevicePreferredEndpoint(cleanId, cleanAddr);
-          if (getDeviceRouteModeOverride(cleanId) === "force_relay") {
-            setDeviceRouteModeOverride(cleanId, "inherit");
-          }
-        }
-      }
+      const prevRouteMode = getDeviceRouteModeOverride(cleanId);
 
       const isCurrentlyConnected = hostsLatestRef.current.some(
         (h) => h.host_id === cleanId && h.connected
       );
       if (!isCurrentlyConnected) {
         if (shouldPersist) {
+          if (payload.forceRelay) {
+            setDeviceRouteModeOverride(cleanId, "force_relay");
+          } else {
+            setDevicePreferredEndpoint(cleanId, cleanAddr);
+            if (prevRouteMode === "force_relay") {
+              setDeviceRouteModeOverride(cleanId, "inherit");
+            }
+            degradedP2pRelayHoldByHostRef.current.delete(cleanId);
+            if (degradedP2pHighRttStreakRef.current.hostId === cleanId) {
+              degradedP2pHighRttStreakRef.current.streak = 0;
+            }
+          }
           showToast(
             payload.forceRelay
               ? t("bento.routeModeSavedToast")
@@ -20494,6 +20874,22 @@ export default function App() {
             cleanAddr
           );
           if (!nextView || !nextView.connected) return;
+          if (shouldPersist) {
+            if (payload.forceRelay) {
+              setDeviceRouteModeOverride(cleanId, "force_relay");
+            } else {
+              setDevicePreferredEndpoint(cleanId, cleanAddr);
+              if (prevRouteMode === "force_relay") {
+                setDeviceRouteModeOverride(cleanId, "inherit");
+              }
+            }
+          }
+          if (!payload.forceRelay) {
+            degradedP2pRelayHoldByHostRef.current.delete(cleanId);
+            if (degradedP2pHighRttStreakRef.current.hostId === cleanId) {
+              degradedP2pHighRttStreakRef.current.streak = 0;
+            }
+          }
           if (nextView.transport_kind) {
             liveTransportKindRef.current = nextView.transport_kind;
           }
@@ -20546,11 +20942,13 @@ export default function App() {
                   hevc: hevcRuntimeFailedRef.current,
                   av1: av1RuntimeFailedRef.current,
                   vp9: vp9RuntimeFailedRef.current,
-                }
+                }, videoDecoderModeRef.current
               );
               subscribedHostInWindowRef.current = nextView.host_id;
               activeStreamTargetIdInSessionRef.current = tid;
               lastSeqRef.current = 0;
+              lastRxH264SeqRef.current = 0;
+              wsLaggingSinceMsRef.current = 0;
               latestBackendFrameSeqRef.current = 0;
               activeH264DecoderRef.current?.resetForResubscribe();
               await remoteApi
@@ -20634,19 +21032,6 @@ export default function App() {
       showToast(t("errors.agentOnlyModeLocked"));
       return;
     }
-    if (routeOverrides?.persist) {
-      if (routeOverrides.routeModeOverride === "force_relay") {
-        setDeviceRouteModeOverride(node.device_id, "force_relay");
-      } else if (routeOverrides.preferredDirectAddr !== undefined) {
-        setDevicePreferredEndpoint(node.device_id, routeOverrides.preferredDirectAddr);
-        if (
-          routeOverrides.routeModeOverride === null &&
-          getDeviceRouteModeOverride(node.device_id) === "force_relay"
-        ) {
-          setDeviceRouteModeOverride(node.device_id, "inherit");
-        }
-      }
-    }
     setViewOnlyMode(viewOnly);
     try {
       if (viewOnly) {
@@ -20710,6 +21095,19 @@ export default function App() {
           }
           return;
         }
+        if (view?.connected && routeOverrides?.persist) {
+          if (routeOverrides.routeModeOverride === "force_relay") {
+            setDeviceRouteModeOverride(node.device_id, "force_relay");
+          } else if (routeOverrides.preferredDirectAddr !== undefined) {
+            setDevicePreferredEndpoint(node.device_id, routeOverrides.preferredDirectAddr);
+            if (
+              routeOverrides.routeModeOverride === null &&
+              getDeviceRouteModeOverride(node.device_id) === "force_relay"
+            ) {
+              setDeviceRouteModeOverride(node.device_id, "inherit");
+            }
+          }
+        }
         setPendingStageConnect(null);
         return activateConnectedHost(view, targetId, dest);
       })
@@ -20728,7 +21126,7 @@ export default function App() {
             detail: fb.detail,
             targetLabel: node.display_name,
             onApproveOnce: () => {
-              handleConnectCloudMesh(node, targetId, dest, viewOnly, true);
+              handleConnectCloudMesh(node, targetId, dest, viewOnly, true, routeOverrides);
             },
           });
           return;
@@ -22547,7 +22945,7 @@ export default function App() {
             hevc: hevcRuntimeFailedRef.current,
             av1: av1RuntimeFailedRef.current,
             vp9: vp9RuntimeFailedRef.current,
-          }
+          }, videoDecoderModeRef.current
         );
         const resubscribeExisting = () => {
           subscribedHostInWindowRef.current = targetHostId;
@@ -23276,7 +23674,18 @@ export default function App() {
   const pluginSandboxHostContext = useMemo<PluginIframeSandboxHostContext>(
     () => ({
       appVersion: "0.1.9",
-      platform: isNativeMobilePlatform() ? "mobile" : isWebControllerRuntime() ? "web" : "desktop",
+      platform: (() => {
+        if (isIosClient()) return "ios";
+        if (isNativeMobilePlatform()) return "android";
+        if (isWebControllerRuntime()) return "web";
+        if (isLocalMacClient()) return "macos";
+        if (typeof navigator !== "undefined") {
+          const ua = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+          if (/Win/i.test(ua)) return "windows";
+          if (/Linux/i.test(ua)) return "linux";
+        }
+        return "desktop";
+      })(),
       locale: language,
       theme,
       hosts,

@@ -5,7 +5,7 @@
  * Implements the full `remoteApi` controller command & event contract in pure browser TypeScript
  * backed by `krpTransport.worker.ts` + `kuku_web_wasm.wasm` and 100% browser-local persistence.
  */
-import { extractRemoteDiagSummaryFromZipBytes } from "../utils/feedbackRemoteDiag";
+import { extractRemoteDiagSummaryFromZipBytes } from "../utils/feedbackRemoteDiag.ts";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -77,7 +77,7 @@ import type {
 import {
   resolveStreamQualityWire,
   SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
-} from "../types/remote";
+} from "../types/remote.ts";
 import {
   buildSelfHostedBridgeHostRelayUrl,
   deriveDeterministicPeerCode,
@@ -85,21 +85,21 @@ import {
   resolveActiveWebSelfHostedRelayFromParts,
   resolveWebPeerConnectPlan,
   WEB_OFFICIAL_RELAY_OVERRIDE_ID,
-} from "./webRelayRouting";
-import { logDiag } from "../utils/diagLogger";
+} from "./webRelayRouting.ts";
+import { logDiag } from "../utils/diagLogger.ts";
 import {
   decodeRelayBundleCode,
   encodeRelayBundleCode,
   sanitizeRelayNodeForBundle,
   upsertImportedRelayNodes,
-} from "../utils/relayNodeCode";
-import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
-import { loadKukuWebWasm } from "./wasmCryptoBridge";
+} from "../utils/relayNodeCode.ts";
+import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature.ts";
+import type { KukuWebWasmKernel } from "./wasmCryptoBridge.ts";
 import {
   buildWebSessionPopHeaders,
   calibrateWebServerClockFromEpochMs,
   calibrateWebServerClockFromHttpDate,
-} from "./webSessionPop";
+} from "./webSessionPop.ts";
 import {
   DEFAULT_CONTROL_REMOTE_URL,
   getOrCreateWebDeviceIdentity,
@@ -125,7 +125,19 @@ import {
   saveWebUiPreferences,
   updateWebDeviceName,
   upsertWebBookmark,
-} from "./webLocalStorage";
+} from "./webLocalStorage.ts";
+
+let wasmCryptoBridgeModPromise: Promise<typeof import("./wasmCryptoBridge.ts")> | null = null;
+
+function getWasm(): Promise<KukuWebWasmKernel> {
+  if (!wasmCryptoBridgeModPromise) {
+    wasmCryptoBridgeModPromise = import("./wasmCryptoBridge.ts").catch((err) => {
+      wasmCryptoBridgeModPromise = null;
+      throw err;
+    });
+  }
+  return wasmCryptoBridgeModPromise.then((mod) => mod.loadKukuWebWasm());
+}
 
 declare const __KUKU_WEB_BUILD_VERSION__: string | undefined;
 
@@ -976,7 +988,7 @@ function randomHex(byteLen: number): string {
 
 async function getControllerPubkeyHex(): Promise<string> {
   const dev = getOrCreateWebDeviceIdentity();
-  const wasm = await loadKukuWebWasm();
+  const wasm = await getWasm();
   return wasm.ctrlPubkeyFromSeed(new Uint8Array(dev.controller_seed_32));
 }
 
@@ -1531,7 +1543,7 @@ async function streamUploadStagedFile(
   if (!file) {
     throw new Error("Staged local file not found; please re-select or drag the file again");
   }
-  const wasm = await loadKukuWebWasm();
+  const wasm = await getWasm();
   const hasher = wasm.createStreamingSha256();
   for (let off = 0; off < file.size; off += 1024 * 1024) {
     const chunkBuf = await file.slice(off, Math.min(file.size, off + 1024 * 1024)).arrayBuffer();
@@ -3992,7 +4004,7 @@ export async function webInvoke<T>(
       const path = String(args.path ?? "");
       const file = stagedBrowserFiles.get(path);
       if (!file) throw new Error("Local APK/APKS file handle expired; please re-select");
-      const wasm = await loadKukuWebWasm();
+      const wasm = await getWasm();
       const bytes = new Uint8Array(await file.arrayBuffer());
       return wasm.inspectApkBytes(bytes, file.name, path) as unknown as T;
     }

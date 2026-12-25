@@ -1311,6 +1311,7 @@
     "winEncoderSavedToast": "編碼器偏好已儲存，下一幀自動生效",
     "hybridGfxLabsSectionTitle": "實驗性功能 (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX 已自動回退至經典視訊編碼（{reason}）",
+    "degradedP2pSwitchedRelayToast": "偵測到 P2P 延遲過高，已自動切換至中繼線路",
     "telemGfxMode": "GFX 模式",
     "telemSharpCoverage": "無損銳利化覆蓋率",
     "telemTilePerf": "圖塊頻寬 / 解碼",
@@ -3714,7 +3715,18 @@
     "dismissOnlyBtn": "我知道了（不意見回饋）",
     "sendFeedbackBtn": "傳送意見回饋說明修正",
     "submittingBtn": "正在傳送…",
-    "feedbackSubmittedToast": "已提交版本回退意見回饋（支援單 {id}）"
+    "feedbackSubmittedToast": "已提交版本回退意見回饋（支援單 {id}）",
+    "historyBtn": "歷史版本",
+    "historyTitle": "歷史版本與手動回退",
+    "historyDesc": "完整原生升級不會保留本機熱回退快照。您可以在下方手動下載並重新安裝較舊的官方版本。",
+    "historyAndroidHint": "Android 安裝舊版 APK 前必須先解除安裝目前版本；您的雲端帳號與綁定裝置不會遺失，但僅儲存在本機的設定與系統權限需要重新授權。",
+    "historySkipTip": "降級完成後，建議在更新提示中點擊「略過此版本」，避免再次自動升級回問題版本。",
+    "historyPlatformLabel": "目前平台：{platform}",
+    "historyLoading": "正在載入歷史版本…",
+    "historyEmpty": "暫時無法取得更早的歷史版本，您可以前往 GitHub Releases 查看所有版本。",
+    "historyCdnBtn": "CDN 下載",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "查看所有 GitHub 版本"
   },
   "oauthBind": {
     "cardTitle": "第三方帳號綁定",

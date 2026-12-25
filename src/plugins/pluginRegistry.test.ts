@@ -102,14 +102,16 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(store.getPluginState("kuku.terminal")?.installed, false);
     assert.equal(store.getPluginConfig("kuku.terminal").font_size, 16);
 
-    // Uninstall with purge deletes isolated config & secrets
+    // Secrets must NEVER be written to plaintext localStorage; purge clears both plain & in-memory secrets
     assert.equal(store.uninstallPlugin("kuku.power-control", { purgeConfig: false }), true);
     store.updatePluginConfig("kuku.power-control", {
       webhook_secret: "top-secret-token",
     });
-    assert.ok(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}kuku.power-control`));
+    assert.equal(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}kuku.power-control`), false);
+    assert.equal(store.readRawSecretConfig("kuku.power-control").webhook_secret, "top-secret-token");
     store.uninstallPlugin("kuku.power-control", { purgeConfig: true });
     assert.equal(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}kuku.power-control`), false);
+    assert.equal(store.readRawSecretConfig("kuku.power-control").webhook_secret, undefined);
   });
 
   void it("isolates secret fields from plain config JSON and clamps numeric/select values", () => {

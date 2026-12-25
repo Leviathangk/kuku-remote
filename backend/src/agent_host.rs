@@ -197,7 +197,7 @@ pub struct PersistedHostSecuritySettings {
     pub external_wan_host: Option<String>,
     #[serde(default)]
     pub external_wan_port: u16,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enable_local_upnp: bool,
     #[serde(default)]
     pub require_piv_hardware_controller: bool,
@@ -355,7 +355,7 @@ impl Default for PersistedHostSecuritySettings {
             custom_p2p_port: 0,
             external_wan_host: None,
             external_wan_port: 0,
-            enable_local_upnp: false,
+            enable_local_upnp: true,
             require_piv_hardware_controller: false,
             wol_enabled: false,
             wol_selected_macs: Vec::new(),
@@ -692,7 +692,6 @@ pub struct LocalAgentHostBackend {
     input_events_received: AtomicU64,
     h264_keyframe_requests: AtomicU64,
     last_auto_idr_req_ms: AtomicU64,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_auto_wake_ms: AtomicU64,
     last_disconnect_reason: RwLock<Option<String>>,
     last_frame_seq: AtomicU32,
@@ -3324,6 +3323,36 @@ impl LocalAgentHostBackend {
         {
             self.request_h264_keyframe("");
         }
+    }
+
+    fn maybe_auto_wake_android_screen(&self) -> bool {
+        if self.os_platform != "android" || !self.android_screen_off.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now_ms = now_epoch_ms();
+        let prev_wake = self.last_auto_wake_ms.load(Ordering::Relaxed);
+        if prev_wake > 0 && now_ms.saturating_sub(prev_wake) < 2_500 {
+            return false;
+        }
+        if self
+            .last_auto_wake_ms
+            .compare_exchange(prev_wake, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let woke_via_a11y = matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true));
+            if !woke_via_a11y {
+                let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+            }
+            if !android_jni_bridge::try_request_keyframe_jni() && !woke_via_a11y {
+                let _ =
+                    self.call_android_agent_plugin("requestH264Keyframe", serde_json::json!({}));
+            }
+        }
+        true
     }
 
     pub fn push_frame_video(
@@ -8125,21 +8154,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         if after_seq == 0 && self.android_screen_off.load(Ordering::Relaxed) {
-            let now_ms = now_epoch_ms();
-            let prev_wake = self.last_auto_wake_ms.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(prev_wake) >= 2_500
-                && self
-                    .last_auto_wake_ms
-                    .compare_exchange(prev_wake, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                #[cfg(target_os = "android")]
-                {
-                    if !matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
-                        let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
-                    }
-                }
-            }
+            self.maybe_auto_wake_android_screen();
         }
         // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other,
         // backed by `latest_idr_unit` so a reconnecting controller (`after_seq == 0`) ALWAYS receives a
@@ -8237,6 +8252,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn request_h264_keyframe(&self, _target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
+        if self.android_screen_off.load(Ordering::Relaxed) {
+            self.maybe_auto_wake_android_screen();
+        }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
@@ -9013,6 +9031,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         } else {
                             (slot.y as f32) / h
                         };
+                        if phase == "down" && self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
                         if slot.slot == 0
                             && phase != "up"
                             && let Ok(mut ptr) = self.last_pointer_norm.lock()
@@ -9022,40 +9043,48 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         send_touch(slot.slot as i32, phase, nx, ny);
                     }
                 }
-                KrpInputPacket::NavAction(nav) => match nav {
-                    NavActionCode::Home => send_nav("home", 1),
-                    NavActionCode::Recents => send_nav("recents", 2),
-                    NavActionCode::Back => send_nav("back", 0),
-                    NavActionCode::LockScreen => send_nav("lock", 3),
-                    NavActionCode::VolumeUp => {
-                        if matches!(android_jni_bridge::try_perform_nav_jni(4), Some(true)) {
-                            // Handled directly via AccessibilityService AudioManager JNI
-                        } else {
-                            let _ = self.call_android_agent_plugin(
-                                "adjustVolume",
-                                serde_json::json!({ "direction": 1 }),
-                            );
-                        }
+                KrpInputPacket::NavAction(nav) => {
+                    if !matches!(nav, NavActionCode::LockScreen)
+                        && self.android_screen_off.load(Ordering::Relaxed)
+                    {
+                        self.maybe_auto_wake_android_screen();
                     }
-                    NavActionCode::VolumeDown => {
-                        if matches!(android_jni_bridge::try_perform_nav_jni(5), Some(true)) {
-                            // Handled directly via AccessibilityService AudioManager JNI
-                        } else {
-                            let _ = self.call_android_agent_plugin(
-                                "adjustVolume",
-                                serde_json::json!({ "direction": -1 }),
-                            );
+                    match nav {
+                        NavActionCode::Home => send_nav("home", 1),
+                        NavActionCode::Recents => send_nav("recents", 2),
+                        NavActionCode::Back => send_nav("back", 0),
+                        NavActionCode::LockScreen => send_nav("lock", 3),
+                        NavActionCode::VolumeUp => {
+                            if matches!(android_jni_bridge::try_perform_nav_jni(4), Some(true)) {
+                                // Handled directly via AccessibilityService AudioManager JNI
+                            } else {
+                                let _ = self.call_android_agent_plugin(
+                                    "adjustVolume",
+                                    serde_json::json!({ "direction": 1 }),
+                                );
+                            }
                         }
-                    }
-                    NavActionCode::WakeScreen => {
-                        if matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
-                            // Handled directly via AccessibilityService PowerManager JNI
-                        } else {
-                            let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+                        NavActionCode::VolumeDown => {
+                            if matches!(android_jni_bridge::try_perform_nav_jni(5), Some(true)) {
+                                // Handled directly via AccessibilityService AudioManager JNI
+                            } else {
+                                let _ = self.call_android_agent_plugin(
+                                    "adjustVolume",
+                                    serde_json::json!({ "direction": -1 }),
+                                );
+                            }
                         }
+                        NavActionCode::WakeScreen => {
+                            if matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
+                                // Handled directly via AccessibilityService PowerManager JNI
+                            } else {
+                                let _ =
+                                    self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+                            }
+                        }
+                        NavActionCode::RotateScreen => {}
                     }
-                    NavActionCode::RotateScreen => {}
-                },
+                }
                 KrpInputPacket::TextCommit(text) => {
                     if let Ok(mut g) = self.clipboard.write() {
                         *g = text.clone();
@@ -9070,8 +9099,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     pressed,
                     ..
                 } if *pressed => match *usb_hid_usage {
-                    0x29 => send_nav("back", 0),
-                    0x4A => send_nav("home", 1),
+                    0x29 => {
+                        if self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
+                        send_nav("back", 0);
+                    }
+                    0x4A => {
+                        if self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
+                        send_nav("home", 1);
+                    }
                     _ => {}
                 },
                 KrpInputPacket::PointerMouse {
@@ -9096,10 +9135,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         .swap(right_down, Ordering::SeqCst);
                     if right_down {
                         if !prev_right_down {
+                            if self.android_screen_off.load(Ordering::Relaxed) {
+                                self.maybe_auto_wake_android_screen();
+                            }
                             send_nav("back", 0);
                         }
                     } else if (*buttons & 0x01) != 0 {
                         let phase = if prev_down { "move" } else { "down" };
+                        if phase == "down" && self.android_screen_off.load(Ordering::Relaxed) {
+                            self.maybe_auto_wake_android_screen();
+                        }
                         if let Ok(mut m) = self.active_touch_slots.lock() {
                             m.insert(0, 99);
                         }
@@ -14591,6 +14636,45 @@ mod tests {
     }
 
     #[test]
+    fn android_auto_wake_throttles_across_video_and_keyframe_requests() {
+        let staging = temp_staging_dir("android-auto-wake-throttle");
+        let backend = LocalAgentHostBackend::new(
+            "android-wake-1".into(),
+            "MIUI Host".into(),
+            "android".into(),
+            staging.clone(),
+            Some("owner-wake".into()),
+        );
+        backend.shield_paused.store(false, Ordering::SeqCst);
+        backend.android_capturing.store(true, Ordering::Relaxed);
+
+        // Screen ON -> no auto-wake triggered
+        backend.android_screen_off.store(false, Ordering::Relaxed);
+        assert!(!backend.maybe_auto_wake_android_screen());
+        assert_eq!(backend.last_auto_wake_ms.load(Ordering::Relaxed), 0);
+
+        // Screen OFF -> request_h264_keyframe triggers auto-wake once, then throttles for 2,500ms
+        backend.android_screen_off.store(true, Ordering::Relaxed);
+        backend.request_h264_keyframe("display-0");
+        let first_wake_ms = backend.last_auto_wake_ms.load(Ordering::Relaxed);
+        assert!(first_wake_ms > 0);
+        assert!(!backend.maybe_auto_wake_android_screen());
+        assert_eq!(
+            backend.last_auto_wake_ms.load(Ordering::Relaxed),
+            first_wake_ms
+        );
+
+        // Rewinding last_auto_wake_ms by >= 2,500ms allows latest_video_frame(after_seq == 0) to wake again
+        backend
+            .last_auto_wake_ms
+            .store(first_wake_ms.saturating_sub(2_600), Ordering::Relaxed);
+        let _ = backend.latest_video_frame("display-0", 0);
+        assert!(backend.last_auto_wake_ms.load(Ordering::Relaxed) >= first_wake_ms);
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
     fn session_lock_on_disconnect_triggers_only_for_last_controller() {
         let dir = std::env::temp_dir().join(format!(
             "kuku-lock-on-disconnect-test-{}",
@@ -14939,6 +15023,20 @@ mod tests {
         );
         drop(_win_enc_write_guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_local_upnp_defaults_to_true_and_preserves_explicit_opt_out() {
+        assert!(PersistedHostSecuritySettings::default().enable_local_upnp);
+
+        let unset: PersistedHostSecuritySettings =
+            serde_json::from_str("{}").expect("deserialize unset security settings");
+        assert!(unset.enable_local_upnp);
+
+        let opted_out: PersistedHostSecuritySettings =
+            serde_json::from_str(r#"{"enable_local_upnp": false}"#)
+                .expect("deserialize explicit upnp opt-out");
+        assert!(!opted_out.enable_local_upnp);
     }
 
     #[test]

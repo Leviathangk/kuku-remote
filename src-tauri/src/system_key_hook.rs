@@ -2374,15 +2374,16 @@ mod imp {
                                         )
                                         .is_ok()
                                 {
-                                    let _ = std::thread::Builder::new()
-                                        .name("kuku-win-ime-reassert".into())
-                                        .spawn(move || {
+                                    let _ = kuku_remote_backend::thread_guard::spawn_guarded_once(
+                                        "kuku-win-ime-reassert",
+                                        move || {
                                             std::thread::sleep(std::time::Duration::from_millis(25));
                                             IME_REASSERT_PENDING.store(false, Ordering::Release);
                                             if is_desired_ime_suppress(win.label()) {
                                                 schedule_window_ime_sync(win);
                                             }
-                                        });
+                                        },
+                                    );
                                 }
                             }
                         }

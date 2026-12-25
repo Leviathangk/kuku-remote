@@ -26,6 +26,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
+import { isStorePluginChannel } from "../plugins/pluginRegistry";
 import { useBackdropClose } from "./RemoteModals";
 import { KrSelect } from "./KrSelect";
 import { attachGithubIssueToFeedbackDescription } from "../utils/githubIssueRef";
@@ -394,6 +395,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   } = props;
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
+  const isStoreChannel = isStorePluginChannel();
   const [tab, setTab] = useState<"about" | "feedback" | "history">(
     cloudEnabled ? initialTab : "about"
   );
@@ -1137,7 +1139,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           <TabsContent value={tab} key={tab} className="kr-modal-scroll kr-scroll">
           {tab === "about" && (
             <>
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <AppUpdateCard
                   currentVersion={appVersion}
                   language={language}

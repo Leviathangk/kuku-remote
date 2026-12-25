@@ -706,7 +706,10 @@ export function normalizeDesktopWheel(e: {
       dy: normalizeZero(-rawDy * 10),
     };
   }
-  const scale = 1.15;
+  // Scale Chromium/WebView2 standard 100px discrete physical wheel notches (`deltaMode === 0`)
+  // by 1.2x to 120 so 1 notch equals 1 exact Win32 `WHEEL_DELTA` (120) without sub-120 integer
+  // truncation in Win32 games and Android emulators.
+  const scale = 1.2;
   const roundAxis = (v: number) => normalizeZero(Math.round(Math.max(-420, Math.min(420, v)) * 1000) / 1000);
   return {
     lineUnits: false,

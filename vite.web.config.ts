@@ -86,6 +86,7 @@ export default defineConfig({
     __KUKU_WEB_BUILD_VERSION__: JSON.stringify(VERSION_RAW),
     __KUKU_BUNDLE_PROFILE__: JSON.stringify(bundleProfile),
     __KUKU_STORE_CHANNEL__: JSON.stringify(isStoreChannel),
+    __KUKU_WEB_CONTROLLER__: JSON.stringify(true),
     __KUKU_BUNDLED_PLUGIN_IDS__: JSON.stringify(bundledPluginIds),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
@@ -133,7 +134,7 @@ export default defineConfig({
           const normalizedId = id.replace(/\\/g, "/");
           const localeMatch = normalizedId.match(/\/src\/i18n\/locales\/([^/]+)\.json$/);
           if (localeMatch) {
-            return localeMatch[1] === "en" ? "i18n-catalog" : `i18n-locale-${localeMatch[1]}`;
+            return `i18n-locale-${localeMatch[1]}`;
           }
           if (normalizedId.includes("/src/i18n/")) {
             return "i18n-catalog";

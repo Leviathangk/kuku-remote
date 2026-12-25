@@ -10,6 +10,7 @@ import {
 } from "./pluginI18n.ts";
 import type {
   BundleProfileMode,
+  CustomPluginSettingField,
   InstalledCustomPluginManifest,
   LegacyMigrationSignals,
   OfficialPluginDescriptor,
@@ -18,6 +19,8 @@ import type {
   PluginKeyValueStorage,
   PluginPlatformContext,
   PluginRuntimeState,
+  PluginSettingFieldType,
+  PluginSettingScope,
   PluginSlotActionKind,
   PluginSlotManifestEntry,
   PluginSlotPinPriority,
@@ -319,6 +322,7 @@ export interface NativePluginHostSnapshotLike {
       permissions?: string[];
       declared_domains?: string[];
       slots?: Array<{ id: string; mode?: string; entry?: string; ui?: Record<string, unknown> }>;
+      settings_schema?: Array<Record<string, unknown>>;
       i18n?: { default_locale?: string; locales_dir?: string; supported_locales?: string[] };
       guide?: {
         summary?: Record<string, string>;
@@ -461,6 +465,64 @@ function sanitizeSlotEntry(raw: unknown): PluginSlotManifestEntry | null {
   return out;
 }
 
+function sanitizeSettingFieldEntry(raw: unknown): CustomPluginSettingField | null {
+  if (!raw || typeof raw !== "object") return null;
+  const f = raw as Record<string, unknown>;
+  const key = typeof f.key === "string" ? f.key.trim() : "";
+  if (!key || key.length > 64 || key === "__proto__" || key === "constructor" || key === "prototype") {
+    return null;
+  }
+  const typeRaw = f.type ?? f.field_type;
+  const fieldType: PluginSettingFieldType =
+    typeRaw === "boolean" ||
+    typeRaw === "select" ||
+    typeRaw === "number" ||
+    typeRaw === "string" ||
+    typeRaw === "hotkey" ||
+    typeRaw === "secret"
+      ? typeRaw
+      : "string";
+  const scopeRaw = f.scope;
+  const scope: PluginSettingScope =
+    scopeRaw === "host" || scopeRaw === "shared" ? scopeRaw : "controller";
+  const defRaw = f.default;
+  const defaultVal: boolean | number | string =
+    fieldType === "boolean"
+      ? Boolean(defRaw)
+      : fieldType === "number"
+        ? typeof defRaw === "number" && Number.isFinite(defRaw)
+          ? defRaw
+          : 0
+        : typeof defRaw === "string"
+          ? defRaw
+          : "";
+  const out: CustomPluginSettingField = {
+    key,
+    type: fieldType,
+    scope,
+    default: defaultVal,
+  };
+  if (typeof f.min === "number" && Number.isFinite(f.min)) out.min = f.min;
+  if (typeof f.max === "number" && Number.isFinite(f.max)) out.max = f.max;
+  if (typeof f.step === "number" && Number.isFinite(f.step) && f.step > 0) out.step = f.step;
+  const label = sanitizeLocalizedTextMap(f.label, 80);
+  if (label) out.label = label;
+  const description = sanitizeLocalizedTextMap(f.description, 240);
+  if (description) out.description = description;
+  if (Array.isArray(f.options)) {
+    const opts = f.options
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+      .map((o) => {
+        const value = typeof o.value === "string" ? o.value : String(o.value ?? "");
+        const optLabel = sanitizeLocalizedTextMap(o.label, 80);
+        return optLabel ? { value, label: optLabel } : { value };
+      })
+      .filter((o) => o.value.length > 0);
+    if (opts.length > 0) out.options = opts;
+  }
+  return out;
+}
+
 function normalizeCustomManifest(
   id: string,
   raw: NonNullable<NativePluginHostSnapshotLike["installedManifests"]>[string]
@@ -502,6 +564,11 @@ function normalizeCustomManifest(
     slots: Array.isArray(raw.slots)
       ? raw.slots.map(sanitizeSlotEntry).filter((s): s is PluginSlotManifestEntry => s !== null)
       : [],
+    settingsSchema: Array.isArray(raw.settings_schema)
+      ? raw.settings_schema
+          .map(sanitizeSettingFieldEntry)
+          .filter((f): f is CustomPluginSettingField => f !== null)
+      : undefined,
     i18n: raw.i18n
       ? {
           default_locale:
@@ -570,6 +637,11 @@ export interface PluginRegistryStore {
   getPluginConfig(id: string): Record<string, boolean | number | string>;
   readRawPlainConfig(id: string): Record<string, unknown>;
   readRawSecretConfig(id: string): Record<string, unknown>;
+  hydratePluginConfig(
+    id: string,
+    plain: Record<string, unknown>,
+    secrets?: Record<string, string>
+  ): void;
   updatePluginConfig(
     id: string,
     patch: Record<string, unknown>
@@ -642,6 +714,7 @@ export function createPluginRegistryStore(
 
   let snapshot: PluginsStateDocument = loadState();
   let installedPackageVersions: Record<string, string> = {};
+  const memorySecrets = new Map<string, Record<string, string>>();
 
   const persistState = (next: PluginsStateDocument) => {
     snapshot = next;
@@ -981,6 +1054,7 @@ export function createPluginRegistryStore(
         if (opts?.purgeConfig) {
           storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
           storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+          memorySecrets.delete(id);
         }
         const nextPlugins = { ...snapshot.plugins };
         delete nextPlugins[id];
@@ -1015,6 +1089,7 @@ export function createPluginRegistryStore(
       if (opts?.purgeConfig) {
         storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
         storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+        memorySecrets.delete(id);
       }
       delete installedPackageVersions[id];
       persistState({
@@ -1142,7 +1217,35 @@ export function createPluginRegistryStore(
       if (!desc) {
         if (profile === "store" || !snapshot.plugins[id]) return {};
         const plain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+        const schema = snapshot.customManifests?.[id]?.settingsSchema ?? [];
         const out: Record<string, boolean | number | string> = {};
+        if (schema.length > 0) {
+          const sec = memorySecrets.get(id) ?? {};
+          for (const field of schema) {
+            const candidate = field.type === "secret" ? sec[field.key] : plain[field.key];
+            if (field.type === "boolean") {
+              out[field.key] = typeof candidate === "boolean" ? candidate : Boolean(field.default);
+            } else if (field.type === "number") {
+              let num =
+                typeof candidate === "number" && Number.isFinite(candidate)
+                  ? candidate
+                  : Number(field.default);
+              if (typeof field.min === "number") num = Math.max(field.min, num);
+              if (typeof field.max === "number") num = Math.min(field.max, num);
+              out[field.key] = num;
+            } else if (field.type === "select") {
+              const allowed = new Set((field.options ?? []).map((o) => o.value));
+              out[field.key] =
+                typeof candidate === "string" && (allowed.size === 0 || allowed.has(candidate))
+                  ? candidate
+                  : String(field.default);
+            } else {
+              out[field.key] =
+                typeof candidate === "string" ? candidate : String(field.default);
+            }
+          }
+          return out;
+        }
         let count = 0;
         for (const [k, v] of Object.entries(plain)) {
           if (count >= MAX_CUSTOM_CONFIG_KEYS) break;
@@ -1156,18 +1259,54 @@ export function createPluginRegistryStore(
       return sanitizeConfigValue(
         desc,
         readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
-        readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`)
+        memorySecrets.get(id) ?? {}
       );
     },
     readRawPlainConfig: (id) => readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
-    readRawSecretConfig: (id) => readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`),
+    readRawSecretConfig: (id) => ({ ...(memorySecrets.get(id) ?? {}) }),
+    hydratePluginConfig: (id, plain, secrets) => {
+      if (plain && typeof plain === "object" && !Array.isArray(plain)) {
+        const cleanPlain: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(plain)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          cleanPlain[k] = v;
+        }
+        if (Object.keys(cleanPlain).length > 0) {
+          writeJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`, cleanPlain);
+        }
+      }
+      if (secrets && typeof secrets === "object") {
+        const cleanSec: Record<string, string> = {};
+        for (const [k, v] of Object.entries(secrets)) {
+          if (typeof v === "string" && v.length > 0) cleanSec[k] = v;
+        }
+        if (Object.keys(cleanSec).length > 0) {
+          memorySecrets.set(id, cleanSec);
+        } else {
+          memorySecrets.delete(id);
+        }
+      }
+      // Scrub any legacy plaintext secrets from localStorage.
+      storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      notifyOnly();
+    },
     updatePluginConfig: (id, patch) => {
       const desc = getOfficialPluginDescriptor(id);
       if (!desc) {
         if (profile === "store" || !snapshot.plugins[id]) return {};
         const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+        const curSecret: Record<string, string> = { ...(memorySecrets.get(id) ?? {}) };
+        const schemaMap = new Map(
+          (snapshot.customManifests?.[id]?.settingsSchema ?? []).map((f) => [f.key, f])
+        );
         for (const [k, v] of Object.entries(patch)) {
           if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          const field = schemaMap.get(k);
+          if (field?.type === "secret") {
+            if (typeof v === "string" && v.length > 0) curSecret[k] = v.slice(0, 4096);
+            else delete curSecret[k];
+            continue;
+          }
           if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v)) || typeof v === "string") {
             if (Object.keys(curPlain).length < MAX_CUSTOM_CONFIG_KEYS || k in curPlain) {
               curPlain[k] = typeof v === "string" ? v.slice(0, 4096) : v;
@@ -1177,15 +1316,18 @@ export function createPluginRegistryStore(
           }
         }
         writeJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`, curPlain);
+        storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+        if (Object.keys(curSecret).length > 0) memorySecrets.set(id, curSecret);
+        else memorySecrets.delete(id);
         if (nativeBridge?.saveConfig) {
           const b = nativeBridge.saveConfig;
-          fireBridge(() => b({ pluginId: id, plain: { ...curPlain }, secrets: {} }));
+          fireBridge(() => b({ pluginId: id, plain: { ...curPlain }, secrets: { ...curSecret } }));
         }
         notifyOnly();
-        return curPlain as Record<string, boolean | number | string>;
+        return { ...curPlain, ...curSecret } as Record<string, boolean | number | string>;
       }
       const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
-      const curSecret = readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      const curSecret: Record<string, unknown> = { ...(memorySecrets.get(id) ?? {}) };
       const fieldMap = new Map(desc.settingsSchema.map((f) => [f.key, f]));
       for (const [k, v] of Object.entries(patch)) {
         const field = fieldMap.get(k);
@@ -1202,7 +1344,7 @@ export function createPluginRegistryStore(
       }
       const clean = sanitizeConfigValue(desc, curPlain, curSecret);
       const nextPlain: Record<string, unknown> = {};
-      const nextSecret: Record<string, unknown> = {};
+      const nextSecret: Record<string, string> = {};
       for (const field of desc.settingsSchema) {
         if (field.type === "secret") {
           const val = clean[field.key];
@@ -1214,20 +1356,20 @@ export function createPluginRegistryStore(
         }
       }
       writeJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`, nextPlain);
-      writeJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`, nextSecret);
+      // Secrets live exclusively in memory + Rust AEAD `secrets/<id>.enc`, never plaintext localStorage.
+      storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      if (Object.keys(nextSecret).length > 0) {
+        memorySecrets.set(id, nextSecret);
+      } else {
+        memorySecrets.delete(id);
+      }
       if (nativeBridge?.saveConfig) {
         const b = nativeBridge.saveConfig;
-        const secretStrings: Record<string, string> = {};
-        for (const [sk, sv] of Object.entries(nextSecret)) {
-          if (typeof sv === "string") {
-            secretStrings[sk] = sv;
-          }
-        }
         fireBridge(() =>
           b({
             pluginId: id,
             plain: { ...nextPlain },
-            secrets: secretStrings,
+            secrets: { ...nextSecret },
           })
         );
       }
@@ -1238,6 +1380,7 @@ export function createPluginRegistryStore(
       const desc = getOfficialPluginDescriptor(id);
       storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
       storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      memorySecrets.delete(id);
       if (nativeBridge?.saveConfig) {
         const b = nativeBridge.saveConfig;
         fireBridge(() =>
@@ -1266,12 +1409,32 @@ export const pluginRegistry: PluginRegistryStore = createPluginRegistryStore(
  */
 export async function hydratePluginRegistryFromNativeHost(api: {
   getSnapshot: () => Promise<NativePluginHostSnapshotLike>;
+  getIsolatedConfig?: (
+    pluginId: string
+  ) => Promise<{ plain?: Record<string, unknown>; secrets?: Record<string, string> }>;
   detectDiskMigrations?: () => Promise<string[]>;
 }): Promise<string[]> {
   let diskIds: string[] = [];
   try {
     const snap = await api.getSnapshot();
     pluginRegistry.applyNativeSnapshot(snap);
+    if (api.getIsolatedConfig && snap?.state?.plugins) {
+      const installedIds = Object.entries(snap.state.plugins)
+        .filter(([, entry]) => Boolean(entry?.installed))
+        .map(([id]) => id);
+      await Promise.allSettled(
+        installedIds.map(async (id) => {
+          try {
+            const cfg = await api.getIsolatedConfig!(id);
+            if (cfg && typeof cfg === "object") {
+              pluginRegistry.hydratePluginConfig(id, cfg.plain ?? {}, cfg.secrets ?? {});
+            }
+          } catch {
+            // Ignore per-plugin config read failures.
+          }
+        })
+      );
+    }
   } catch {
     // Non-Tauri web preview or unavailable IPC.
   }

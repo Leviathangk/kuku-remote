@@ -140,6 +140,31 @@ export function mergeHybridVideoMasks(entries: readonly HybridVideoMaskMeta[]): 
   };
 }
 
+export type TileBatchParseErrorReason =
+  | "history_cache_miss"
+  | "lz4_error"
+  | "trailing_bytes"
+  | "move_count"
+  | "invalid_header"
+  | "truncated"
+  | "unsupported_version"
+  | "invalid_format";
+
+let lastTileBatchParseErrorReason: TileBatchParseErrorReason | null = null;
+
+/**
+ * Returns the diagnostic reason for the most recent `parseLiveTilePatchPacket`
+ * (or payload parser) failure, or `null` if the last parse succeeded.
+ */
+export function getLastTileBatchParseErrorReason(): TileBatchParseErrorReason | null {
+  return lastTileBatchParseErrorReason;
+}
+
+function failTileBatch(reason: TileBatchParseErrorReason): null {
+  lastTileBatchParseErrorReason = reason;
+  return null;
+}
+
 /**
  * Parses a localhost `frame_ws` or Web Worker KuKu-GFX packet framed as:
  * `[LIVE_TILE_PATCH_MAGIC: u32 LE][ext_id: u16 LE][flags: u16 LE][batch_payload...]`.
@@ -148,9 +173,10 @@ export function parseLiveTilePatchPacket(
   buf: ArrayBuffer,
   historyCache?: KukuTileHistoryCache
 ): ParsedTilePatchBatch | null {
-  if (buf.byteLength < 22) return null;
+  lastTileBatchParseErrorReason = null;
+  if (buf.byteLength < 22) return failTileBatch("truncated");
   const dv = new DataView(buf);
-  if (dv.getUint32(0, true) !== LIVE_TILE_PATCH_MAGIC) return null;
+  if (dv.getUint32(0, true) !== LIVE_TILE_PATCH_MAGIC) return failTileBatch("invalid_header");
   const extId = dv.getUint16(4, true);
   if (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1) {
     return parseTilePatchBatchPayload(new Uint8Array(buf, 8));
@@ -158,7 +184,7 @@ export function parseLiveTilePatchPacket(
   if (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V2) {
     return parseTilePatchBatchV2Payload(new Uint8Array(buf, 8), historyCache);
   }
-  return null;
+  return failTileBatch("unsupported_version");
 }
 
 /**
@@ -173,7 +199,8 @@ export function parseTilePatchBatchV2Payload(
   payload: Uint8Array,
   historyCache?: KukuTileHistoryCache
 ): ParsedTilePatchBatch | null {
-  if (payload.byteLength < TILE_PATCH_V2_HEADER_LEN) return null;
+  lastTileBatchParseErrorReason = null;
+  if (payload.byteLength < TILE_PATCH_V2_HEADER_LEN) return failTileBatch("truncated");
   const hdv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const sourceId = hdv.getUint16(0, true);
   const refFrameSeq = hdv.getUint32(2, true);
@@ -182,10 +209,12 @@ export function parseTilePatchBatchV2Payload(
   const batchFlags = payload[10];
   const uncompLen = hdv.getUint32(12, true);
   const allowedFlags = TILE_PATCH_BATCH_V2_FLAG_LZ4 | TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE;
-  if ((batchFlags & ~allowedFlags) !== 0) return null;
+  if ((batchFlags & ~allowedFlags) !== 0) return failTileBatch("invalid_header");
   const useHistory = (batchFlags & TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE) !== 0;
-  if (useHistory && !historyCache) return null;
-  if (uncompLen < 4 || uncompLen > MAX_TILE_PATCH_V2_BODY_BYTES) return null;
+  if (useHistory && !historyCache) return failTileBatch("history_cache_miss");
+  if (uncompLen < 4 || uncompLen > MAX_TILE_PATCH_V2_BODY_BYTES) {
+    return failTileBatch("invalid_header");
+  }
 
   let body: Uint8Array;
   if ((batchFlags & TILE_PATCH_BATCH_V2_FLAG_LZ4) !== 0) {
@@ -197,11 +226,13 @@ export function parseTilePatchBatchV2Payload(
       sharedV2Lz4Scratch,
       uncompLen
     );
-    if (written !== uncompLen) return null;
+    if (written !== uncompLen) return failTileBatch("lz4_error");
     body = sharedV2Lz4Scratch.slice(0, uncompLen);
   } else {
     const raw = payload.subarray(TILE_PATCH_V2_HEADER_LEN);
-    if (raw.byteLength !== uncompLen) return null;
+    if (raw.byteLength !== uncompLen) {
+      return failTileBatch(raw.byteLength > uncompLen ? "trailing_bytes" : "truncated");
+    }
     body = raw;
   }
 
@@ -209,7 +240,8 @@ export function parseTilePatchBatchV2Payload(
   let pos = 0;
   const moveCount = dv.getUint16(pos, true);
   pos += 2;
-  if (moveCount > 256 || pos + moveCount * 12 + 2 > body.byteLength) return null;
+  if (moveCount > 256) return failTileBatch("move_count");
+  if (pos + moveCount * 12 + 2 > body.byteLength) return failTileBatch("truncated");
 
   const moveRects: MoveRectOp[] = new Array(moveCount);
   for (let i = 0; i < moveCount; i++) {
@@ -226,12 +258,12 @@ export function parseTilePatchBatchV2Payload(
 
   const opCount = dv.getUint16(pos, true);
   pos += 2;
-  if (opCount > 4096) return null;
+  if (opCount > 4096) return failTileBatch("invalid_format");
 
   const literals: Uint8Array[] = [];
   const patches: TilePatchItem[] = [];
   for (let i = 0; i < opCount; i++) {
-    if (pos + 4 > body.byteLength) return null;
+    if (pos + 4 > body.byteLength) return failTileBatch("truncated");
     const gx = body[pos];
     const gy = body[pos + 1];
     const tag = dv.getUint16(pos + 2, true);
@@ -240,17 +272,19 @@ export function parseTilePatchBatchV2Payload(
       const refSlot = tag & 0x03ff;
       const runLen = ((tag >> 10) & 0x1f) + 1;
       if (refSlot >= literals.length || gx + runLen > 256 || patches.length + runLen > 4096) {
-        return null;
+        return failTileBatch("invalid_format");
       }
       const lit = literals[refSlot];
       for (let step = 0; step < runLen; step++) {
         patches.push({ gridX: gx + step, gridY: gy, payload: lit });
       }
     } else if (tag >= TILE_PATCH_V2_OP_HISTORY_REF_BASE && tag <= TILE_PATCH_V2_OP_HISTORY_REF_END) {
-      if (!useHistory || !historyCache) return null;
+      if (!useHistory) return failTileBatch("invalid_format");
+      if (!historyCache) return failTileBatch("history_cache_miss");
       const histSlot = tag & 0x03ff;
       const cached = historyCache.get(histSlot);
-      if (!cached || patches.length >= 4096) return null;
+      if (!cached) return failTileBatch("history_cache_miss");
+      if (patches.length >= 4096) return failTileBatch("invalid_format");
       if (literals.length < 1024) {
         literals.push(cached);
       }
@@ -258,11 +292,12 @@ export function parseTilePatchBatchV2Payload(
     } else {
       let itemLen = tag;
       if (tag === TILE_PATCH_V2_OP_ESCAPE_LEN) {
-        if (pos + 2 > body.byteLength) return null;
+        if (pos + 2 > body.byteLength) return failTileBatch("truncated");
         itemLen = dv.getUint16(pos, true);
         pos += 2;
       }
-      if (pos + itemLen > body.byteLength || patches.length >= 4096) return null;
+      if (pos + itemLen > body.byteLength) return failTileBatch("truncated");
+      if (patches.length >= 4096) return failTileBatch("invalid_format");
       const slice = body.subarray(pos, pos + itemLen);
       pos += itemLen;
       if (useHistory && historyCache) {
@@ -274,7 +309,7 @@ export function parseTilePatchBatchV2Payload(
       patches.push({ gridX: gx, gridY: gy, payload: slice });
     }
   }
-  if (pos !== body.byteLength) return null;
+  if (pos !== body.byteLength) return failTileBatch("trailing_bytes");
   return { sourceId, refFrameSeq, canvasW, canvasH, moveRects, patches };
 }
 
@@ -282,7 +317,8 @@ export function parseTilePatchBatchV2Payload(
  * Parses a raw `TilePatchBatch` payload (inside `OP_EXT_ENVELOPE` `0x0102`).
  */
 export function parseTilePatchBatchPayload(payload: Uint8Array): ParsedTilePatchBatch | null {
-  if (payload.byteLength < 14) return null;
+  lastTileBatchParseErrorReason = null;
+  if (payload.byteLength < 14) return failTileBatch("truncated");
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   let pos = 0;
   const sourceId = dv.getUint16(pos, true);
@@ -295,7 +331,8 @@ export function parseTilePatchBatchPayload(payload: Uint8Array): ParsedTilePatch
   pos += 2;
   const moveCount = dv.getUint16(pos, true);
   pos += 2;
-  if (moveCount > 64 || pos + moveCount * 12 + 2 > payload.byteLength) return null;
+  if (moveCount > 256) return failTileBatch("move_count");
+  if (pos + moveCount * 12 + 2 > payload.byteLength) return failTileBatch("truncated");
 
   const moveRects: MoveRectOp[] = new Array(moveCount);
   for (let i = 0; i < moveCount; i++) {
@@ -312,16 +349,16 @@ export function parseTilePatchBatchPayload(payload: Uint8Array): ParsedTilePatch
 
   const patchCount = dv.getUint16(pos, true);
   pos += 2;
-  if (patchCount > 4096) return null;
+  if (patchCount > 4096) return failTileBatch("invalid_format");
 
   const patches: TilePatchItem[] = new Array(patchCount);
   for (let i = 0; i < patchCount; i++) {
-    if (pos + 4 > payload.byteLength) return null;
+    if (pos + 4 > payload.byteLength) return failTileBatch("truncated");
     const gridX = payload[pos];
     const gridY = payload[pos + 1];
     const itemLen = dv.getUint16(pos + 2, true);
     pos += 4;
-    if (pos + itemLen > payload.byteLength) return null;
+    if (pos + itemLen > payload.byteLength) return failTileBatch("truncated");
     patches[i] = {
       gridX,
       gridY,

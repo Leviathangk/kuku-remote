@@ -95,7 +95,7 @@ Object.defineProperty(globalThis, "window", {
   configurable: true,
 });
 
-const { webInvoke, listenWebHostEvent } = await import("./webControllerRuntime");
+const { webInvoke, listenWebHostEvent } = await import("./webControllerRuntime.ts");
 
 function seedWebAuth(): void {
   localStorageMock.clear();

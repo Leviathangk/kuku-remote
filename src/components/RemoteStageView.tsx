@@ -1410,6 +1410,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const pluginLpTimerRef = useRef<number | null>(null);
   const pluginLpRafRef = useRef<number | null>(null);
   const pluginLpStartRef = useRef<{ x: number; y: number; button: number; ts: number } | null>(null);
+  const stageBoxRectCacheRef = useRef<{ rect: DOMRect; ts: number } | null>(null);
   const pluginTouchStartRef = useRef<{ x: number; y: number; fingers: number; ts: number } | null>(null);
 
   const cancelPluginLongPress = useCallback(() => {
@@ -4780,7 +4781,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onCanvasPointer("move", e);
         }
         if ((pluginStageCursor || pluginLpStartRef.current) && stageBoxRef?.current) {
-          const rect = stageBoxRef.current.getBoundingClientRect();
+          const nowMs = performance.now();
+          let cached = stageBoxRectCacheRef.current;
+          if (!cached || nowMs - cached.ts > 250) {
+            cached = { rect: stageBoxRef.current.getBoundingClientRect(), ts: nowMs };
+            stageBoxRectCacheRef.current = cached;
+          }
+          const rect = cached.rect;
           const rx = e.clientX - rect.left;
           const ry = e.clientY - rect.top;
           if (pluginStageCursor) {
@@ -6106,14 +6113,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                         type="button"
                                         aria-pressed={active}
                                         onClick={() => {
-                                          setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
-                                          setDeviceRouteMode(opt.mode);
-                                          if (opt.mode === "force_relay") {
-                                            setPreferredEndpoint(null);
-                                          }
                                           if (onReconnectWithRouteMode) {
                                             onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                           } else {
+                                            setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
+                                            setDeviceRouteMode(opt.mode);
+                                            if (opt.mode === "force_relay") {
+                                              setPreferredEndpoint(null);
+                                            }
                                             onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                           }
                                         }}
@@ -6170,23 +6177,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                           : undefined
                                       }
                                       onSelect={(payload) => {
-                                        if (payload.forceRelay) {
-                                          setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                                          setDeviceRouteMode("force_relay");
-                                          setPreferredEndpoint(null);
-                                        } else {
-                                          setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                                          setPreferredEndpoint(payload.addr);
-                                          if (deviceRouteMode === "force_relay") {
-                                            setDeviceRouteMode("inherit");
-                                          }
-                                        }
                                         if (onReconnectWithEndpoint) {
                                           onReconnectWithEndpoint(activeHost.host_id, {
                                             ...payload,
                                             persist: true,
                                           });
                                         } else {
+                                          if (payload.forceRelay) {
+                                            setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                            setDeviceRouteMode("force_relay");
+                                            setPreferredEndpoint(null);
+                                          } else {
+                                            setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                            setPreferredEndpoint(payload.addr);
+                                            if (deviceRouteMode === "force_relay") {
+                                              setDeviceRouteMode("inherit");
+                                            }
+                                          }
                                           onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                         }
                                         setSignalPopupOpen(false);

@@ -990,7 +990,16 @@ impl WindowsWasapiVirtualMicSink {
                         }
                         let padding = client.GetCurrentPadding().unwrap_or(buf_frames);
                         let avail = buf_frames.saturating_sub(padding) as usize;
-                        let frames = avail.min((sr / 50) as usize);
+                        if avail == 0 {
+                            continue;
+                        }
+                        let frames = if !pending.is_empty() {
+                            avail.min(pending.len())
+                        } else if padding == 0 {
+                            ((sr / 100) as usize).min(avail)
+                        } else {
+                            0
+                        };
                         if frames == 0 {
                             continue;
                         }

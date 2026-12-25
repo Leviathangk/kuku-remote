@@ -112,6 +112,13 @@ class KukuMediaProjectionService : Service() {
     private var screenStateReceiver: BroadcastReceiver? = null
     private val userRequestedStop = AtomicBoolean(false)
     private val seqAtScreenOn = AtomicLong(0L)
+    private val litVclSequence = AtomicLong(0L)
+    private val postWakeRetryCount = AtomicInteger(0)
+    private val lastActiveSessionCount = AtomicInteger(0)
+    private val sessionWakeLockMutex = Any()
+    private var sessionScreenWakeLock: PowerManager.WakeLock? = null
+    private var screenWakePulseLock: PowerManager.WakeLock? = null
+    private val lastWakePulseAtMs = AtomicLong(0L)
 
     @Volatile
     private var currentWidth: Int = 720
@@ -148,10 +155,132 @@ class KukuMediaProjectionService : Service() {
     @Volatile
     private var lastObservedRotation: Int = -1
 
-    private val postWakeRecoverRunnable = Runnable {
+    private fun currentActiveSessionCount(): Int =
+        maxOf(lastActiveSessionCount.get(), KukuAccessibilityService.activeSessionCount())
+
+    @Suppress("DEPRECATION")
+    private fun ensureSessionScreenAwake(
+        activeCount: Int,
+        forceWakeup: Boolean = false,
+        holdSessionLock: Boolean = true,
+    ) {
+        if (activeCount <= 0 || captureStopping.get()) {
+            releaseSessionScreenWakeLock()
+            return
+        }
+        if (explicitRemoteScreenLockActive && !forceWakeup) {
+            return
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        val displayOn = isDisplayInteractiveAndOn()
+        if (!displayOn && !forceWakeup) {
+            return
+        }
+        val needBrightWakeup = forceWakeup
+        synchronized(sessionWakeLockMutex) {
+            if (captureStopping.get()) {
+                releaseSessionScreenWakeLockLocked()
+                return
+            }
+            if (needBrightWakeup) {
+                val now = SystemClock.uptimeMillis()
+                val prevPulse = lastWakePulseAtMs.get()
+                val existingPulse = screenWakePulseLock
+                if (existingPulse?.isHeld != true || now - prevPulse >= 1_000L) {
+                    lastWakePulseAtMs.set(now)
+                    runCatching {
+                        val pulse = existingPulse ?: pm.newWakeLock(
+                            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                                PowerManager.ON_AFTER_RELEASE,
+                            "kuku:remote_session_wakeup",
+                        ).apply {
+                            setReferenceCounted(false)
+                        }.also { screenWakePulseLock = it }
+                        pulse.acquire(WAKEUP_PULSE_TIMEOUT_MS)
+                    }
+                }
+            }
+            if (holdSessionLock) {
+                runCatching {
+                    val hold = sessionScreenWakeLock ?: pm.newWakeLock(
+                        PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                        "kuku:remote_session_screen_hold",
+                    ).apply {
+                        setReferenceCounted(false)
+                    }.also { sessionScreenWakeLock = it }
+                    hold.acquire(SESSION_SCREEN_WAKELOCK_TIMEOUT_MS)
+                }
+            }
+        }
+    }
+
+    private fun releaseSessionScreenWakeLock() {
+        synchronized(sessionWakeLockMutex) {
+            releaseSessionScreenWakeLockLocked()
+        }
+    }
+
+    private fun releaseSessionScreenWakeLockLocked() {
+        val hold = sessionScreenWakeLock
+        sessionScreenWakeLock = null
+        runCatching {
+            if (hold?.isHeld == true) {
+                hold.release()
+            }
+        }
+        val pulse = screenWakePulseLock
+        screenWakePulseLock = null
+        runCatching {
+            if (pulse?.isHeld == true) {
+                pulse.release()
+            }
+        }
+    }
+
+    private val postWakeSyncNudgeRunnable = Runnable {
         if (!capturing.get() || captureStopping.get() || !runningEncoder.get()) return@Runnable
         if (!isDisplayInteractiveAndOn()) return@Runnable
-        if (h264Sequence.get() == seqAtScreenOn.get()) {
+        pushNativeAgentStatus(true)
+        requestSyncFrameInternal(wakeIfScreenOff = false)
+    }
+
+    private fun schedulePostWakeRecoverRetry(delayMs: Long) {
+        val handler = captureHandler ?: return
+        handler.removeCallbacks(postWakeRecoverRunnable)
+        handler.postDelayed(postWakeRecoverRunnable, delayMs)
+    }
+
+    private fun schedulePostWakeEncoderRecovery(immediateSyncIfOn: Boolean = false) {
+        val handler = captureHandler ?: return
+        seqAtScreenOn.set(litVclSequence.get())
+        postWakeRetryCount.set(0)
+        handler.removeCallbacks(postWakeSyncNudgeRunnable)
+        handler.removeCallbacks(postWakeRecoverRunnable)
+        if (immediateSyncIfOn) {
+            handler.post { requestSyncFrameInternal(wakeIfScreenOff = false) }
+        } else {
+            handler.postDelayed(postWakeSyncNudgeRunnable, 180L)
+        }
+        handler.postDelayed(postWakeRecoverRunnable, 550L)
+    }
+
+    private val postWakeRecoverRunnable = Runnable {
+        if (!capturing.get() || captureStopping.get() || !runningEncoder.get()) return@Runnable
+        if (!isDisplayInteractiveAndOn()) {
+            if (explicitRemoteScreenLockActive) {
+                return@Runnable
+            }
+            val activeSessions = currentActiveSessionCount()
+            if (activeSessions > 0 && postWakeRetryCount.incrementAndGet() <= 3) {
+                ensureSessionScreenAwake(activeSessions, forceWakeup = true)
+                captureHandler?.postDelayed(postWakeSyncNudgeRunnable, 150L)
+                schedulePostWakeRecoverRetry(450L)
+            }
+            return@Runnable
+        }
+        pushNativeAgentStatus(true)
+        if (litVclSequence.get() == seqAtScreenOn.get()) {
             Log.i(TAG, "Post-wake MediaCodec recovery: rebuilding encoder onto existing VirtualDisplay")
             if (preferH264.get()) {
                 h264RuntimeStalled.set(false)
@@ -304,6 +433,8 @@ class KukuMediaProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        lastActiveSessionCount.set(0)
+        releaseSessionScreenWakeLock()
         stopCaptureInternal()
         shutdownAudioCtrlThread()
         super.onDestroy()
@@ -500,6 +631,10 @@ class KukuMediaProjectionService : Service() {
         pushNativeAgentStatus(true)
         registerDisplayRotationWatcher(handler)
         registerScreenStateWatcher()
+        val initialSessions = currentActiveSessionCount()
+        if (initialSessions > 0 && !explicitRemoteScreenLockActive) {
+            ensureSessionScreenAwake(initialSessions)
+        }
         postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
     }
 
@@ -514,20 +649,20 @@ class KukuMediaProjectionService : Service() {
                         handler?.removeCallbacks(rotationReconfigRunnable)
                         handler?.removeCallbacks(settledRotationReconfigRunnable)
                         handler?.removeCallbacks(deferredShapeReconfigRunnable)
+                        handler?.removeCallbacks(postWakeSyncNudgeRunnable)
                         handler?.removeCallbacks(postWakeRecoverRunnable)
                         postToAudioCtrl { stopAudioPlaybackCaptureOnly() }
                         pushNativeAgentStatus(capturing.get())
                     }
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        explicitRemoteScreenLockActive = false
                         pushNativeAgentStatus(capturing.get())
-                        if (KukuAccessibilityService.activeSessionCount() > 0) {
+                        val activeSessions = currentActiveSessionCount()
+                        if (activeSessions > 0) {
+                            ensureSessionScreenAwake(activeSessions)
                             postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
                         }
-                        val handler = captureHandler ?: return
-                        seqAtScreenOn.set(h264Sequence.get())
-                        handler.removeCallbacks(postWakeRecoverRunnable)
-                        handler.post { requestSyncFrameInternal() }
-                        handler.postDelayed(postWakeRecoverRunnable, 550L)
+                        schedulePostWakeEncoderRecovery(immediateSyncIfOn = true)
                     }
                 }
             }
@@ -935,8 +1070,12 @@ class KukuMediaProjectionService : Service() {
                     .asSequence()
                     .filter { it.profile == cand }
                     .maxOfOrNull { it.level } ?: 0
-                if (maxLevel > 0) {
+                if (maxLevel >= MediaCodecInfo.CodecProfileLevel.AVCLevel31) {
                     return cand to rawLevel.coerceAtMost(maxLevel)
+                }
+                if (maxLevel > 0) {
+                    // Guard against bogus vendor capability tables (e.g. MTK C2 reporting only AVCLevel1)
+                    return cand to rawLevel
                 }
             }
         }
@@ -959,7 +1098,11 @@ class KukuMediaProjectionService : Service() {
                 ?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline }
                 ?.maxOfOrNull { it.level }
         }.getOrNull() ?: 0
-        return if (maxBaseLevel > 0) rawLevel.coerceAtMost(maxBaseLevel) else rawLevel
+        return if (maxBaseLevel >= MediaCodecInfo.CodecProfileLevel.AVCLevel31) {
+            rawLevel.coerceAtMost(maxBaseLevel)
+        } else {
+            rawLevel
+        }
     }
 
     private fun selectHevcProfileAndLevel(
@@ -992,7 +1135,8 @@ class KukuMediaProjectionService : Service() {
         maxFps: Int,
         includeSyncHeaderPrepend: Boolean,
         includeZeroLatencyKey: Boolean = true,
-        skipMtkHevcLowLatency: Boolean = false,
+        skipMtkLowLatency: Boolean = false,
+        includeMaxBFramesZero: Boolean = true,
     ) {
         fmt.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
@@ -1010,25 +1154,27 @@ class KukuMediaProjectionService : Service() {
         runCatching {
             fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
-        if (includeZeroLatencyKey && !skipMtkHevcLowLatency) {
+        if (includeZeroLatencyKey && !skipMtkLowLatency) {
             runCatching { fmt.setInteger(MediaFormat.KEY_LATENCY, 0) }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            if (includeMaxBFramesZero) {
+                fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
             if (includeSyncHeaderPrepend) {
                 fmt.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !skipMtkHevcLowLatency) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !skipMtkLowLatency) {
             fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
-        // Vendor hardware low-latency keys (silently ignored on unsupported SoCs)
-        fmt.setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
-        fmt.setInteger("vendor.rtc-ext-enc-low-latency.enable", 1)
-        if (!skipMtkHevcLowLatency) {
+        // Vendor hardware low-latency keys (skipped on MediaTek C2/OMX so c2.mtk.avc/hevc never choke or reset level)
+        if (!skipMtkLowLatency) {
+            fmt.setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
+            fmt.setInteger("vendor.rtc-ext-enc-low-latency.enable", 1)
             fmt.setInteger("vendor.mtk-ext-venc-low-latency.enable", 1)
+            fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
         }
-        fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
     }
 
     private fun tryStartCodecByMime(mime: String, width: Int, height: Int, isHevc: Boolean): Surface? {
@@ -1036,7 +1182,7 @@ class KukuMediaProjectionService : Service() {
         return try {
             val codecName = runCatching { codec.name }.getOrNull().orEmpty()
             val lowerCodecName = codecName.lowercase(Locale.ROOT)
-            val isMtkHevc = isHevc && (lowerCodecName.startsWith("c2.mtk.") || lowerCodecName.startsWith("omx.mtk."))
+            val isMtkCodec = lowerCodecName.startsWith("c2.mtk.") || lowerCodecName.startsWith("omx.mtk.")
             val desiredFps = targetFps.get().coerceIn(15, 120)
             val maxFps = clampEncoderFpsForCodec(codec, mime, width, height, desiredFps)
             val bps = targetBitrateBps.get().coerceIn(400_000, 50_000_000)
@@ -1053,124 +1199,119 @@ class KukuMediaProjectionService : Service() {
             }
             var configuredKeyLevel = 0
             var configTier = "primary"
+            fun tryConfigureAndStart(tier: String, keyLevel: Int, fmt: MediaFormat): Surface? {
+                var surf: Surface? = null
+                return try {
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    surf = codec.createInputSurface()
+                    codec.start()
+                    configuredKeyLevel = keyLevel
+                    configTier = tier
+                    surf
+                } catch (_: Throwable) {
+                    runCatching { surf?.release() }
+                    runCatching { codec.reset() }
+                    null
+                }
+            }
+
+            var primaryKeyLevel = 0
             val primaryFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                val isBaselinePrimary = !isHevc &&
+                    avcProfileAndLevel?.first == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
                 applyLowLatencyVideoFlags(
                     this,
                     bps,
                     maxFps,
                     includeSyncHeaderPrepend = true,
-                    includeZeroLatencyKey = true,
-                    skipMtkHevcLowLatency = isMtkHevc,
+                    includeZeroLatencyKey = !isMtkCodec,
+                    skipMtkLowLatency = isMtkCodec,
+                    includeMaxBFramesZero = !isBaselinePrimary,
                 )
                 if (avcProfileAndLevel != null) {
                     setInteger(MediaFormat.KEY_PROFILE, avcProfileAndLevel.first)
                     setInteger(MediaFormat.KEY_LEVEL, avcProfileAndLevel.second)
-                    configuredKeyLevel = avcProfileAndLevel.second
+                    primaryKeyLevel = avcProfileAndLevel.second
                 } else if (hevcProfileAndLevel != null) {
                     runCatching {
                         setInteger(MediaFormat.KEY_PROFILE, hevcProfileAndLevel.first)
                         setInteger(MediaFormat.KEY_LEVEL, hevcProfileAndLevel.second)
-                        configuredKeyLevel = hevcProfileAndLevel.second
+                        primaryKeyLevel = hevcProfileAndLevel.second
                     }
                 }
             }
-            try {
-                codec.configure(primaryFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            } catch (_: Throwable) {
-                var configured = false
-                if (!isHevc &&
-                    avcProfileAndLevel != null &&
-                    avcProfileAndLevel.first != MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
-                ) {
-                    runCatching { codec.reset() }
-                    val baseLevel = selectBaselineLevelForCodec(codec, mime, width, height, maxFps)
-                    configured = runCatching {
-                        val baselineFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                            applyLowLatencyVideoFlags(
-                                this,
-                                bps,
-                                maxFps,
-                                includeSyncHeaderPrepend = true,
-                                includeZeroLatencyKey = true,
-                                skipMtkHevcLowLatency = false,
-                            )
-                            setInteger(
-                                MediaFormat.KEY_PROFILE,
-                                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-                            )
-                            setInteger(
-                                MediaFormat.KEY_LEVEL,
-                                baseLevel,
-                            )
-                        }
-                        codec.configure(baselineFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    }.isSuccess
-                    if (configured) {
-                        configuredKeyLevel = baseLevel
-                        configTier = "baseline"
-                    }
+
+            var surface: Surface? = tryConfigureAndStart("primary", primaryKeyLevel, primaryFmt)
+            if (surface == null && !isHevc) {
+                val baseLevel = selectBaselineLevelForCodec(codec, mime, width, height, maxFps)
+                val baselineFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    applyLowLatencyVideoFlags(
+                        this,
+                        bps,
+                        maxFps,
+                        includeSyncHeaderPrepend = !isMtkCodec,
+                        includeZeroLatencyKey = false,
+                        skipMtkLowLatency = isMtkCodec,
+                        includeMaxBFramesZero = false,
+                    )
+                    setInteger(
+                        MediaFormat.KEY_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                    )
+                    setInteger(
+                        MediaFormat.KEY_LEVEL,
+                        baseLevel,
+                    )
                 }
-                if (!configured) {
-                    configuredKeyLevel = 0
-                    runCatching { codec.reset() }
-                    try {
-                        val noProfileFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                            applyLowLatencyVideoFlags(
-                                this,
-                                bps,
-                                maxFps,
-                                includeSyncHeaderPrepend = true,
-                                includeZeroLatencyKey = false,
-                                skipMtkHevcLowLatency = isMtkHevc,
-                            )
-                        }
-                        codec.configure(noProfileFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        configTier = "no_profile"
-                    } catch (_: Throwable) {
-                        runCatching { codec.reset() }
-                        try {
-                            val compatFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                                applyLowLatencyVideoFlags(
-                                    this,
-                                    bps,
-                                    maxFps,
-                                    includeSyncHeaderPrepend = false,
-                                    includeZeroLatencyKey = false,
-                                    skipMtkHevcLowLatency = isMtkHevc,
-                                )
-                            }
-                            codec.configure(compatFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                            configTier = "compat"
-                        } catch (_: Throwable) {
-                            runCatching { codec.reset() }
-                            val bareMinimalFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                                setInteger(
-                                    MediaFormat.KEY_COLOR_FORMAT,
-                                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                                )
-                                setInteger(MediaFormat.KEY_BIT_RATE, bps)
-                                setInteger(MediaFormat.KEY_FRAME_RATE, maxFps.coerceAtMost(30))
-                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-                            }
-                            codec.configure(bareMinimalFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                            configTier = "minimal"
-                        }
-                    }
-                }
+                surface = tryConfigureAndStart("baseline", baseLevel, baselineFmt)
             }
-            var surface: Surface? = null
-            try {
-                surface = codec.createInputSurface()
-                codec.start()
-            } catch (t: Throwable) {
-                runCatching { surface?.release() }
-                throw t
+            if (surface == null) {
+                val noProfileFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    applyLowLatencyVideoFlags(
+                        this,
+                        bps,
+                        maxFps,
+                        includeSyncHeaderPrepend = true,
+                        includeZeroLatencyKey = false,
+                        skipMtkLowLatency = isMtkCodec,
+                    )
+                }
+                surface = tryConfigureAndStart("no_profile", 0, noProfileFmt)
+            }
+            if (surface == null) {
+                val compatFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    applyLowLatencyVideoFlags(
+                        this,
+                        bps,
+                        maxFps,
+                        includeSyncHeaderPrepend = false,
+                        includeZeroLatencyKey = false,
+                        skipMtkLowLatency = isMtkCodec,
+                    )
+                }
+                surface = tryConfigureAndStart("compat", 0, compatFmt)
+            }
+            if (surface == null) {
+                val bareMinimalFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                    )
+                    setInteger(MediaFormat.KEY_BIT_RATE, bps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, maxFps.coerceAtMost(30))
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                }
+                surface = tryConfigureAndStart("minimal", 0, bareMinimalFmt)
+            }
+            if (surface == null) {
+                runCatching { codec.release() }
+                return null
             }
 
             Log.i(
                 TAG,
-                "MediaCodec started: codecName=$codecName mime=$mime ${width}x${height} fps=$maxFps bps=$bps keyLevel=$configuredKeyLevel tier=$configTier isMtkHevc=$isMtkHevc",
+                "MediaCodec started: codecName=$codecName mime=$mime ${width}x${height} fps=$maxFps bps=$bps keyLevel=$configuredKeyLevel tier=$configTier isMtkCodec=$isMtkCodec",
             )
             cachedSpsPps = null
             lastVclEmittedAtMs.set(0L)
@@ -1247,6 +1388,7 @@ class KukuMediaProjectionService : Service() {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val info = MediaCodec.BufferInfo()
         val startedAtMs = SystemClock.uptimeMillis()
+        var drainScratch = ByteArray(128 * 1024)
         var emittedAnyVcl = false
         var nudged = false
         while (sessionRunning.get() && encoderGeneration.get() == gen && runningEncoder.get()) {
@@ -1289,35 +1431,45 @@ class KukuMediaProjectionService : Service() {
                     ) {
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
-                        val chunk = ByteArray(info.size)
-                        buf.get(chunk)
+                        val chunkLen = info.size
+                        if (chunkLen > drainScratch.size) {
+                            var nextSize = drainScratch.size.coerceAtLeast(1024)
+                            while (nextSize < chunkLen) {
+                                nextSize = if (nextSize <= Int.MAX_VALUE / 2) nextSize * 2 else chunkLen
+                            }
+                            drainScratch = ByteArray(nextSize)
+                        }
+                        buf.get(drainScratch, 0, chunkLen)
 
                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         if (isConfig) {
-                            cachedSpsPps = chunk
+                            cachedSpsPps = drainScratch.copyOf(chunkLen)
                         } else {
                             val isFirstFrame = !emittedAnyVcl
                             val isKey = ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) || isFirstFrame
                             emittedAnyVcl = true
                             lastVclEmittedAtMs.set(SystemClock.uptimeMillis())
+                            if (isDisplayInteractiveAndOn()) {
+                                litVclSequence.incrementAndGet()
+                            }
                             val payload = if (isKey) {
-                                val hasInlinePs = containsParameterSets(chunk, isHevc)
+                                val hasInlinePs = containsParameterSets(drainScratch, isHevc, chunkLen)
                                 if (hasInlinePs && cachedSpsPps == null) {
-                                    extractLeadingParameterSets(chunk, isHevc)?.let { ps ->
+                                    extractLeadingParameterSets(drainScratch, isHevc, chunkLen)?.let { ps ->
                                         cachedSpsPps = ps
                                     }
                                 }
                                 val csd = cachedSpsPps
                                 if (!hasInlinePs && csd != null && csd.isNotEmpty()) {
-                                    ByteArray(csd.size + chunk.size).also { out ->
+                                    ByteArray(csd.size + chunkLen).also { out ->
                                         System.arraycopy(csd, 0, out, 0, csd.size)
-                                        System.arraycopy(chunk, 0, out, csd.size, chunk.size)
+                                        System.arraycopy(drainScratch, 0, out, csd.size, chunkLen)
                                     }
                                 } else {
-                                    chunk
+                                    drainScratch.copyOf(chunkLen)
                                 }
                             } else {
-                                chunk
+                                drainScratch.copyOf(chunkLen)
                             }
                             if (isFirstFrame) {
                                 Log.i(
@@ -1379,7 +1531,7 @@ class KukuMediaProjectionService : Service() {
             cachedLatestIdr = null
             return
         }
-        if (isKey) {
+        if (isKey && (cachedLatestIdr == null || isDisplayInteractiveAndOn())) {
             cachedLatestIdr = EncodedAndroidH264Frame(
                 seq = h264Sequence.get() + 1L,
                 width = width,
@@ -1398,15 +1550,15 @@ class KukuMediaProjectionService : Service() {
         }
     }
 
-    private fun findAnnexBStartCode(data: ByteArray, from: Int): Pair<Int, Int>? {
+    private fun findAnnexBStartCode(data: ByteArray, from: Int, length: Int = data.size): Pair<Int, Int>? {
         var i = from
-        val end = data.size - 3
+        val end = length - 3
         while (i <= end) {
             if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
                 if (data[i + 2].toInt() == 1) {
                     return i to 3
                 }
-                if (i + 3 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                if (i + 3 < length && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
                     return i to 4
                 }
             }
@@ -1415,16 +1567,16 @@ class KukuMediaProjectionService : Service() {
         return null
     }
 
-    private fun containsParameterSets(annexB: ByteArray, isHevc: Boolean): Boolean {
+    private fun containsParameterSets(annexB: ByteArray, isHevc: Boolean, length: Int = annexB.size): Boolean {
         var hasVps = !isHevc
         var hasSps = false
         var hasPps = false
         var cursor = 0
         var scannedNals = 0
-        while (cursor < annexB.size && scannedNals < 12) {
-            val (startIdx, scLen) = findAnnexBStartCode(annexB, cursor) ?: break
+        while (cursor < length && scannedNals < 12) {
+            val (startIdx, scLen) = findAnnexBStartCode(annexB, cursor, length) ?: break
             val hdrIdx = startIdx + scLen
-            if (hdrIdx >= annexB.size) break
+            if (hdrIdx >= length) break
             if (isHevc) {
                 val nalType = (annexB[hdrIdx].toInt() ushr 1) and 0x3f
                 if (nalType == 32) hasVps = true
@@ -1444,15 +1596,15 @@ class KukuMediaProjectionService : Service() {
         return hasVps && hasSps && hasPps
     }
 
-    private fun extractLeadingParameterSets(annexB: ByteArray, isHevc: Boolean): ByteArray? {
+    private fun extractLeadingParameterSets(annexB: ByteArray, isHevc: Boolean, length: Int = annexB.size): ByteArray? {
         var firstPsStart = -1
         var vclStart = -1
         var cursor = 0
         var scannedNals = 0
-        while (cursor < annexB.size && scannedNals < 12) {
-            val (startIdx, scLen) = findAnnexBStartCode(annexB, cursor) ?: break
+        while (cursor < length && scannedNals < 12) {
+            val (startIdx, scLen) = findAnnexBStartCode(annexB, cursor, length) ?: break
             val hdrIdx = startIdx + scLen
-            if (hdrIdx >= annexB.size) break
+            if (hdrIdx >= length) break
             val isPs: Boolean
             val isVcl: Boolean
             if (isHevc) {
@@ -1588,6 +1740,9 @@ class KukuMediaProjectionService : Service() {
     private fun stopCaptureInternal() {
         captureStopping.set(true)
         capturing.set(false)
+        lastActiveSessionCount.set(0)
+        explicitRemoteScreenLockActive = false
+        releaseSessionScreenWakeLock()
         val prevScreenReceiver: BroadcastReceiver?
         val prevDisplayListener: DisplayManager.DisplayListener?
         val prevHandler: Handler?
@@ -1688,11 +1843,31 @@ class KukuMediaProjectionService : Service() {
         pushNativeAgentStatus(false)
     }
 
-    private fun requestSyncFrameInternal() {
+    private fun requestSyncFrameInternal(wakeIfScreenOff: Boolean = false) {
         val handler = captureHandler ?: return
         if (Thread.currentThread() !== captureThread) {
-            handler.post { requestSyncFrameInternal() }
+            handler.post { requestSyncFrameInternal(wakeIfScreenOff) }
             return
+        }
+        val activeSessions = currentActiveSessionCount()
+        val displayOn = isDisplayInteractiveAndOn()
+        if (!displayOn) {
+            if (!explicitRemoteScreenLockActive &&
+                (activeSessions > 0 || wakeIfScreenOff) &&
+                capturing.get() &&
+                !captureStopping.get()
+            ) {
+                ensureSessionScreenAwake(
+                    maxOf(activeSessions, 1),
+                    forceWakeup = true,
+                    holdSessionLock = activeSessions > 0,
+                )
+                schedulePostWakeEncoderRecovery(immediateSyncIfOn = false)
+            }
+            return
+        }
+        if (activeSessions > 0 && !explicitRemoteScreenLockActive) {
+            ensureSessionScreenAwake(activeSessions, forceWakeup = false)
         }
         val codec = mediaCodec ?: return
         val activeGen = encoderGeneration.get()
@@ -2017,8 +2192,27 @@ class KukuMediaProjectionService : Service() {
     private var lastNotifiedSig: String = ""
 
     private fun updateNoticeInternal(activeCount: Int, peerLabel: String, activityLabel: String) {
+        val cleanCount = activeCount.coerceAtLeast(0)
+        val prevCount = lastActiveSessionCount.getAndSet(cleanCount)
+        val isNewSessionConnect = prevCount == 0 && cleanCount > 0
+        if (cleanCount <= 0) {
+            explicitRemoteScreenLockActive = false
+            releaseSessionScreenWakeLock()
+        } else if (isNewSessionConnect) {
+            explicitRemoteScreenLockActive = false
+        }
         if (!capturing.get() || captureStopping.get()) return
-        if (activeCount > 0) {
+        if (cleanCount > 0) {
+            if (!explicitRemoteScreenLockActive) {
+                val wasScreenOff = !isDisplayInteractiveAndOn()
+                ensureSessionScreenAwake(
+                    cleanCount,
+                    forceWakeup = isNewSessionConnect,
+                )
+                if (isNewSessionConnect && wasScreenOff) {
+                    schedulePostWakeEncoderRecovery(immediateSyncIfOn = false)
+                }
+            }
             postToAudioCtrl { ensureAudioPlaybackCaptureStarted() }
         } else {
             // Release idle AudioRecord when 0 controllers are connected, while keeping
@@ -2027,14 +2221,14 @@ class KukuMediaProjectionService : Service() {
                 postToAudioCtrl { stopAudioPlaybackCaptureOnly() }
             }
         }
-        val sig = "$activeCount|${peerLabel.trim()}"
+        val sig = "$cleanCount|${peerLabel.trim()}"
         if (sig == lastNotifiedSig) return
         lastNotifiedSig = sig
         val manager = getSystemService(NotificationManager::class.java) ?: return
         runCatching {
             manager.notify(
                 NOTIFICATION_ID,
-                buildAntiSpyNotification(activeCount, peerLabel, activityLabel),
+                buildAntiSpyNotification(cleanCount, peerLabel, activityLabel),
             )
         }
     }
@@ -2061,9 +2255,14 @@ class KukuMediaProjectionService : Service() {
         private const val SERVICE_MULTICAST_KEY = "media-projection"
         private const val RGBA_FALLBACK_MAX_SHORT_EDGE = 720
         private const val RGBA_FALLBACK_MAX_LONG_EDGE = 1280
+        private const val WAKEUP_PULSE_TIMEOUT_MS = 5_000L
+        private const val SESSION_SCREEN_WAKELOCK_TIMEOUT_MS = 15 * 60_000L
 
         @Volatile
         private var activeService: KukuMediaProjectionService? = null
+
+        @Volatile
+        private var explicitRemoteScreenLockActive = false
 
         private val capturing = AtomicBoolean(false)
         private val preferH264 = AtomicBoolean(true)
@@ -2299,7 +2498,7 @@ class KukuMediaProjectionService : Service() {
                 latestHeight = height
             }
             if (requestFreshIdr) {
-                requestSyncFrame()
+                activeService?.requestSyncFrameInternal(wakeIfScreenOff = false)
             }
         }
 
@@ -2328,8 +2527,44 @@ class KukuMediaProjectionService : Service() {
             return selected
         }
 
+        @JvmStatic
+        fun onExplicitRemoteLockScreen() {
+            explicitRemoteScreenLockActive = true
+            activeService?.let { svc ->
+                val handler = svc.captureHandler
+                handler?.removeCallbacks(svc.postWakeSyncNudgeRunnable)
+                handler?.removeCallbacks(svc.postWakeRecoverRunnable)
+                svc.releaseSessionScreenWakeLock()
+            }
+        }
+
+        @JvmStatic
+        fun clearExplicitRemoteLockScreen() {
+            explicitRemoteScreenLockActive = false
+        }
+
+        @JvmStatic
+        fun onExplicitRemoteWakeScreen() {
+            explicitRemoteScreenLockActive = false
+            activeService?.let { svc ->
+                if (!capturing.get() || svc.captureStopping.get()) return@let
+                val activeSessions = svc.currentActiveSessionCount()
+                val wasScreenOff = !svc.isDisplayInteractiveAndOn()
+                if (activeSessions > 0 || wasScreenOff) {
+                    svc.ensureSessionScreenAwake(
+                        maxOf(activeSessions, 1),
+                        forceWakeup = true,
+                        holdSessionLock = activeSessions > 0,
+                    )
+                    if (wasScreenOff) {
+                        svc.schedulePostWakeEncoderRecovery(immediateSyncIfOn = false)
+                    }
+                }
+            }
+        }
+
         fun requestSyncFrame() {
-            activeService?.requestSyncFrameInternal()
+            activeService?.requestSyncFrameInternal(wakeIfScreenOff = true)
         }
 
         fun setBitrate(bitrateBps: Int) {

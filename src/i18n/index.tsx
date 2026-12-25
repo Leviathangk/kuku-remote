@@ -9,7 +9,7 @@ import React, {
   useState,
 } from "react";
 import { listenHostEvent, remoteApi } from "../api/remote";
-import enBundle from "./locales/en.json";
+import type enBundle from "./locales/en.json";
 import {
   AVAILABLE_LOCALES,
   ROOT_FALLBACK_LANGUAGE,
@@ -50,16 +50,13 @@ export type TranslationKey = NestedLeafKeys<TranslationBundle>;
 const STORAGE_LANG_KEY = "kuku_remote_ui_language";
 const LEGACY_STORAGE_LANG_KEY = "kuku_remote_lang";
 
-// Statically keep `en.json` inside `i18n-catalog` as guaranteed synchronous fallback,
-// and lazily load the other 9 locales as individual per-locale chunks.
-const localeLoaders = import.meta.glob<Record<string, unknown>>(
-  ["./locales/*.json", "!./locales/en.json"],
-  { import: "default" }
-);
+// Lazily load every locale including `en.json` as individual per-locale chunks so non-English
+// users never block Frame 0 parsing two full locale catalogs.
+const localeLoaders = import.meta.glob<Record<string, unknown>>("./locales/*.json", {
+  import: "default",
+});
 
-const LOADED_LOCALES: Record<string, Record<string, unknown>> = {
-  [ROOT_FALLBACK_LANGUAGE]: enBundle as unknown as Record<string, unknown>,
-};
+const LOADED_LOCALES: Record<string, Record<string, unknown>> = {};
 
 const INFLIGHT_LOADS = new Map<string, Promise<void>>();
 
@@ -100,7 +97,7 @@ function resolveInitialLanguage(): string {
  */
 export function ensureLocaleLoaded(code: string): Promise<void> {
   const norm = normalizeLocaleCode(code);
-  if (norm === ROOT_FALLBACK_LANGUAGE || LOADED_LOCALES[norm]) {
+  if (LOADED_LOCALES[norm]) {
     return Promise.resolve();
   }
   const existing = INFLIGHT_LOADS.get(norm);
@@ -130,10 +127,14 @@ export function ensureLocaleLoaded(code: string): Promise<void> {
 
 /**
  * Preloads the resolved startup locale chunk before React renders frame 0.
+ * Non-English startups kick off `en.json` asynchronously in the background as a fallback.
  */
 export async function preloadInitialLocale(): Promise<string> {
   const code = resolveInitialLanguage();
   await ensureLocaleLoaded(code);
+  if (code !== ROOT_FALLBACK_LANGUAGE) {
+    void ensureLocaleLoaded(ROOT_FALLBACK_LANGUAGE);
+  }
   return code;
 }
 
@@ -164,7 +165,7 @@ export function translateDirect(
   const raw =
     lookupNested(LOADED_LOCALES[norm], key) ??
     (norm === "zh-TW" ? lookupNested(LOADED_LOCALES["zh-CN"], key) : undefined) ??
-    lookupNested(enBundle as unknown as Record<string, unknown>, key) ??
+    lookupNested(LOADED_LOCALES[ROOT_FALLBACK_LANGUAGE], key) ??
     key;
   return interpolate(raw, vars);
 }
@@ -196,14 +197,19 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     }
   }, [language]);
 
-  // If startup preload timed out before the initial locale chunk arrived, finish loading it.
+  // Ensure the active locale chunk (and async `en` fallback) are loaded if startup preload missed them.
   useEffect(() => {
-    if (language === ROOT_FALLBACK_LANGUAGE || LOADED_LOCALES[language]) return;
+    const needActive = !LOADED_LOCALES[language];
+    const needFallback = language !== ROOT_FALLBACK_LANGUAGE && !LOADED_LOCALES[ROOT_FALLBACK_LANGUAGE];
+    if (!needActive && !needFallback) return;
     let active = true;
     const seq = switchSeqRef.current;
-    void ensureLocaleLoaded(language).then(() => {
+    const pending: Promise<void>[] = [];
+    if (needActive) pending.push(ensureLocaleLoaded(language));
+    if (needFallback) pending.push(ensureLocaleLoaded(ROOT_FALLBACK_LANGUAGE));
+    void Promise.all(pending).then(() => {
       if (!active || seq !== switchSeqRef.current) return;
-      if (LOADED_LOCALES[language]) {
+      if (LOADED_LOCALES[language] || LOADED_LOCALES[ROOT_FALLBACK_LANGUAGE]) {
         setCatalogTick((v) => v + 1);
       }
     });

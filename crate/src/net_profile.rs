@@ -138,10 +138,7 @@ pub fn set_local_network_profile_override(
     if let Some((path, maybe_json)) = write_target {
         match maybe_json {
             Some(json) => {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(path, json);
+                let _ = crate::vault::atomic_write_string(&path, &json);
             }
             None => {
                 let _ = fs::remove_file(path);
@@ -205,10 +202,7 @@ pub fn apply_network_profile(incoming: DynamicNetworkProfile, force: bool) -> Dy
     };
 
     if let Some((path, json)) = persist_target {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, json);
+        let _ = crate::vault::atomic_write_string(&path, &json);
     }
     current
 }
@@ -255,10 +249,7 @@ pub fn apply_verified_endpoint_directive(
         return Err("network profile lock poisoned".into());
     };
     if let Some((path, json)) = persist_target {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, json);
+        let _ = crate::vault::atomic_write_string(&path, &json);
     }
     Ok(out)
 }

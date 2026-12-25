@@ -30,7 +30,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Diagnostics::Debug::{
@@ -854,6 +855,7 @@ struct D3d11VideoCscState {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     out_views: Vec<ID3D11VideoProcessorOutputView>,
+    in_views: Vec<(usize, ID3D11VideoProcessorInputView)>,
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
 }
@@ -898,6 +900,7 @@ pub(crate) struct WinD3d11NvencEncoder {
     applied_qp_bounds: Option<(u8, u8)>,
     enhanced_rc: bool,
     static_refinement_active: bool,
+    pending_reconfig: bool,
     last_rejected_reconfig: Option<ReconfigKey>,
     encode_config: Box<NvEncConfig>,
     init_params: Box<NvEncInitializeParams>,
@@ -1233,6 +1236,7 @@ impl WinD3d11NvencEncoder {
             applied_qp_bounds: eff_qp,
             enhanced_rc,
             static_refinement_active: false,
+            pending_reconfig: false,
             last_rejected_reconfig: None,
             encode_config,
             init_params,
@@ -1461,7 +1465,7 @@ impl WinD3d11NvencEncoder {
             return;
         }
         self.bitrate_bps = clamped;
-        let _ = self.apply_live_reconfigure(false);
+        self.pending_reconfig = true;
     }
 
     pub(crate) fn set_fps(&mut self, fps: u32) {
@@ -1470,7 +1474,7 @@ impl WinD3d11NvencEncoder {
             return;
         }
         self.fps = clamped;
-        let _ = self.apply_live_reconfigure(false);
+        self.pending_reconfig = true;
     }
 
     pub(crate) fn set_quality_bounds_for_step(
@@ -1486,7 +1490,7 @@ impl WinD3d11NvencEncoder {
         self.explicit_qp_bounds = Some((raw_qmin, raw_qmax));
         self.static_refinement_active = is_static_refinement;
         if changed {
-            let _ = self.apply_live_reconfigure(false);
+            self.pending_reconfig = true;
         }
     }
 
@@ -1617,6 +1621,10 @@ impl WinD3d11NvencEncoder {
     }
 
     fn encode_current_slot_gpu_ready(&mut self, slot_idx: usize, force_keyframe: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        if self.pending_reconfig {
+            self.pending_reconfig = false;
+            let _ = self.apply_live_reconfigure(false);
+        }
         let slot = &self.slots[slot_idx];
         let map_fn = self
             .lib
@@ -1941,6 +1949,7 @@ impl WinD3d11NvencEncoder {
             enumerator,
             processor,
             out_views,
+            in_views: Vec::with_capacity(4),
             src_dims: (src_w, src_h),
             dst_dims: (dst_w, dst_h),
         });
@@ -1974,30 +1983,45 @@ impl WinD3d11NvencEncoder {
         self.slot_cursor = self.slot_cursor.wrapping_add(1);
 
         {
-            let csc = self.video_csc.as_ref().ok_or_else(|| "video_csc unavailable".to_owned())?;
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
+            let csc = self
+                .video_csc
+                .as_mut()
+                .ok_or_else(|| "video_csc unavailable".to_owned())?;
+            let tex_ptr = src_tex.as_raw() as usize;
+            let in_view = if let Some((_, cached)) =
+                csc.in_views.iter().find(|(ptr, _)| *ptr == tex_ptr)
+            {
+                cached.clone()
+            } else {
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
                     },
-                },
+                };
+                let mut in_view_opt = None;
+                unsafe {
+                    csc.video_device
+                        .CreateVideoProcessorInputView(
+                            src_tex,
+                            &csc.enumerator,
+                            &in_desc,
+                            Some(&mut in_view_opt),
+                        )
+                        .map_err(|e| format!("CreateVideoProcessorInputView failed: {e}"))?;
+                }
+                let created = in_view_opt
+                    .ok_or_else(|| "CreateVideoProcessorInputView returned null".to_owned())?;
+                if csc.in_views.len() >= 4 {
+                    csc.in_views.remove(0);
+                }
+                csc.in_views.push((tex_ptr, created.clone()));
+                created
             };
-            let mut in_view_opt = None;
-            unsafe {
-                csc.video_device
-                    .CreateVideoProcessorInputView(
-                        src_tex,
-                        &csc.enumerator,
-                        &in_desc,
-                        Some(&mut in_view_opt),
-                    )
-                    .map_err(|e| format!("CreateVideoProcessorInputView failed: {e}"))?;
-            }
-            let in_view = in_view_opt
-                .ok_or_else(|| "CreateVideoProcessorInputView returned null".to_owned())?;
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,

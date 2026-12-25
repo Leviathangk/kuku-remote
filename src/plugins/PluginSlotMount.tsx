@@ -28,6 +28,7 @@ import {
   Palette,
   Power,
   Puzzle,
+  RotateCcw,
   Scissors,
   Search,
   Shield,
@@ -59,13 +60,16 @@ import {
   ItemMedia,
   ItemTitle,
 } from "@/components/ui/item";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { KrSelect } from "../components/KrSelect";
 import { useI18n } from "../i18n";
 import { resolvePluginLocalizedText } from "./pluginI18n";
 import {
   PluginIframeSandbox,
   type PluginIframeSandboxHostContext,
 } from "./PluginIframeSandbox";
-import { isStorePluginChannel, usePluginsSnapshot } from "./pluginRegistry";
+import { pluginRegistry, usePluginsSnapshot } from "./pluginRegistry";
 import { dispatchPluginSlotAction, usePluginSlotStates } from "./pluginRuntimeBus";
 import { PluginSlotErrorBoundary } from "./PluginSlotHost";
 import type {
@@ -200,7 +204,12 @@ function PluginSlotMountInner({
   const activeLocale = locale ?? hostContext?.locale ?? i18nLocale;
 
   const items = useMemo<ResolvedSlotItem[]>(() => {
-    if (isStorePluginChannel() || !snapshot.customManifests) return [];
+    if (
+      (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) ||
+      !snapshot.customManifests
+    ) {
+      return [];
+    }
     const list: ResolvedSlotItem[] = [];
     for (const [pluginId, st] of Object.entries(snapshot.plugins)) {
       if (!st.installed || !st.enabled || st.quarantined) continue;
@@ -529,6 +538,9 @@ function PluginSlotMountInner({
           240
         );
         const entryPath = item.slot.entry?.trim() || "ui/index.html";
+        const customSchema = item.manifest.settingsSchema ?? [];
+        const isSchemaAuto = item.slot.mode === "schema_auto" && customSchema.length > 0;
+        const schemaValues = isSchemaAuto ? pluginRegistry.getPluginConfig(item.pluginId) : {};
         return (
           <Card
             key={`${item.pluginId}:${slotId}`}
@@ -546,16 +558,151 @@ function PluginSlotMountInner({
                 {desc && <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>}
               </div>
             </div>
-            <PluginSlotErrorBoundary pluginId={item.pluginId}>
-              <PluginIframeSandbox
-                pluginId={item.pluginId}
-                entryPath={entryPath}
-                permissions={item.permissions}
-                title={item.label}
-                hostContext={hostContext}
-                className="h-[300px] w-full rounded-lg border border-border/70 bg-background"
-              />
-            </PluginSlotErrorBoundary>
+            {isSchemaAuto ? (
+              <div className="ku-plugins-schema-list">
+                {customSchema.map((field) => {
+                  const val = schemaValues[field.key] ?? field.default;
+                  const fieldLabel = resolvePluginLocalizedText(
+                    field.label,
+                    activeLocale,
+                    field.key,
+                    80
+                  );
+                  const fieldDesc = field.description
+                    ? resolvePluginLocalizedText(field.description, activeLocale, "", 240)
+                    : "";
+                  const scopeLabel =
+                    field.scope === "host"
+                      ? t("plugins.scopeHost")
+                      : field.scope === "shared"
+                        ? t("plugins.scopeShared")
+                        : t("plugins.scopeController");
+                  return (
+                    <div key={field.key} className="ku-plugins-schema-item">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-foreground">
+                              {fieldLabel}
+                            </span>
+                            <Badge variant="outline" className="font-normal">
+                              {scopeLabel}
+                            </Badge>
+                            {field.type === "secret" && (
+                              <Badge variant="secondary" className="font-normal">
+                                <Shield />
+                                {t("plugins.secretEncryptedBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                          {fieldDesc && (
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                              {fieldDesc}
+                            </p>
+                          )}
+                        </div>
+                        {field.type === "boolean" && (
+                          <Switch
+                            checked={Boolean(val)}
+                            onCheckedChange={(checked) => {
+                              pluginRegistry.updatePluginConfig(item.pluginId, {
+                                [field.key]: checked,
+                              });
+                            }}
+                          />
+                        )}
+                      </div>
+                      {field.type === "select" && field.options && field.options.length > 0 && (
+                        <KrSelect
+                          value={String(val)}
+                          onChange={(nextVal) => {
+                            pluginRegistry.updatePluginConfig(item.pluginId, {
+                              [field.key]: nextVal,
+                            });
+                          }}
+                          options={field.options.map((opt) => ({
+                            value: opt.value,
+                            label: resolvePluginLocalizedText(
+                              opt.label,
+                              activeLocale,
+                              opt.value,
+                              80
+                            ),
+                          }))}
+                        />
+                      )}
+                      {field.type === "number" && (
+                        <Input
+                          type="number"
+                          className="h-8 text-xs"
+                          value={String(val)}
+                          min={field.min}
+                          max={field.max}
+                          step={field.step ?? 1}
+                          onChange={(ev) => {
+                            const parsed = Number(ev.target.value);
+                            if (Number.isFinite(parsed)) {
+                              pluginRegistry.updatePluginConfig(item.pluginId, {
+                                [field.key]: parsed,
+                              });
+                            }
+                          }}
+                        />
+                      )}
+                      {(field.type === "string" || field.type === "hotkey") && (
+                        <Input
+                          type="text"
+                          className="h-8 text-xs"
+                          value={String(val)}
+                          onChange={(ev) => {
+                            pluginRegistry.updatePluginConfig(item.pluginId, {
+                              [field.key]: ev.target.value,
+                            });
+                          }}
+                        />
+                      )}
+                      {field.type === "secret" && (
+                        <Input
+                          type="password"
+                          className="h-8 text-xs"
+                          autoComplete="off"
+                          value={String(val)}
+                          placeholder={t("plugins.secretPlaceholder")}
+                          onChange={(ev) => {
+                            pluginRegistry.updatePluginConfig(item.pluginId, {
+                              [field.key]: ev.target.value,
+                            });
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="flex justify-end pt-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1.5 text-xs text-muted-foreground"
+                    onClick={() => pluginRegistry.resetPluginConfig(item.pluginId)}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    {t("plugins.resetConfigBtn")}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <PluginSlotErrorBoundary pluginId={item.pluginId}>
+                <PluginIframeSandbox
+                  pluginId={item.pluginId}
+                  entryPath={entryPath}
+                  permissions={item.permissions}
+                  title={item.label}
+                  hostContext={hostContext}
+                  className="h-[300px] w-full rounded-lg border border-border/70 bg-background"
+                />
+              </PluginSlotErrorBoundary>
+            )}
           </Card>
         );
       })}

@@ -9,7 +9,7 @@
 #[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
 #[inline]
 pub(crate) fn compute_vaapi_gop_len(fps: u32) -> u32 {
-    fps.clamp(5, 144).saturating_mul(10).clamp(120, 600)
+    fps.clamp(5, 144).saturating_mul(60).clamp(300, 3600)
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -1270,7 +1270,7 @@ mod tests {
 
         for fps in [5u32, 15, 30, 60, 120, 144] {
             let gop = compute_vaapi_gop_len(fps);
-            assert!((120..=600).contains(&gop));
+            assert!((300..=3600).contains(&gop));
             let (sps, bits) =
                 build_h264_sps_nal(VaH264ProfileChoice::High, level_idc, 1920, 1080, fps, 4);
             assert_eq!(sps, initial_sps);

@@ -45,14 +45,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
-import officialPluginDocsRaw from "./officialPluginDocs.json";
 import { PluginIframeSandbox, type PluginIframeSandboxHostContext } from "./PluginIframeSandbox";
 import { resolvePluginLocalizedMultilineText, resolvePluginLocalizedText } from "./pluginI18n";
 import { openPluginFloatingPanel } from "./pluginRuntimeBus";
 import {
   detectLegacyPluginMigrations,
   isRetiredOfficialPluginId,
-  isStorePluginChannel,
   pluginRegistry,
   usePluginsSnapshot,
 } from "./pluginRegistry";
@@ -68,10 +66,34 @@ import type {
   PluginI18nMeta,
 } from "./pluginTypes";
 
-const OFFICIAL_PLUGIN_DOCS = officialPluginDocsRaw as Record<
+/** Pinned offline Ed25519 root key matching `kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`. */
+const OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX =
+  "3560eafd1fe5ec6ae60d4a55062cad37da7a46d1b6b16f9f20e5270c939a022a";
+
+type OfficialPluginDocsMap = Record<
   string,
   { i18n?: PluginI18nMeta; guide?: PluginGuideData; changelog?: PluginChangelogEntryData[] }
 >;
+
+let officialPluginDocsCache: OfficialPluginDocsMap | null = null;
+let officialPluginDocsPromise: Promise<OfficialPluginDocsMap> | null = null;
+
+function loadOfficialPluginDocs(): Promise<OfficialPluginDocsMap> {
+  if (officialPluginDocsCache) return Promise.resolve(officialPluginDocsCache);
+  if (!officialPluginDocsPromise) {
+    officialPluginDocsPromise = import("./officialPluginDocs.json")
+      .then((mod) => {
+        const map = (mod.default ?? mod) as OfficialPluginDocsMap;
+        officialPluginDocsCache = map;
+        return map;
+      })
+      .catch(() => {
+        officialPluginDocsPromise = null;
+        return {};
+      });
+  }
+  return officialPluginDocsPromise;
+}
 import type { ConnectedHostView } from "../types/remote";
 
 function compareSemver3(a: string | undefined, b: string | undefined): number {
@@ -162,7 +184,19 @@ export function PluginCenterView({
   sandboxHostContext,
 }: PluginCenterViewProps) {
   const snapshot = usePluginsSnapshot();
-  const isStore = isStorePluginChannel();
+  const isStore = typeof __KUKU_STORE_CHANNEL__ !== "undefined" && Boolean(__KUKU_STORE_CHANNEL__);
+  const [officialDocsMap, setOfficialDocsMap] = useState<OfficialPluginDocsMap>(
+    () => officialPluginDocsCache ?? {}
+  );
+  useEffect(() => {
+    let alive = true;
+    void loadOfficialPluginDocs().then((map) => {
+      if (alive && map) setOfficialDocsMap(map);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
   const platformCtx = useMemo(
     () => ({
       isWebRuntime,
@@ -957,6 +991,9 @@ export function PluginCenterView({
       const needsCloudDownload =
         !offDesc ||
         (!isWebRuntime &&
+          !isBundled &&
+          Boolean(cloudLatestVersion)) ||
+        (!isWebRuntime &&
           Boolean(cloudLatestVersion && compareSemver3(cloudLatestVersion, offDesc.version) > 0));
       out.push({
         pluginId: cid,
@@ -1108,8 +1145,9 @@ export function PluginCenterView({
     setInstallingCloudId(pluginId);
     try {
       const remoteMod = await import("@/api/remote");
-      let pubkey = cloudVerifiedPubkeyHex.trim();
-      if (!/^[0-9a-fA-F]{64}$/.test(pubkey)) {
+      const isOfficial = isOfficialPluginId(pluginId) || pluginId.startsWith("kuku.");
+      let pubkey = isOfficial ? OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX : cloudVerifiedPubkeyHex.trim();
+      if (!isOfficial && !/^[0-9a-fA-F]{64}$/.test(pubkey)) {
         const fetched = await remoteMod.fetchCloudPluginPubkeys(effectiveCloudBase);
         pubkey = (fetched?.marketplaceVerifiedPubkeyHex ?? "").trim();
         if (pubkey) setCloudVerifiedPubkeyHex(pubkey);
@@ -1221,19 +1259,13 @@ export function PluginCenterView({
     const shouldTryCloudKpk =
       !isWebRuntime &&
       Boolean(effectiveCloudBase) &&
-      (Boolean(opts?.forceCloudDownload) || hasNewerCloudRelease);
+      (Boolean(opts?.forceCloudDownload) || !isBundled || hasNewerCloudRelease);
     let attemptedCloudFallback = false;
     if (shouldTryCloudKpk) {
       setInstallingCloudId(plugin.id);
       try {
         const remoteMod = await import("@/api/remote");
-        let pubkey = cloudVerifiedPubkeyHex.trim();
-        if (!/^[0-9a-fA-F]{64}$/.test(pubkey)) {
-          const fetched = await remoteMod.fetchCloudPluginPubkeys(effectiveCloudBase);
-          pubkey = (fetched?.marketplaceVerifiedPubkeyHex ?? "").trim();
-          if (pubkey) setCloudVerifiedPubkeyHex(pubkey);
-          if (fetched?.killSwitchPubkeyHex) setCloudKillSwitchPubkeyHex(fetched.killSwitchPubkeyHex);
-        }
+        const pubkey = OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX;
         const plat = isNativeMobilePlatform ? "android" : "desktop";
         const rel = await remoteMod.fetchCloudPluginLatestRelease(
           effectiveCloudBase,
@@ -1924,7 +1956,7 @@ export function PluginCenterView({
                         size="sm"
                         className="h-7 gap-1 px-2 text-xs text-muted-foreground"
                         onClick={() => {
-                          const offDoc = OFFICIAL_PLUGIN_DOCS[plugin.id];
+                          const offDoc = officialDocsMap[plugin.id];
                           const cloudI18n = cloudMetaById.get(plugin.id)?.manifestI18nJson ?? {};
                           const guide = (offDoc?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
                           const changelog = (offDoc?.changelog ??
@@ -2450,7 +2482,7 @@ export function PluginCenterView({
                         className="h-7 gap-1 px-2 text-xs text-muted-foreground"
                         onClick={() => {
                           const offDoc = isOfficialPluginId(item.pluginId)
-                            ? OFFICIAL_PLUGIN_DOCS[item.pluginId]
+                            ? officialDocsMap[item.pluginId]
                             : undefined;
                           const guide = (item.rawI18n.guide ?? offDoc?.guide) as PluginGuideData | undefined;
                           const changelog = (Array.isArray(item.rawI18n.changelog)
@@ -2623,7 +2655,7 @@ export function PluginCenterView({
                         className="h-7 gap-1 px-2 text-xs text-muted-foreground"
                         onClick={() => {
                           const offDoc = isOfficialPluginId(upd.pluginId)
-                            ? OFFICIAL_PLUGIN_DOCS[upd.pluginId]
+                            ? officialDocsMap[upd.pluginId]
                             : undefined;
                           const cloudI18n = cloudMetaById.get(upd.pluginId)?.manifestI18nJson ?? {};
                           const cm = snapshot.customManifests?.[upd.pluginId];
@@ -3375,7 +3407,7 @@ export function PluginCenterView({
                   )}
                   {(() => {
                     const cloudI18n = cloudMetaById.get(pendingInstallConfirm.pluginId)?.manifestI18nJson ?? {};
-                    const offDoc = OFFICIAL_PLUGIN_DOCS[pendingInstallConfirm.pluginId];
+                    const offDoc = officialDocsMap[pendingInstallConfirm.pluginId];
                     const list = (Array.isArray(cloudI18n.changelog)
                       ? cloudI18n.changelog
                       : offDoc?.changelog ?? []) as PluginChangelogEntryData[];

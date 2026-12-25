@@ -1,13 +1,21 @@
 import { DecisionDialog } from "./DecisionDialog";
 import { ManualRollbackDialog } from "./OtaRollbackFeedbackDialog";
-import { Bell, Download, ExternalLink, RotateCcw } from "lucide-react";
+import { Bell, Download, ExternalLink, History, RotateCcw } from "lucide-react";
 import { getAnnouncementContent } from "../utils/announcement";
 import { FORCE_OFFICIAL_UPDATE_EVENT, isForceOfficialUpdateError } from "../utils/errorLocalizer";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getOtaRollbackStatus, isIosClient, listenHostEvent, remoteApi } from "../api/remote";
+import {
+  fetchPublicReleaseHistory,
+  getOtaRollbackStatus,
+  isAndroidClient,
+  isIosClient,
+  listenHostEvent,
+  remoteApi,
+  type PublicReleaseHistoryItem,
+} from "../api/remote";
 import {
   beginAppUpdateRun,
   failAppUpdateRun,
@@ -31,6 +39,7 @@ import { isStorePluginChannel } from "../plugins/pluginRegistry";
 import type {
   AppUpdateCheckView,
   AppUpdateProgressEvent,
+  BuildFlavorInfo,
   ClientAnnouncementItem,
   OtaRollbackStatusView,
   PersistedOtaFailure,
@@ -1085,6 +1094,479 @@ export function StartupUpdateAndAnnouncementPopups({
   return null;
 }
 
+const GITHUB_RELEASES_URL = "https://github.com/kukuvm/kuku-remote/releases";
+
+const MAX_U32 = 0xffffffff;
+
+interface ParsedVersionQuad {
+  quad: [number, number, number, number];
+  isPrerelease: boolean;
+}
+
+function parseVersionQuadTuple(
+  v: string | null | undefined
+): ParsedVersionQuad | null {
+  const clean = normalizeVersionTag(v).trim().replace(/^[vV]+/, "").trim();
+  if (!clean) return null;
+  const dashIdx = clean.indexOf("-");
+  const plusIdx = clean.indexOf("+");
+  const isPrerelease =
+    dashIdx !== -1 && (plusIdx === -1 || dashIdx < plusIdx);
+  const core = clean.split(/[-+]/)[0]?.trim() ?? "";
+  if (!core) return null;
+  const parts = core.split(".");
+  if (parts.length < 2 || parts.length > 4) return null;
+  if (parts.some((p) => !/^\d+$/.test(p))) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isFinite(n) || n > MAX_U32)) return null;
+  const major = nums[0] ?? 0;
+  const minor = nums[1] ?? 0;
+  const patch = nums[2] ?? 0;
+  const build =
+    parts.length === 4
+      ? Math.min(nums[3] ?? 0, MAX_U32 - 1)
+      : isPrerelease
+        ? 0
+        : MAX_U32;
+  return {
+    quad: [major, minor, patch, build],
+    isPrerelease,
+  };
+}
+
+function compareVersionTags(a: string, b: string): number {
+  const pa = parseVersionQuadTuple(a);
+  const pb = parseVersionQuadTuple(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 4; i += 1) {
+    if (pa.quad[i] !== pb.quad[i]) return pa.quad[i] - pb.quad[i];
+  }
+  if (pa.isPrerelease !== pb.isPrerelease) {
+    return pa.isPrerelease ? -1 : 1;
+  }
+  return 0;
+}
+
+function normalizePlatformSlotName(raw: string | null | undefined): string {
+  const clean = (raw ?? "").trim().toLowerCase();
+  switch (clean) {
+    case "windows-x64":
+    case "windows-x86_64":
+    case "windows-amd64":
+    case "win-x86_64":
+    case "win-amd64":
+    case "win64":
+    case "windows":
+    case "win_x64":
+      return "win-x64";
+    case "windows-x64-lite":
+    case "win-x64-lite":
+    case "win_x64_lite":
+      return "win-x64-lite";
+    case "windows-x64-msi":
+    case "win-x64-msi":
+    case "win-msi":
+      return "win-x64-msi";
+    case "macos-arm64":
+    case "macos-aarch64":
+    case "mac-arm64":
+    case "mac-aarch64":
+    case "darwin-aarch64":
+    case "darwin_arm64":
+    case "darwin-arm64":
+      return "darwin-arm64";
+    case "darwin-arm64-lite":
+    case "macos-arm64-lite":
+      return "darwin-arm64-lite";
+    case "macos-x64":
+    case "macos-x86_64":
+    case "macos-amd64":
+    case "darwin-x86_64":
+    case "darwin_x64":
+    case "darwin-x64":
+      return "darwin-x64";
+    case "darwin-x64-lite":
+    case "macos-x64-lite":
+      return "darwin-x64-lite";
+    case "linux-amd64":
+    case "linux-x86_64":
+    case "linux64":
+    case "linux-appimage":
+    case "linux_x64":
+    case "linux-x64":
+      return "linux-x64";
+    case "linux-amd64-deb":
+    case "linux-x64-deb":
+    case "linux-deb":
+      return "linux-deb";
+    case "linux-arm64":
+    case "linux-aarch64":
+    case "linux_arm64":
+    case "linux-arm64-appimage":
+    case "linux-aarch64-appimage":
+      return "linux-arm64";
+    case "linux-arm64-deb":
+    case "linux-aarch64-deb":
+      return "linux-arm64-deb";
+    case "android_full":
+    case "android":
+    case "apk":
+    case "android-full":
+      return "android-full";
+    case "android_controller":
+    case "android-controller":
+      return "android-controller";
+    case "android_agent":
+    case "android-agent":
+      return "android-agent";
+    case "ios":
+    case "ios-arm64":
+    case "ipados":
+      return "ios";
+    default:
+      return clean;
+  }
+}
+
+function detectPreferredPlatformSlots(
+  flavorInfo: BuildFlavorInfo | null,
+  updateInfoSlot?: string | null
+): string[] {
+  const slots: string[] = [];
+  const push = (raw: string | null | undefined) => {
+    const norm = normalizePlatformSlotName(raw);
+    if (!norm || norm === "web" || slots.includes(norm)) return;
+    slots.push(norm);
+  };
+  push(updateInfoSlot);
+
+  const osPlat = (flavorInfo?.os_platform ?? "").toLowerCase();
+  const cpuArch = (flavorInfo?.cpu_arch ?? "").toLowerCase();
+  const flavor = (flavorInfo?.flavor ?? "").toLowerCase();
+  const ua = typeof navigator !== "undefined" ? (navigator.userAgent || "").toLowerCase() : "";
+
+  if (isAndroidClient() || osPlat.includes("android")) {
+    if (flavor === "controller") {
+      push("android-controller");
+      push("android-full");
+    } else if (flavor === "agent") {
+      push("android-agent");
+      push("android-full");
+    } else {
+      push("android-full");
+      push("android-controller");
+    }
+    return slots;
+  }
+  if (isIosClient() || osPlat.includes("ios")) {
+    push("ios");
+    return slots;
+  }
+  const isArm =
+    cpuArch.includes("arm") || cpuArch.includes("aarch64") || ua.includes("arm64") || ua.includes("aarch64");
+  if (osPlat.includes("mac") || osPlat.includes("darwin") || ua.includes("mac os x")) {
+    if (isArm || (!cpuArch && !ua.includes("intel"))) {
+      push("darwin-arm64");
+      push("darwin-arm64-lite");
+    } else {
+      push("darwin-x64");
+      push("darwin-x64-lite");
+    }
+    return slots;
+  }
+  if (osPlat.includes("win") || ua.includes("windows")) {
+    push("win-x64");
+    push("win-x64-lite");
+    push("win-x64-msi");
+    return slots;
+  }
+  if (osPlat.includes("linux") || ua.includes("linux")) {
+    if (isArm) {
+      push("linux-arm64-deb");
+      push("linux-arm64");
+      push("linux-arm64-lite");
+    } else {
+      push("linux-deb");
+      push("linux-x64");
+      push("linux-x64-lite");
+    }
+    return slots;
+  }
+  return slots;
+}
+
+function parseSafeHttpsUrl(raw: unknown): URL | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildGithubReleaseTagUrl(version: string): string {
+  const safe = version.replace(/[^0-9A-Za-z._+-]/g, "");
+  if (!safe || safe.includes("..")) {
+    return GITHUB_RELEASES_URL;
+  }
+  return `${GITHUB_RELEASES_URL}/tag/v${safe}`;
+}
+
+function pickCdnMirrorUrl(item: PublicReleaseHistoryItem | null): string | null {
+  if (!item || !Array.isArray(item.mirrors)) return null;
+  let fallbackUrl: string | null = null;
+  for (const m of item.mirrors) {
+    const parsed = parseSafeHttpsUrl(m?.url);
+    if (!parsed) continue;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "downloads.kukuvm.com" || host.endsWith(".kukuvm.com")) {
+      return parsed.toString();
+    }
+    if (!fallbackUrl && host !== "github.com" && !host.endsWith(".github.com")) {
+      fallbackUrl = parsed.toString();
+    }
+  }
+  return fallbackUrl;
+}
+
+function formatDateFromMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  try {
+    return new Date(ms).toISOString().slice(0, 10);
+  } catch {
+    return "";
+  }
+}
+
+interface HistoricalVersionRow {
+  version: string;
+  date: string;
+  platform: string | null;
+  fileSizeBytes: number;
+  cdnUrl: string | null;
+  githubUrl: string;
+  title?: string;
+}
+
+function HistoricalVersionsDialog({
+  currentVersion,
+  updateInfoPlatformSlot,
+  isZh,
+  onClose,
+  t,
+}: {
+  currentVersion: string;
+  updateInfoPlatformSlot?: string | null;
+  isZh: boolean;
+  onClose: () => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [rows, setRows] = useState<HistoricalVersionRow[]>([]);
+  const [preferredSlot, setPreferredSlot] = useState<string | null>(null);
+  const androidClient = isAndroidClient();
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        const flavorInfo = await remoteApi.getBuildFlavorInfo().catch(() => null);
+        const preferredSlots = detectPreferredPlatformSlots(flavorInfo, updateInfoPlatformSlot);
+        if (!cancelled) {
+          setPreferredSlot(preferredSlots[0] ?? null);
+        }
+        const history = await fetchPublicReleaseHistory({
+          product: "kuku-remote",
+          limit: 8,
+        });
+        if (cancelled) return;
+
+        const olderArtifacts = history.filter(
+          (item) => item?.version && compareVersionTags(item.version, currentVersion) < 0
+        );
+        const byVersion = new Map<string, PublicReleaseHistoryItem[]>();
+        for (const item of olderArtifacts) {
+          const key = normalizeVersionTag(item.version);
+          if (!key) continue;
+          const bucket = byVersion.get(key) ?? [];
+          bucket.push(item);
+          byVersion.set(key, bucket);
+        }
+
+        const builtRows: HistoricalVersionRow[] = [];
+        for (const [ver, bucket] of byVersion.entries()) {
+          let chosen: PublicReleaseHistoryItem | null = null;
+          for (const slot of preferredSlots) {
+            const match = bucket.find(
+              (b) => normalizePlatformSlotName(b.platform) === slot
+            );
+            if (match) {
+              chosen = match;
+              break;
+            }
+          }
+          if (!chosen && preferredSlots.length === 0) {
+            chosen = bucket[0] ?? null;
+          }
+          const refItem = chosen ?? bucket[0] ?? null;
+          builtRows.push({
+            version: ver,
+            date: refItem ? formatDateFromMs(refItem.published_at_ms) : "",
+            platform: chosen?.platform ?? null,
+            fileSizeBytes: chosen?.file_size_bytes ?? 0,
+            cdnUrl: pickCdnMirrorUrl(chosen),
+            githubUrl: buildGithubReleaseTagUrl(ver),
+          });
+        }
+
+        if (builtRows.length > 0) {
+          builtRows.sort((a, b) => compareVersionTags(b.version, a.version));
+          if (!cancelled) {
+            setRows(builtRows.slice(0, 6));
+          }
+          return;
+        }
+
+        const changelogs = await remoteApi.fetchAppChangelogs().catch(() => []);
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const fallbackRows: HistoricalVersionRow[] = [];
+        for (const cl of changelogs) {
+          const ver = normalizeVersionTag(cl?.version);
+          if (!ver || seen.has(ver)) continue;
+          if (compareVersionTags(ver, currentVersion) >= 0) continue;
+          seen.add(ver);
+          const title = (isZh ? cl.title_zh || cl.title_en : cl.title_en || cl.title_zh)?.trim();
+          fallbackRows.push({
+            version: ver,
+            date: cl.date || "",
+            platform: null,
+            fileSizeBytes: 0,
+            cdnUrl: null,
+            githubUrl: buildGithubReleaseTagUrl(ver),
+            title: title || undefined,
+          });
+        }
+        fallbackRows.sort((a, b) => compareVersionTags(b.version, a.version));
+        setRows(fallbackRows.slice(0, 6));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentVersion, isZh, updateInfoPlatformSlot]);
+
+  return (
+    <DecisionDialog
+      title={t("otaRollback.historyTitle")}
+      description={t("otaRollback.historyDesc")}
+      icon={History}
+      closeLabel={t("common.close")}
+      onCancel={onClose}
+      actions={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void remoteApi.openExternalUrl(GITHUB_RELEASES_URL)}
+          >
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+            {t("otaRollback.historyAllReleasesBtn")}
+          </Button>
+          <Button type="button" size="sm" data-initial-focus onClick={onClose}>
+            {t("common.close")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-2.5 text-xs">
+        {androidClient && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 leading-relaxed text-amber-900 dark:text-amber-200">
+            {t("otaRollback.historyAndroidHint")}
+          </div>
+        )}
+        <div className="rounded-lg border border-border bg-muted/40 p-2.5 leading-relaxed text-muted-foreground">
+          {t("otaRollback.historySkipTip")}
+          {preferredSlot ? (
+            <span className="ml-1 font-medium text-foreground">
+              ({t("otaRollback.historyPlatformLabel", { platform: preferredSlot })})
+            </span>
+          ) : null}
+        </div>
+        {loading ? (
+          <div className="py-5 text-center text-muted-foreground">
+            {t("otaRollback.historyLoading")}
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="py-5 text-center text-muted-foreground">
+            {t("otaRollback.historyEmpty")}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {rows.map((row) => (
+              <div
+                key={row.version}
+                className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 font-semibold text-foreground">
+                    <span>v{row.version}</span>
+                    {row.date ? (
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {row.date}
+                      </span>
+                    ) : null}
+                    {row.fileSizeBytes > 0 ? (
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {formatBytesSize(row.fileSizeBytes)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {row.title ? (
+                    <div className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                      {row.title}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 flex-wrap gap-1.5">
+                  {row.cdnUrl && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() => void remoteApi.openExternalUrl(row.cdnUrl!)}
+                    >
+                      <Download className="size-3.5" aria-hidden="true" />
+                      {t("otaRollback.historyCdnBtn")}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => void remoteApi.openExternalUrl(row.githubUrl)}
+                  >
+                    <ExternalLink className="size-3.5" aria-hidden="true" />
+                    {t("otaRollback.historyGithubBtn")}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </DecisionDialog>
+  );
+}
+
 export function AppUpdateCard({
   currentVersion,
   language = "en",
@@ -1117,6 +1599,7 @@ export function AppUpdateCard({
   const resolvedChangelog = useResolvedTargetChangelog(updateInfo);
   const [rollbackStatus, setRollbackStatus] = useState<OtaRollbackStatusView | null>(null);
   const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false);
+  const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
   const [skippedVersion, setSkippedVersion] = useState<string | null>(() =>
     loadSkippedUpdateVersion()
   );
@@ -1295,6 +1778,12 @@ export function AppUpdateCard({
   const isUserSkippedTarget = Boolean(
     updateInfo?.has_update && isUpdateVersionSkipped(updateInfo.latest_version, skippedVersion)
   );
+  const canLocalRollback = Boolean(
+    rollbackStatus?.canRollback &&
+      rollbackStatus.allowRollback &&
+      rollbackStatus.fromVersion &&
+      rollbackStatus.toVersion
+  );
   const isIosExternalUpdate = isIosExternalUpdateInfo(updateInfo);
   const isNativeCatchup = isNativeCoreCatchupUpdate(updateInfo, currentVersion);
   const catchupNativeVer = updateInfo?.native_version || updateInfo?.current_version || currentVersion;
@@ -1327,10 +1816,7 @@ export function AppUpdateCard({
           </div>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {rollbackStatus?.canRollback &&
-            rollbackStatus.allowRollback &&
-            rollbackStatus.fromVersion &&
-            rollbackStatus.toVersion && (
+          {canLocalRollback && rollbackStatus?.fromVersion && (
               <Button
                 type="button"
                 variant="outline"
@@ -1342,6 +1828,18 @@ export function AppUpdateCard({
                 {t("otaRollback.rollbackBtn", { version: rollbackStatus.fromVersion })}
               </Button>
             )}
+          {!isStoreChannel && !canLocalRollback && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={checking || installing}
+              onClick={() => setHistoryDialogOpen(true)}
+            >
+              <History className="size-3.5" aria-hidden="true" />
+              {t("otaRollback.historyBtn")}
+            </Button>
+          )}
           <Button
             type="button"
             variant="outline" size="sm"
@@ -1692,6 +2190,15 @@ export function AppUpdateCard({
             t={t}
           />
         )}
+      {historyDialogOpen && !isStoreChannel && (
+        <HistoricalVersionsDialog
+          currentVersion={currentVersion}
+          updateInfoPlatformSlot={updateInfo?.platform_slot ?? null}
+          isZh={isZh}
+          onClose={() => setHistoryDialogOpen(false)}
+          t={t}
+        />
+      )}
     </Card>
   );
 }

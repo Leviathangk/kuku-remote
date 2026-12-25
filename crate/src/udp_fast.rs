@@ -1696,11 +1696,18 @@ struct HostUdpSessionSlot {
     rtx_cache: Mutex<UdpRtxSentCache>,
     target_bps: std::sync::atomic::AtomicU32,
     srtt_ms: std::sync::atomic::AtomicU32,
+    preferred_v4_ifindex: std::sync::atomic::AtomicU32,
     peer_max_video_frags: std::sync::atomic::AtomicU16,
     warned_frag_cap: std::sync::atomic::AtomicBool,
 }
 
 impl HostUdpSessionSlot {
+    #[inline]
+    fn preferred_v4_ifindex(&self) -> Option<u32> {
+        let idx = self.preferred_v4_ifindex.load(Ordering::Relaxed);
+        (idx > 0).then_some(idx)
+    }
+
     #[inline]
     fn now_elapsed_ns(&self) -> u64 {
         self.created_at
@@ -1874,12 +1881,15 @@ impl PunchEchoRegistry {
 
 fn wan_udp_cache_ttl(
     list: &[String],
-    _allow_fresh_forced: bool,
+    allow_fresh_forced: bool,
     cached_nic_hash: u64,
     current_nic_hash: u64,
 ) -> Option<Duration> {
     if cached_nic_hash != current_nic_hash {
         return None;
+    }
+    if allow_fresh_forced {
+        return Some(Duration::from_millis(1_500));
     }
     if list.is_empty() {
         Some(Duration::from_secs(5))
@@ -1953,17 +1963,58 @@ pub struct PeerNatHint {
     pub hairpin: crate::preflight::HairpinSupport,
 }
 
-static HOST_BIRTHDAY_IN_FLIGHT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static HOST_BIRTHDAY_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-static HOST_LAST_BIRTHDAY_MS: AtomicU64 = AtomicU64::new(0);
-const HOST_BIRTHDAY_COOLDOWN_MS: u64 = 5_000;
+const HOST_BIRTHDAY_COOLDOWN: Duration = Duration::from_millis(2_500);
+const HOST_BIRTHDAY_MAX_CONCURRENT: usize = 2;
+const HOST_BIRTHDAY_MAP_CAP: usize = 64;
+
+static HOST_BIRTHDAY_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_BIRTHDAY_COOLDOWNS: std::sync::OnceLock<Mutex<HashMap<std::net::IpAddr, Instant>>> =
+    std::sync::OnceLock::new();
 
 struct HostBirthdayFlightGuard;
 impl Drop for HostBirthdayFlightGuard {
     fn drop(&mut self) {
-        HOST_BIRTHDAY_IN_FLIGHT.store(false, Ordering::Release);
+        HOST_BIRTHDAY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn try_acquire_host_birthday_slot(
+    peer_ip: std::net::IpAddr,
+    now: Instant,
+    map: &mut HashMap<std::net::IpAddr, Instant>,
+    active: &std::sync::atomic::AtomicUsize,
+) -> bool {
+    if let Some(&last_at) = map.get(&peer_ip)
+        && now.saturating_duration_since(last_at) < HOST_BIRTHDAY_COOLDOWN
+    {
+        return false;
+    }
+    loop {
+        let cur = active.load(Ordering::Acquire);
+        if cur >= HOST_BIRTHDAY_MAX_CONCURRENT {
+            return false;
+        }
+        if active
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    if !map.contains_key(&peer_ip) && map.len() >= HOST_BIRTHDAY_MAP_CAP {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < HOST_BIRTHDAY_COOLDOWN);
+        if map.len() >= HOST_BIRTHDAY_MAP_CAP
+            && let Some(oldest_ip) = map
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(ip, _)| *ip)
+        {
+            map.remove(&oldest_ip);
+        }
+    }
+    map.insert(peer_ip, now);
+    true
 }
 
 fn cap_birthday_role1_sockets_for_nofile(base_m: usize, soft_nofile: Option<u64>) -> usize {
@@ -1999,21 +2050,14 @@ fn current_process_soft_nofile() -> Option<u64> {
     }
 }
 
-fn try_claim_host_birthday_flight() -> Option<HostBirthdayFlightGuard> {
-    let now_ms = HOST_BIRTHDAY_EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u64
-        + 1;
-    let last_ms = HOST_LAST_BIRTHDAY_MS.load(Ordering::Acquire);
-    if last_ms > 0 && now_ms.saturating_sub(last_ms) < HOST_BIRTHDAY_COOLDOWN_MS {
-        return None;
+fn try_claim_host_birthday_flight(peer_ip: std::net::IpAddr) -> Option<HostBirthdayFlightGuard> {
+    let map_mutex = HOST_BIRTHDAY_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().ok()?;
+    if try_acquire_host_birthday_slot(peer_ip, Instant::now(), &mut map, &HOST_BIRTHDAY_ACTIVE) {
+        Some(HostBirthdayFlightGuard)
+    } else {
+        None
     }
-    HOST_BIRTHDAY_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .ok()?;
-    HOST_LAST_BIRTHDAY_MS.store(now_ms, Ordering::Release);
-    Some(HostBirthdayFlightGuard)
 }
 
 pub fn active_host_punch_towards_with_token(
@@ -2057,7 +2101,7 @@ pub struct HostUdpMux {
     socket_v6: Option<Arc<UdpSocket>>,
     actual_udp_sndbuf: usize,
     is_wildcard_listener: bool,
-    pinned_v4_if: Arc<Mutex<Option<u32>>>,
+    pinned_v4_if: Arc<Mutex<u32>>,
     pinned_v6_if: Arc<Mutex<Option<u32>>>,
     pub local_port: u16,
     pub relay_info: Option<(String, u16)>,
@@ -2072,6 +2116,7 @@ pub struct HostUdpMux {
     outbound_handshake_ips: OutboundHandshakeIpMap,
     birthday_peer_sockets: Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>,
     punch_echo_registry: Arc<Mutex<PunchEchoRegistry>>,
+    pinhole_burst_cooldown: Mutex<HashMap<std::net::IpAddr, Instant>>,
     cached_wan_udp: Mutex<Option<(Vec<String>, Instant, u64)>>,
     cached_nat_behavior: CachedNatBehaviorSlot,
     wan_probe_singleflight: tokio::sync::Mutex<()>,
@@ -2126,6 +2171,20 @@ impl HostUdpSessionHandle {
         self.slot.srtt_ms.store(srtt_ms, Ordering::Relaxed);
     }
 
+    /// Pins outbound wildcard IPv4 datagrams for this session to the exact local physical NIC
+    /// (`IP_BOUND_IF` / `IP_UNICAST_IF`) on which the controller's TCP connection arrived, so
+    /// dual-NIC same-subnet hosts reply with the matching source IPv4 expected by the controller's
+    /// `connect()`ed UDP socket.
+    pub fn set_preferred_v4_ifindex(&self, if_idx: Option<u32>) {
+        self.slot
+            .preferred_v4_ifindex
+            .store(if_idx.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn preferred_v4_ifindex(&self) -> Option<u32> {
+        self.slot.preferred_v4_ifindex()
+    }
+
     /// Configures the peer's maximum accepted UDP video fragment count, clamped strictly to
     /// `LEGACY_MAX_VIDEO_FRAGS_PER_FRAME..=MAX_VIDEO_FRAGS_PER_FRAME` so older `<= v0.1.9.038`
     /// receivers never receive unreassemblable `> 1200`-frag 4K IDRs (`#96`).
@@ -2163,7 +2222,10 @@ impl HostUdpSessionHandle {
         else {
             return false;
         };
-        self.mux.send_datagram(&dgram, addr).await.is_ok()
+        self.mux
+            .send_session_datagram(&dgram, addr, self.slot.preferred_v4_ifindex())
+            .await
+            .is_ok()
     }
 
     /// Fragments, caches recent slices for 1-RTT selective RTX, optionally computes off-thread block
@@ -2191,36 +2253,16 @@ impl HostUdpSessionHandle {
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
-        // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
-        // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
-        // so 3M–5M relays/policers are never flooded (`docs/33` §4).
-        let effective_fec = if narrowband_link {
-            if fec_group_size >= 2 {
-                fec_group_size.max(8)
-            } else {
-                0
-            }
-        } else if crate::net_profile::active_network_profile().fec_enabled
-            && !clean_low_rtt_lan
-        {
-            if encoded.len() >= MAX_UDP_VIDEO_CHUNK * 28 {
-                if (2..=4).contains(&fec_group_size) {
-                    fec_group_size
-                } else {
-                    4
-                }
-            } else if encoded.len() >= MAX_UDP_VIDEO_CHUNK * 4 {
-                if fec_group_size >= 2 {
-                    fec_group_size
-                } else {
-                    8
-                }
-            } else {
-                fec_group_size
-            }
-        } else {
-            fec_group_size
-        };
+        // Loss-gated adaptive FEC: when measured loss is 0, keep delta frames at 0% overhead
+        // and only attach light 1-in-10 parity on large (>= 28-chunk) IDRs; disable speculative
+        // parity bloat on narrowband <= 6 Mbps links (`docs/33` §4).
+        let effective_fec = compute_effective_fec_group_size(
+            narrowband_link,
+            crate::net_profile::active_network_profile().fec_enabled,
+            clean_low_rtt_lan,
+            encoded.len(),
+            fec_group_size,
+        );
 
         let peer_max_frags = self.slot.peer_max_video_frags.load(Ordering::Relaxed);
         let shared_encoded: Arc<[u8]> = Arc::from(encoded);
@@ -2294,6 +2336,7 @@ impl HostUdpSessionHandle {
         } else {
             6
         };
+        let pref_v4_if = self.slot.preferred_v4_ifindex();
         if total_dgrams <= fast_burst_cap && !exceeds_sndbuf_half {
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
@@ -2303,7 +2346,12 @@ impl HostUdpSessionHandle {
                         cur_addr = updated;
                     }
                 }
-                if self.mux.send_datagram(&dgram, cur_addr).await.is_err() {
+                if self
+                    .mux
+                    .send_session_datagram(&dgram, cur_addr, pref_v4_if)
+                    .await
+                    .is_err()
+                {
                     return false;
                 }
             }
@@ -2349,7 +2397,12 @@ impl HostUdpSessionHandle {
                         }
                     }
                 }
-                if self.mux.send_datagram(&dgram, cur_addr).await.is_err() {
+                if self
+                    .mux
+                    .send_session_datagram(&dgram, cur_addr, pref_v4_if)
+                    .await
+                    .is_err()
+                {
                     return false;
                 }
             }
@@ -2398,6 +2451,37 @@ fn compute_udp_pacing_params_for_sndbuf(
 }
 
 #[inline]
+fn compute_effective_fec_group_size(
+    narrowband_link: bool,
+    fec_enabled: bool,
+    clean_low_rtt_lan: bool,
+    encoded_len: usize,
+    fec_group_size: u8,
+) -> u8 {
+    if narrowband_link {
+        if fec_group_size >= 2 {
+            fec_group_size.max(8)
+        } else {
+            0
+        }
+    } else if fec_enabled && !clean_low_rtt_lan {
+        if fec_group_size >= 2 {
+            if encoded_len >= MAX_UDP_VIDEO_CHUNK * 28 {
+                fec_group_size.min(4)
+            } else {
+                fec_group_size
+            }
+        } else if encoded_len >= MAX_UDP_VIDEO_CHUNK * 28 {
+            10
+        } else {
+            0
+        }
+    } else {
+        fec_group_size
+    }
+}
+
+#[inline]
 fn is_verified_low_rtt_lan_peer(has_relay: bool, peer_addr: &str, srtt_ms: u32) -> bool {
     !has_relay
         && crate::discovery::is_endpoint_on_local_lan(peer_addr, false)
@@ -2434,7 +2518,12 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
         (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
     } else {
         let base_bps = u64::from(cur_bps.max(1_200_000));
-        ((base_bps.saturating_mul(5)) / 4).clamp(1_500_000, 96_000_000)
+        let paced = if cur_bps <= 16_000_000 {
+            (base_bps.saturating_mul(27)) / 25
+        } else {
+            (base_bps.saturating_mul(5)) / 4
+        };
+        paced.clamp(1_500_000, 96_000_000)
     };
     let stride = if lan_sndbuf_fast {
         32u64
@@ -2533,32 +2622,114 @@ where
     }
 }
 
-fn route_wildcard_v4_socket_for_dest(
-    sock: &UdpSocket,
-    pinned_v4_if: &Mutex<Option<u32>>,
+fn select_wildcard_v4_bind_ifindex_for_session_with<FPub, FLan>(
+    tun_active: bool,
+    is_public: bool,
+    preferred_ifindex: Option<u32>,
+    phys_egress_if: FPub,
+    phys_lan_if: FLan,
+) -> Option<u32>
+where
+    FPub: FnOnce() -> Option<u32>,
+    FLan: FnOnce() -> Option<u32>,
+{
+    if let Some(pref_idx) = preferred_ifindex.filter(|&i| i > 0) {
+        return Some(pref_idx);
+    }
+    select_wildcard_v4_bind_ifindex_with(tun_active, is_public, phys_egress_if, phys_lan_if)
+}
+
+fn compute_desired_wildcard_v4_ifindex(
     dst_v4: std::net::Ipv4Addr,
-) {
+    preferred_ifindex: Option<u32>,
+) -> u32 {
+    if dst_v4.is_loopback() {
+        return 0;
+    }
     let tun_active = crate::discovery::is_any_tun_adapter_active();
     let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
-    let desired = if allow_if_pin {
-        select_wildcard_v4_bind_ifindex_with(
-            tun_active,
-            crate::ws::is_public_unicast_ipv4(dst_v4),
-            || {
-                crate::discovery::find_primary_physical_egress_v4_if_tun_active()
-                    .and_then(|(_, idx)| idx)
-            },
-            || crate::discovery::find_local_physical_lan_bind_v4(dst_v4).and_then(|(_, idx)| idx),
-        )
-    } else {
-        None
-    };
-    if let Ok(mut g) = pinned_v4_if.lock()
-        && *g != desired
-    {
+    if !allow_if_pin {
+        return 0;
+    }
+    select_wildcard_v4_bind_ifindex_for_session_with(
+        tun_active,
+        crate::ws::is_public_unicast_ipv4(dst_v4),
+        preferred_ifindex,
+        || {
+            crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                .and_then(|(_, idx)| idx)
+        },
+        || crate::discovery::find_local_physical_lan_bind_v4(dst_v4).and_then(|(_, idx)| idx),
+    )
+    .unwrap_or(0)
+}
+
+fn route_wildcard_v4_socket_for_dest(
+    sock: &UdpSocket,
+    pinned_v4_if: &Mutex<u32>,
+    dst_v4: std::net::Ipv4Addr,
+    preferred_ifindex: Option<u32>,
+) {
+    let desired = compute_desired_wildcard_v4_ifindex(dst_v4, preferred_ifindex);
+    let mut g = pinned_v4_if
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *g != desired {
         let sref = socket2::SockRef::from(sock);
-        crate::discovery::bind_ipv4_socket_to_interface(&sref, desired);
+        crate::discovery::bind_ipv4_socket_to_interface(&sref, (desired > 0).then_some(desired));
         *g = desired;
+    }
+}
+
+/// Synchronously holds `pinned_v4_if` (`std::sync::Mutex<u32>`) across BOTH `setsockopt(IP_BOUND_IF)`
+/// and the non-blocking `sock.try_send_to(dgram, dst)` call (releasing the lock before any `.await`
+/// fallback on `WouldBlock`) so concurrent 18s STUN keepalives or hole-punch waves cannot flip
+/// `IP_BOUND_IF` between `setsockopt` and `try_send_to`.
+fn try_send_wildcard_v4_datagram(
+    sock: &UdpSocket,
+    is_wildcard_listener: bool,
+    pinned_v4_if: &Mutex<u32>,
+    dst: SocketAddr,
+    dgram: &[u8],
+    preferred_ifindex: Option<u32>,
+) -> std::io::Result<usize> {
+    if !is_wildcard_listener {
+        return sock.try_send_to(dgram, dst);
+    }
+    let std::net::IpAddr::V4(v4) = dst.ip() else {
+        return sock.try_send_to(dgram, dst);
+    };
+    let desired = compute_desired_wildcard_v4_ifindex(v4, preferred_ifindex);
+    let mut g = pinned_v4_if
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *g != desired {
+        let sref = socket2::SockRef::from(sock);
+        crate::discovery::bind_ipv4_socket_to_interface(&sref, (desired > 0).then_some(desired));
+        *g = desired;
+    }
+    sock.try_send_to(dgram, dst)
+}
+
+async fn send_wildcard_v4_datagram(
+    sock: &UdpSocket,
+    is_wildcard_listener: bool,
+    pinned_v4_if: &Mutex<u32>,
+    dst: SocketAddr,
+    dgram: &[u8],
+    preferred_ifindex: Option<u32>,
+) -> std::io::Result<usize> {
+    match try_send_wildcard_v4_datagram(
+        sock,
+        is_wildcard_listener,
+        pinned_v4_if,
+        dst,
+        dgram,
+        preferred_ifindex,
+    ) {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send_to(dgram, dst).await,
+        Err(e) => Err(e),
     }
 }
 
@@ -2584,6 +2755,20 @@ fn route_wildcard_v6_socket_for_dest(
     }
 }
 
+fn is_valid_pinhole_burst_target(target: SocketAddr) -> bool {
+    if target.port() < 1024 {
+        return false;
+    }
+    match target.ip() {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unicast_link_local()
+        }
+    }
+}
+
 impl HostUdpMux {
     /// Returns `true` when this mux can send and receive IPv6 UDP datagrams.
     pub fn has_ipv6_socket(&self) -> bool {
@@ -2591,12 +2776,25 @@ impl HostUdpMux {
     }
 
     fn prepare_outbound_route(&self, dst: SocketAddr) {
+        self.prepare_outbound_route_with_pref(dst, None);
+    }
+
+    fn prepare_outbound_route_with_pref(
+        &self,
+        dst: SocketAddr,
+        preferred_v4_ifindex: Option<u32>,
+    ) {
         if !self.is_wildcard_listener {
             return;
         }
         match dst.ip() {
             std::net::IpAddr::V4(v4) => {
-                route_wildcard_v4_socket_for_dest(&self.socket, &self.pinned_v4_if, v4);
+                route_wildcard_v4_socket_for_dest(
+                    &self.socket,
+                    &self.pinned_v4_if,
+                    v4,
+                    preferred_v4_ifindex,
+                );
             }
             std::net::IpAddr::V6(v6) => {
                 if let Some(ref s6) = self.socket_v6 {
@@ -2606,28 +2804,45 @@ impl HostUdpMux {
         }
     }
 
-    async fn send_datagram(&self, dgram: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+    async fn send_session_datagram(
+        &self,
+        dgram: &[u8],
+        addr: SocketAddr,
+        preferred_v4_ifindex: Option<u32>,
+    ) -> std::io::Result<usize> {
         let birthday_sock = self
             .birthday_peer_sockets
             .lock()
             .ok()
             .and_then(|g| g.get(&addr).cloned());
-        let sock_ref: Arc<UdpSocket>;
-        let sock = if let Some(bs) = birthday_sock {
-            sock_ref = bs;
-            &sock_ref
-        } else {
-            self.prepare_outbound_route(addr);
-            if addr.is_ipv6() {
-                self.socket_v6.as_ref().unwrap_or(&self.socket)
-            } else {
-                &self.socket
+        let res = if let Some(bs) = birthday_sock {
+            match bs.try_send_to(dgram, addr) {
+                Ok(n) => Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    bs.send_to(dgram, addr).await
+                }
+                Err(e) => Err(e),
             }
-        };
-        let res = match sock.try_send_to(dgram, addr) {
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send_to(dgram, addr).await,
-            Err(e) => Err(e),
+        } else if addr.is_ipv6() {
+            self.prepare_outbound_route_with_pref(addr, None);
+            let sock = self.socket_v6.as_ref().unwrap_or(&self.socket);
+            match sock.try_send_to(dgram, addr) {
+                Ok(n) => Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    sock.send_to(dgram, addr).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            send_wildcard_v4_datagram(
+                &self.socket,
+                self.is_wildcard_listener,
+                &self.pinned_v4_if,
+                addr,
+                dgram,
+                preferred_v4_ifindex,
+            )
+            .await
         };
         if let Ok(n) = res
             && n > 0
@@ -2663,7 +2878,7 @@ impl HostUdpMux {
             None
         };
         let is_wildcard_listener = tcp_bind_ip.is_unspecified();
-        let pinned_v4_if = Arc::new(Mutex::new(None));
+        let pinned_v4_if = Arc::new(Mutex::new(0));
         let pinned_v6_if = Arc::new(Mutex::new(None));
         let route_hook: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>> = if is_wildcard_listener {
             let s4_hook = Arc::clone(&sock);
@@ -2672,7 +2887,7 @@ impl HostUdpMux {
             let p6_hook = Arc::clone(&pinned_v6_if);
             Some(Arc::new(move |dst: SocketAddr| match dst.ip() {
                 std::net::IpAddr::V4(v4) => {
-                    route_wildcard_v4_socket_for_dest(&s4_hook, &p4_hook, v4);
+                    route_wildcard_v4_socket_for_dest(&s4_hook, &p4_hook, v4, None);
                 }
                 std::net::IpAddr::V6(v6) => {
                     if let Some(ref s6) = s6_hook {
@@ -2704,6 +2919,7 @@ impl HostUdpMux {
             outbound_handshake_ips: Mutex::new(HashMap::new()),
             birthday_peer_sockets: Mutex::new(HashMap::new()),
             punch_echo_registry: Arc::new(Mutex::new(PunchEchoRegistry::default())),
+            pinhole_burst_cooldown: Mutex::new(HashMap::new()),
             cached_wan_udp: Mutex::new(None),
             cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
@@ -2855,8 +3071,22 @@ impl HostUdpMux {
                 }
                 w.push((txid, tx));
             }
-            self.prepare_outbound_route(*target);
-            if self.socket.send_to(&req, *target).await.is_ok() {
+            let sent_ok = if target.is_ipv4() {
+                send_wildcard_v4_datagram(
+                    &self.socket,
+                    self.is_wildcard_listener,
+                    &self.pinned_v4_if,
+                    *target,
+                    &req,
+                    None,
+                )
+                .await
+                .is_ok()
+            } else {
+                self.prepare_outbound_route(*target);
+                self.socket.send_to(&req, *target).await.is_ok()
+            };
+            if sent_ok {
                 let idx = sent_reqs.len();
                 sent_reqs.push((idx, *target, req));
                 waiter_set.spawn(async move {
@@ -2890,8 +3120,20 @@ impl HostUdpMux {
                     retransmitted = true;
                     for (idx, addr, req) in &sent_reqs {
                         if !observed.iter().any(|(i, _)| i == idx) {
-                            self.prepare_outbound_route(*addr);
-                            let _ = self.socket.send_to(req, *addr).await;
+                            if addr.is_ipv4() {
+                                let _ = send_wildcard_v4_datagram(
+                                    &self.socket,
+                                    self.is_wildcard_listener,
+                                    &self.pinned_v4_if,
+                                    *addr,
+                                    req,
+                                    None,
+                                )
+                                .await;
+                            } else {
+                                self.prepare_outbound_route(*addr);
+                                let _ = self.socket.send_to(req, *addr).await;
+                            }
                         }
                     }
                 }
@@ -2980,10 +3222,16 @@ impl HostUdpMux {
         // Sequential Port-Stride Prediction for predictable-stride Symmetric NATs (`SymmetricEasyInc/Dec`):
         // Using true send-ordered STUN observations prevents arrival-race sign inversion.
         if stride != 0
-            && let Some(&last_sa) = ordered.last()
+            && let Some(&(last_idx, last_sa)) = observed.last()
         {
             let ip = last_sa.ip();
-            for pred in crate::preflight::generate_stride_predicted_ports(last_sa.port(), stride, 3) {
+            for pred in crate::preflight::compute_stride_predicted_ports_after_batch(
+                total_sent,
+                last_idx,
+                last_sa.port(),
+                stride,
+                5,
+            ) {
                 let cand = format!("udp://{ip}:{pred}");
                 if !out.contains(&cand) {
                     out.push(cand);
@@ -3011,8 +3259,136 @@ impl HostUdpMux {
             .unwrap_or((crate::preflight::NatBehaviorKind::Unknown, 0))
     }
 
+    pub fn cached_cone_external_udp_port(&self) -> Option<u16> {
+        let is_cone = self
+            .cached_nat_behavior
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|(behavior, _, ts)| {
+                matches!(
+                    behavior,
+                    crate::preflight::NatBehaviorKind::OpenInternet
+                        | crate::preflight::NatBehaviorKind::Cone
+                ) && ts.elapsed() < Duration::from_secs(180)
+            });
+        if !is_cone {
+            return None;
+        }
+        let guard = self.cached_wan_udp.lock().ok()?;
+        let (list, ts, cached_nic_hash) = guard.as_ref()?;
+        if ts.elapsed() >= Duration::from_secs(180)
+            || *cached_nic_hash != crate::discovery::cached_or_compute_local_nic_hash()
+        {
+            return None;
+        }
+        let first = list.iter().find(|u| u.starts_with("udp://"))?;
+        let port = first
+            .strip_prefix("udp://")?
+            .parse::<SocketAddr>()
+            .ok()?
+            .port();
+        (port >= 1024).then_some(port)
+    }
+
     pub fn punch_towards_peer_addrs(&self, peer_addrs: &[String]) {
         self.punch_towards_peer_addrs_with_token(peer_addrs, false, 0);
+    }
+
+    /// Emits a bounded 3-packet H2C `UDP_PKT_HOLE_PUNCH` burst (`0ms`, `60ms`, `180ms`) toward
+    /// a direct client's advertised ephemeral UDP port to open stateful IPv6/IPv4 SPI pinholes
+    /// after TCP `SubscribeStream`. Uses `punch_token = 0` with `pkt[3] = 1` (H2C) so peers never
+    /// echo-ping-pong or poison RTT filters, and enforces a 200ms per-IP cooldown (cap 256).
+    pub fn send_post_tcp_udp_pinhole_burst(&self, target: std::net::SocketAddr) {
+        self.send_post_tcp_udp_pinhole_burst_with_ifindex(target, None);
+    }
+
+    pub fn send_post_tcp_udp_pinhole_burst_with_ifindex(
+        &self,
+        target: std::net::SocketAddr,
+        preferred_v4_ifindex: Option<u32>,
+    ) {
+        const PINHOLE_BURST_COOLDOWN: Duration = Duration::from_millis(200);
+        const PINHOLE_BURST_MAP_CAP: usize = 256;
+
+        let target = match target {
+            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+                None => target,
+            },
+            v4 => v4,
+        };
+        if !is_valid_pinhole_burst_target(target) {
+            return;
+        }
+        let sock = match target.ip() {
+            std::net::IpAddr::V6(_) => match self.socket_v6.as_ref() {
+                Some(s6) => Arc::clone(s6),
+                None if self.socket.local_addr().is_ok_and(|a| a.is_ipv6()) => {
+                    Arc::clone(&self.socket)
+                }
+                None => return,
+            },
+            std::net::IpAddr::V4(_) => {
+                if self.socket.local_addr().is_ok_and(|a| a.is_ipv4()) {
+                    Arc::clone(&self.socket)
+                } else {
+                    return;
+                }
+            }
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let now = Instant::now();
+        let ip = target.ip();
+        if let Ok(mut map) = self.pinhole_burst_cooldown.lock() {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < PINHOLE_BURST_COOLDOWN);
+            if map.contains_key(&ip) || map.len() >= PINHOLE_BURST_MAP_CAP {
+                return;
+            }
+            map.insert(ip, now);
+        } else {
+            return;
+        }
+        let is_wildcard = self.is_wildcard_listener;
+        let pinned_v4 = Arc::clone(&self.pinned_v4_if);
+        let pinned_v6 = Arc::clone(&self.pinned_v6_if);
+        handle.spawn(async move {
+            let base_nonce = rand::random::<u64>();
+            let mut prev_ms = 0u64;
+            for (wave, target_ms) in [0u64, 60, 180].into_iter().enumerate() {
+                let wait_ms = target_ms.saturating_sub(prev_ms);
+                prev_ms = target_ms;
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                let mut pkt = crate::udp_stream::build_hole_punch_probe_with_token(
+                    base_nonce.wrapping_add(wave as u64),
+                    0,
+                );
+                pkt[3] = 1;
+                match target.ip() {
+                    std::net::IpAddr::V6(v6) => {
+                        if is_wildcard {
+                            route_wildcard_v6_socket_for_dest(&sock, &pinned_v6, v6);
+                        }
+                        let _ = sock.send_to(&pkt, target).await;
+                    }
+                    std::net::IpAddr::V4(_) => {
+                        let _ = send_wildcard_v4_datagram(
+                            &sock,
+                            is_wildcard,
+                            &pinned_v4,
+                            target,
+                            &pkt,
+                            preferred_v4_ifindex,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
     }
 
     pub fn punch_towards_peer_addrs_with_options(
@@ -3082,11 +3458,16 @@ impl HostUdpMux {
                                 let _ = s6.send_to(&pkt, dst).await;
                             }
                         }
-                        std::net::IpAddr::V4(v4) => {
-                            if is_wildcard {
-                                route_wildcard_v4_socket_for_dest(&sock4, &pinned_v4, v4);
-                            }
-                            let _ = sock4.send_to(&pkt, dst).await;
+                        std::net::IpAddr::V4(_) => {
+                            let _ = send_wildcard_v4_datagram(
+                                &sock4,
+                                is_wildcard,
+                                &pinned_v4,
+                                dst,
+                                &pkt,
+                                None,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -3113,7 +3494,7 @@ impl HostUdpMux {
 
         if peer_is_hard
             && local_nat.is_easy_cone()
-            && let Some(flight_guard) = try_claim_host_birthday_flight()
+            && let Some(flight_guard) = try_claim_host_birthday_flight(wan_v4_targets[0].ip())
         {
             // Peer has random ports (`SymmetricHard`) and local host is `OpenInternet`/`Cone`:
             // spray K distinct pseudo-random ports from our single `HostUdpMux` socket across
@@ -3136,9 +3517,6 @@ impl HostUdpMux {
                 let std::net::IpAddr::V4(v4) = hint_sa.ip() else {
                     return;
                 };
-                if is_wc {
-                    route_wildcard_v4_socket_for_dest(&spray_sock, &pinned_spray, v4);
-                }
                 let chunk_len = spray_ports.len().div_ceil(BDAY_SPRAY_WAVES_MS.len()).max(1);
                 let mut prev_ms = 0u64;
                 for (wave_idx, target_ms) in BDAY_SPRAY_WAVES_MS.into_iter().enumerate() {
@@ -3158,7 +3536,15 @@ impl HostUdpMux {
                     );
                     for &p in &spray_ports[start..end] {
                         let dst = SocketAddr::new(std::net::IpAddr::V4(v4), p);
-                        let _ = spray_sock.send_to(&pkt, dst).await;
+                        let _ = send_wildcard_v4_datagram(
+                            &spray_sock,
+                            is_wc,
+                            &pinned_spray,
+                            dst,
+                            &pkt,
+                            None,
+                        )
+                        .await;
                     }
                 }
             });
@@ -3185,7 +3571,7 @@ impl HostUdpMux {
             let bday_sock_count =
                 cap_birthday_role1_sockets_for_nofile(BDAY_SOCK_COUNT, current_process_soft_nofile());
             let Some(flight_guard) = (bday_sock_count > 0)
-                .then(try_claim_host_birthday_flight)
+                .then(|| try_claim_host_birthday_flight(wan_v4_targets[0].ip()))
                 .flatten()
             else {
                 return;
@@ -3311,15 +3697,22 @@ impl HostUdpMux {
                     };
                     match recv {
                         Ok((n, src)) => {
-                            if !registered_peers.contains(&src)
+                            let pkt = &mut buf[..n];
+                            let is_krp_udp_magic = pkt.len() >= 16 && pkt[0..2] == KRP_UDP_MAGIC;
+                            if is_krp_udp_magic
+                                && !registered_peers.contains(&src)
+                                && registered_peers.len() < 8
+                                && crate::udp_stream::should_update_stream_peer_addr(
+                                    initial_src,
+                                    src,
+                                    true,
+                                )
                                 && let Some(mux_live) = weak_mux.as_ref().and_then(|w| w.upgrade())
                             {
                                 mux_live.register_birthday_peer_socket(src, Arc::clone(&win_sock));
                                 registered_peers.push(src);
                             }
-                            let pkt = &mut buf[..n];
-                            if pkt.len() >= 16
-                                && pkt[0..2] == KRP_UDP_MAGIC
+                            if is_krp_udp_magic
                                 && crate::udp_stream::is_udp_stream_packet_kind(pkt[2])
                             {
                                 acceptor.handle_datagram_with_options(pkt, src, &win_sock, false);
@@ -3462,7 +3855,7 @@ impl HostUdpMux {
             socket_v6: None,
             actual_udp_sndbuf,
             is_wildcard_listener: false,
-            pinned_v4_if: Arc::new(Mutex::new(None)),
+            pinned_v4_if: Arc::new(Mutex::new(0)),
             pinned_v6_if: Arc::new(Mutex::new(None)),
             local_port,
             relay_info: Some((relay_sid, relay_port)),
@@ -3476,6 +3869,7 @@ impl HostUdpMux {
             outbound_handshake_ips: Mutex::new(HashMap::new()),
             birthday_peer_sockets: Mutex::new(HashMap::new()),
             punch_echo_registry: Arc::new(Mutex::new(PunchEchoRegistry::default())),
+            pinhole_burst_cooldown: Mutex::new(HashMap::new()),
             cached_wan_udp: Mutex::new(None),
             cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
@@ -3595,9 +3989,21 @@ impl HostUdpMux {
     }
 
     pub async fn send_raw_to(&self, dst: SocketAddr, pkt: &[u8]) -> std::io::Result<usize> {
-        let sock = self.socket_for_peer(dst);
-        self.prepare_outbound_route(dst);
-        sock.send_to(pkt, dst).await
+        if dst.is_ipv4() {
+            send_wildcard_v4_datagram(
+                &self.socket,
+                self.is_wildcard_listener,
+                &self.pinned_v4_if,
+                dst,
+                pkt,
+                None,
+            )
+            .await
+        } else {
+            let sock = self.socket_for_peer(dst);
+            self.prepare_outbound_route(dst);
+            sock.send_to(pkt, dst).await
+        }
     }
 
     fn spawn_rx_loop_on_socket(mux: &Arc<Self>, rx_sock: Arc<UdpSocket>) {
@@ -3672,7 +4078,6 @@ impl HostUdpMux {
                                         reg.allow_echo(peer, tok, Instant::now())
                                     });
                                 if should_echo {
-                                    mux_rx.prepare_outbound_route(peer);
                                     let mut echo =
                                         crate::udp_stream::build_hole_punch_probe_with_token(
                                             rand::random(),
@@ -3680,7 +4085,19 @@ impl HostUdpMux {
                                         );
                                     // Mark echoed probe as H2C so two hosts never echo-ping-pong.
                                     echo[3] = 1;
-                                    let _ = rx_sock.try_send_to(&echo, peer);
+                                    if peer.is_ipv4() {
+                                        let _ = try_send_wildcard_v4_datagram(
+                                            &rx_sock,
+                                            mux_rx.is_wildcard_listener,
+                                            &mux_rx.pinned_v4_if,
+                                            peer,
+                                            &echo,
+                                            None,
+                                        );
+                                    } else {
+                                        mux_rx.prepare_outbound_route(peer);
+                                        let _ = rx_sock.try_send_to(&echo, peer);
+                                    }
                                 }
                             }
                         }
@@ -3791,11 +4208,23 @@ impl HostUdpMux {
                     .cipher
                     .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
                 {
-                    if use_route_hook {
-                        self.prepare_outbound_route(peer);
-                    }
-                    if rx_sock.try_send_to(&ack, peer).is_err() {
-                        let _ = rx_sock.send_to(&ack, peer).await;
+                    if use_route_hook && peer.is_ipv4() {
+                        let _ = send_wildcard_v4_datagram(
+                            rx_sock,
+                            self.is_wildcard_listener,
+                            &self.pinned_v4_if,
+                            peer,
+                            &ack,
+                            slot.preferred_v4_ifindex(),
+                        )
+                        .await;
+                    } else {
+                        if use_route_hook {
+                            self.prepare_outbound_route(peer);
+                        }
+                        if rx_sock.try_send_to(&ack, peer).is_err() {
+                            let _ = rx_sock.send_to(&ack, peer).await;
+                        }
                     }
                 }
             }
@@ -3825,12 +4254,27 @@ impl HostUdpMux {
                                 }
                         }
                     }
-                    if use_route_hook && !rtx_pkts.is_empty() {
-                        self.prepare_outbound_route(peer);
-                    }
-                    for dgram in rtx_pkts {
-                        if rx_sock.try_send_to(&dgram, peer).is_err() {
-                            let _ = rx_sock.send_to(&dgram, peer).await;
+                    let pref_v4_if = slot.preferred_v4_ifindex();
+                    if use_route_hook && peer.is_ipv4() {
+                        for dgram in rtx_pkts {
+                            let _ = send_wildcard_v4_datagram(
+                                rx_sock,
+                                self.is_wildcard_listener,
+                                &self.pinned_v4_if,
+                                peer,
+                                &dgram,
+                                pref_v4_if,
+                            )
+                            .await;
+                        }
+                    } else {
+                        if use_route_hook && !rtx_pkts.is_empty() {
+                            self.prepare_outbound_route(peer);
+                        }
+                        for dgram in rtx_pkts {
+                            if rx_sock.try_send_to(&dgram, peer).is_err() {
+                                let _ = rx_sock.send_to(&dgram, peer).await;
+                            }
                         }
                     }
                 }
@@ -3868,6 +4312,7 @@ impl HostUdpMux {
             rtx_cache: Mutex::new(UdpRtxSentCache::new(now)),
             target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
             srtt_ms: std::sync::atomic::AtomicU32::new(0),
+            preferred_v4_ifindex: std::sync::atomic::AtomicU32::new(0),
             peer_max_video_frags: std::sync::atomic::AtomicU16::new(LEGACY_MAX_VIDEO_FRAGS_PER_FRAME),
             warned_frag_cap: std::sync::atomic::AtomicBool::new(false),
         });
@@ -4892,13 +5337,13 @@ mod tests {
             compute_udp_pacing_params_for_sndbuf(false, 2, 24_000_000, 200, 220 * 1024, 212_992);
         assert!(budget_wan_sndbuf >= Duration::from_millis(25));
 
-        // 12 Mbps WAN/Tailscale stream must pace near 1.25x target (15 Mbps -> ~3.2ms per 6-dgram burst)
+        // 12 Mbps WAN/Tailscale stream paces near 1.08x target (12.96 Mbps -> ~3.73ms per 6-dgram burst)
         // instead of clamping at 900us and blasting at >140 Mbps.
         let (pace_wan_12m, budget_wan_12m) =
             compute_udp_pacing_params_for_sndbuf(false, 35, 12_000_000, 260, 260 * 1024, 212_992);
         assert!(
-            (2_800..=3_600).contains(&pace_wan_12m),
-            "expected ~3225us pacing interval for 12 Mbps WAN stream, got {pace_wan_12m}us"
+            (3_400..=4_100).contains(&pace_wan_12m),
+            "expected ~3733us pacing interval for 12 Mbps WAN stream, got {pace_wan_12m}us"
         );
         assert!(
             budget_wan_12m >= Duration::from_millis(45)
@@ -5129,21 +5574,178 @@ mod tests {
     fn wan_udp_cache_ttl_exceeds_keepalive_and_invalidates_on_nic_change() {
         let non_empty = vec!["udp://203.0.113.10:45678".to_owned()];
         let forced_ttl = wan_udp_cache_ttl(&non_empty, true, 111, 111).unwrap();
-        assert_eq!(forced_ttl, Duration::from_secs(24));
-        assert!(
-            forced_ttl > HOST_WAN_UDP_KEEPALIVE_INTERVAL,
-            "forced WAN UDP cache TTL ({forced_ttl:?}) must exceed keepalive interval ({HOST_WAN_UDP_KEEPALIVE_INTERVAL:?})"
-        );
-        assert_eq!(
-            wan_udp_cache_ttl(&non_empty, false, 111, 111),
-            Some(Duration::from_secs(24))
-        );
+        assert_eq!(forced_ttl, Duration::from_millis(1_500));
         assert_eq!(
             wan_udp_cache_ttl(&[], true, 111, 111),
+            Some(Duration::from_millis(1_500))
+        );
+        let normal_ttl = wan_udp_cache_ttl(&non_empty, false, 111, 111).unwrap();
+        assert_eq!(normal_ttl, Duration::from_secs(24));
+        assert!(
+            normal_ttl > HOST_WAN_UDP_KEEPALIVE_INTERVAL,
+            "normal WAN UDP cache TTL ({normal_ttl:?}) must exceed keepalive interval ({HOST_WAN_UDP_KEEPALIVE_INTERVAL:?})"
+        );
+        assert_eq!(
+            wan_udp_cache_ttl(&[], false, 111, 111),
             Some(Duration::from_secs(5))
         );
         assert_eq!(wan_udp_cache_ttl(&non_empty, true, 111, 222), None);
         assert_eq!(wan_udp_cache_ttl(&non_empty, false, 111, 222), None);
+    }
+
+    #[test]
+    fn host_birthday_slot_enforces_per_ip_cooldown_concurrency_and_map_cap() {
+        let mut map = HashMap::new();
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let ip_a: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        let ip_b: std::net::IpAddr = "198.51.100.2".parse().unwrap();
+        let ip_c: std::net::IpAddr = "198.51.100.3".parse().unwrap();
+
+        // First IP acquires slot 1.
+        assert!(try_acquire_host_birthday_slot(ip_a, t0, &mut map, &active));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        // Same IP blocked within 2.5s cooldown.
+        assert!(!try_acquire_host_birthday_slot(
+            ip_a,
+            t0 + Duration::from_millis(2_499),
+            &mut map,
+            &active
+        ));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        // Different IP allowed simultaneously (slot 2).
+        assert!(try_acquire_host_birthday_slot(ip_b, t0, &mut map, &active));
+        assert_eq!(active.load(Ordering::Acquire), 2);
+
+        // Third concurrent IP rejected by max concurrency cap of 2 without stamping cooldown.
+        assert!(!try_acquire_host_birthday_slot(ip_c, t0, &mut map, &active));
+        assert!(!map.contains_key(&ip_c));
+
+        // Releasing one slot allows ip_c immediately.
+        active.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_acquire_host_birthday_slot(ip_c, t0, &mut map, &active));
+        assert_eq!(active.load(Ordering::Acquire), 2);
+
+        // After 2.5s cooldown and releasing a slot, ip_a can re-acquire.
+        active.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_acquire_host_birthday_slot(
+            ip_a,
+            t0 + Duration::from_millis(2_500),
+            &mut map,
+            &active
+        ));
+
+        // Map stays bounded at <= 64 entries under many distinct IPs.
+        let mut bounded_map = HashMap::new();
+        let bounded_active = std::sync::atomic::AtomicUsize::new(0);
+        for i in 0..80u8 {
+            let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, i + 1));
+            bounded_active.store(0, Ordering::Release);
+            assert!(try_acquire_host_birthday_slot(
+                ip,
+                t0 + Duration::from_millis(u64::from(i) * 10),
+                &mut bounded_map,
+                &bounded_active
+            ));
+            assert!(bounded_map.len() <= HOST_BIRTHDAY_MAP_CAP);
+        }
+        assert_eq!(bounded_map.len(), HOST_BIRTHDAY_MAP_CAP);
+        let oldest_evicted: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let newest_kept: std::net::IpAddr = "203.0.113.80".parse().unwrap();
+        assert!(!bounded_map.contains_key(&oldest_evicted));
+        assert!(bounded_map.contains_key(&newest_kept));
+    }
+
+    #[test]
+    fn loss_gated_adaptive_fec_zero_overhead_on_delta_and_light_on_large_idr() {
+        let delta_len = MAX_UDP_VIDEO_CHUNK * 10;
+        let large_idr_len = MAX_UDP_VIDEO_CHUNK * 28;
+        let just_below_idr_len = MAX_UDP_VIDEO_CHUNK * 28 - 1;
+
+        // Zero measured loss (fec_group_size == 0) on WAN: 0% for deltas, 10 for >= 28-chunk IDR.
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, delta_len, 0),
+            0
+        );
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, just_below_idr_len, 0),
+            0
+        );
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, large_idr_len, 0),
+            10
+        );
+
+        // Clean low-RTT LAN stays untouched at 0.
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, true, large_idr_len, 0),
+            0
+        );
+
+        // Measured loss path (fec_group_size >= 2) unchanged.
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, delta_len, 8),
+            8
+        );
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, large_idr_len, 8),
+            4
+        );
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, large_idr_len, 3),
+            3
+        );
+        assert_eq!(
+            compute_effective_fec_group_size(true, true, false, large_idr_len, 4),
+            8
+        );
+        assert_eq!(
+            compute_effective_fec_group_size(true, true, false, large_idr_len, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn wan_pacing_uses_108x_up_to_16mbps_and_125x_above() {
+        let burst_bits = 6u64 * (UDP_PROBE_WIRE_LEN as u64) * 8;
+        let (pace_10m, _) = compute_udp_pacing_params_for_sndbuf_with_loss(
+            false,
+            30,
+            10_000_000,
+            120,
+            120 * UDP_PROBE_WIRE_LEN,
+            212_992,
+            false,
+        );
+        let expected_10m = ((burst_bits * 1_000_000) / 10_800_000).clamp(200, 8_000);
+        assert_eq!(pace_10m, expected_10m);
+
+        let (pace_16m, _) = compute_udp_pacing_params_for_sndbuf_with_loss(
+            false,
+            30,
+            16_000_000,
+            120,
+            120 * UDP_PROBE_WIRE_LEN,
+            212_992,
+            false,
+        );
+        let expected_16m = ((burst_bits * 1_000_000) / 17_280_000).clamp(200, 8_000);
+        assert_eq!(pace_16m, expected_16m);
+
+        let (pace_20m, _) = compute_udp_pacing_params_for_sndbuf_with_loss(
+            false,
+            30,
+            20_000_000,
+            120,
+            120 * UDP_PROBE_WIRE_LEN,
+            212_992,
+            false,
+        );
+        let expected_20m = ((burst_bits * 1_000_000) / 25_000_000).clamp(200, 8_000);
+        assert_eq!(pace_20m, expected_20m);
+        assert!(pace_16m > pace_20m);
     }
 
     #[test]
@@ -5332,5 +5934,110 @@ mod tests {
             select_wildcard_v4_bind_ifindex_with(true, false, || Some(99), || None),
             None
         );
+        // Session TCP local-IP affinity (`preferred_ifindex = Some(en1 = 15)`) strictly overrides
+        // primary NIC `en0 = 4` BOTH with and without TUN active so dual-NIC same-subnet replies
+        // exit with the exact source IPv4 expected by the controller's `connect()`ed UDP socket.
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_for_session_with(
+                false,
+                false,
+                Some(15),
+                || Some(4),
+                || Some(4),
+            ),
+            Some(15)
+        );
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_for_session_with(
+                true,
+                false,
+                Some(15),
+                || Some(4),
+                || Some(4),
+            ),
+            Some(15)
+        );
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_for_session_with(
+                false,
+                false,
+                None,
+                || Some(4),
+                || Some(4),
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tcp_udp_pinhole_burst_filters_invalid_targets_and_sends_h2c_probe() {
+        assert!(!is_valid_pinhole_burst_target("127.0.0.1:80".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("127.0.0.1:1023".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("0.0.0.0:5000".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("224.0.0.1:5000".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("255.255.255.255:5000".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("[::]:5000".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("[ff02::1]:5000".parse().unwrap()));
+        assert!(!is_valid_pinhole_burst_target("[fe80::1]:5000".parse().unwrap()));
+        assert!(is_valid_pinhole_burst_target("127.0.0.1:1024".parse().unwrap()));
+
+        let mux = HostUdpMux::bind_matching("127.0.0.1".parse().unwrap(), 0)
+            .expect("bind loopback HostUdpMux");
+        let rx = UdpSocket::bind("127.0.0.1:0").await.expect("bind rx");
+        let rx_addr = rx.local_addr().unwrap();
+
+        // Low port must be rejected without setting the per-IP cooldown.
+        mux.send_post_tcp_udp_pinhole_burst("127.0.0.1:53".parse().unwrap());
+        mux.send_post_tcp_udp_pinhole_burst(rx_addr);
+
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_millis(500), rx.recv_from(&mut buf))
+            .await
+            .expect("expected first pinhole probe")
+            .expect("recv_from failed");
+        assert_eq!(n, crate::udp_stream::HOLE_PUNCH_WIRE_LEN);
+        assert_eq!(&buf[0..2], &KRP_UDP_MAGIC);
+        assert_eq!(buf[2], crate::udp_stream::UDP_PKT_HOLE_PUNCH);
+        assert_eq!(buf[3], 1, "post-TCP pinhole probe must set H2C flag");
+        assert_eq!(
+            crate::udp_stream::parse_hole_punch_probe_token(&buf[..n]),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tcp_udp_pinhole_and_session_preferred_v4_ifindex_preserve_reply_affinity() {
+        // Loopback destination must never pin a physical interface index even if preferred_ifindex is set.
+        assert_eq!(
+            compute_desired_wildcard_v4_ifindex(std::net::Ipv4Addr::LOCALHOST, Some(15)),
+            0
+        );
+        let mux = HostUdpMux::bind_matching("0.0.0.0".parse().unwrap(), 0)
+            .expect("bind wildcard HostUdpMux");
+        let (key, _, _) = generate_udp_session_key();
+        let (handle, _urx) = mux.register_session(&key).expect("register_session");
+        assert_eq!(handle.preferred_v4_ifindex(), None);
+        handle.set_preferred_v4_ifindex(Some(15));
+        assert_eq!(handle.preferred_v4_ifindex(), Some(15));
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let client_addr = client_sock.local_addr().unwrap();
+        handle.preconfirm_peer(client_addr);
+        assert!(handle.try_send_audio_frame(b"opus-test-frame").await);
+
+        let mut rx_buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_millis(500),
+            client_sock.recv_from(&mut rx_buf),
+        )
+        .await
+        .expect("expected audio datagram")
+        .expect("recv_from");
+        let rx_cipher = KrpUdpCipher::new(&key).unwrap();
+        let (kind, plain) = rx_cipher
+            .open_datagram(DIR_HOST_TO_CLIENT, &rx_buf[..n])
+            .expect("decrypt audio datagram");
+        assert_eq!(kind, UDP_PKT_AUDIO_FRAME);
+        assert_eq!(plain, b"opus-test-frame");
     }
 }

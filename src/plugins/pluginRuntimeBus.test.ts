@@ -20,6 +20,8 @@ import {
   canDeliverPluginNotification,
   closePluginBinaryStream,
   collectHostDesignTokens,
+  compressPluginBinary,
+  decompressPluginBinary,
   detectMultiTouchSwipe,
   dispatchPluginSlotAction,
   getActivePluginThemeKey,
@@ -364,5 +366,47 @@ describe("pluginRuntimeBus (ABI v1.2)", () => {
     assert.equal(light.theme, "light");
     assert.equal(light.tokens["--kuku-bg"], "#f8fafc");
     assert.equal(light.tokens["--kuku-fg"], "#0f172a");
+  });
+
+  it("reverts owned policy overrides, themes, and notification windows on revoke", () => {
+    const owner = "dev.acme.owner";
+    registerPluginTheme(owner, { id: "t1", name: "T1", tokens: { "--primary": "#111" } });
+    assert.equal(applyPluginTheme(owner, "t1"), true);
+    setPluginInputPolicy({ enableLeftClick: false }, undefined, owner);
+    setPluginHudPolicy({ showImeHint: false }, owner);
+    setPluginHudDockLayout({ edge: "left", order: ["kb"] }, owner);
+    setPluginNetworkPolicy({ route_mode: "relay_only" }, owner);
+    setPluginMediaQosPolicy({ profile: "data_saver", target_fps: 30 }, owner);
+    const t0 = 1_800_000_000_000;
+    assert.equal(canDeliverPluginNotification(owner, t0), true);
+    assert.equal(canDeliverPluginNotification(owner, t0 + 1), true);
+    assert.equal(canDeliverPluginNotification(owner, t0 + 2), true);
+    assert.equal(canDeliverPluginNotification(owner, t0 + 3), false);
+
+    revokePluginRuntimeResources(owner);
+    assert.equal(applyPluginTheme(owner, "t1"), false);
+    assert.equal(getPluginInputPolicy().enableLeftClick, true);
+    assert.equal(getPluginHudPolicy().showImeHint, true);
+    assert.equal(getPluginHudDockLayout().edge, "right");
+    assert.equal(getPluginNetworkPolicy().route_mode, "auto");
+    assert.equal(getPluginMediaQosPolicy().profile, "auto");
+    assert.equal(canDeliverPluginNotification(owner, t0 + 4), true);
+  });
+
+  it("supports Uint8Array binary streams and real gzip compression roundtrip", async () => {
+    const pid = "dev.acme.bin";
+    const s = openPluginBinaryStream(pid, "raw", "gzip");
+    const raw = new TextEncoder().encode("kuku-binary-stream-".repeat(20));
+    const wr = writePluginBinaryStream(pid, s.streamId, raw);
+    assert.equal(wr.ok, true);
+    assert.equal(wr.bytes, raw.byteLength);
+    if (typeof CompressionStream !== "undefined" && typeof DecompressionStream !== "undefined") {
+      const gz = await compressPluginBinary(raw, "gzip");
+      assert.ok(gz.byteLength < raw.byteLength);
+      const back = await decompressPluginBinary(gz, "gzip");
+      assert.deepEqual(back, raw);
+    }
+    closePluginBinaryStream(pid, s.streamId);
+    revokePluginRuntimeResources(pid);
   });
 });

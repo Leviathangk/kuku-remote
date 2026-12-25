@@ -278,6 +278,26 @@ impl KrpE2eeHalfCipher {
         Ok(out)
     }
 
+    /// Zero-copy in-place opener strictly requiring full AEAD (`0x7F` magic).
+    /// Rejects `0x7D` (`Weak`), `0x7C` (`None`), and malformed frames with zero heap allocations
+    /// and without mutating `frame` or advancing `self.seq`.
+    pub fn open_full_in_place<'a>(
+        &mut self,
+        frame: &'a mut [u8],
+    ) -> Result<(u8, &'a [u8]), String> {
+        let Some(&magic) = frame.first() else {
+            return Err("empty KRP frame".into());
+        };
+        if magic != E2EE_SEALED_FRAME_MAGIC {
+            return Err("SECURITY_VIOLATION: expected 0x7F full AEAD frame".into());
+        }
+        let (inner_opcode, plain, is_full_aead) = self.open_in_place_with_auth_tier(frame)?;
+        if !is_full_aead {
+            return Err("SECURITY_VIOLATION: expected 0x7F full AEAD frame".into());
+        }
+        Ok((inner_opcode, plain))
+    }
+
     /// Zero-copy in-place frame opener: verifies sequence monotonicity, inner opcode allowlist,
     /// and allowed direct cipher tier, decrypting `frame` in place and returning
     /// `(inner_opcode, plaintext_slice, is_full_aead)`.
@@ -2436,5 +2456,35 @@ mod tests {
         assert_eq!(op, E2EE_INNER_BINARY);
         assert!(is_full);
         assert_eq!(plain, mic_frame);
+    }
+
+    #[test]
+    fn open_full_in_place_accepts_0x7f_and_rejects_weak_or_clear() {
+        let (c_hs, c_init) = E2eeClientHandshake::start().unwrap();
+        let (h_reply, mut h_rx, _, _) = accept_client_e2ee_init(&c_init).unwrap();
+        let (mut c_tx, _, _) = c_hs.finish(&h_reply).unwrap();
+
+        let mut payload = vec![kuku_proto::OP_VIDEO_FRAME; 512];
+        payload[1..5].copy_from_slice(&[1, 2, 3, 4]);
+
+        // Weak (0x7D) and Clear (0x7C) must be rejected without advancing seq.
+        c_tx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        h_rx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        let mut weak_wire = c_tx.seal_bulk(E2EE_INNER_BINARY, &payload).unwrap();
+        assert_eq!(weak_wire[0], KRP_WEAK_FRAME_MAGIC);
+        let seq_before = h_rx.seq;
+        assert!(h_rx.open_full_in_place(&mut weak_wire).is_err());
+        assert_eq!(h_rx.seq, seq_before);
+
+        // Fresh pair for 0x7F in-place verification.
+        let (c_hs2, c_init2) = E2eeClientHandshake::start().unwrap();
+        let (h_reply2, mut h_rx2, _, _) = accept_client_e2ee_init(&c_init2).unwrap();
+        let (mut c_tx2, _, _) = c_hs2.finish(&h_reply2).unwrap();
+        let mut full_wire = c_tx2.seal(E2EE_INNER_BINARY, &payload).unwrap();
+        let (op, plain) = h_rx2.open_full_in_place(&mut full_wire).unwrap();
+        assert_eq!(op, E2EE_INNER_BINARY);
+        assert_eq!(plain, payload.as_slice());
     }
 }

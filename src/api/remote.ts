@@ -302,11 +302,21 @@ let cachedWebRuntimePromise: Promise<
   typeof import("../web-runtime/webControllerRuntime")
 > | null = null;
 
+import {
+  getHotUiBootDescriptor,
+  reportHotUiBootFailure,
+} from "./hotUiBoot";
+
+declare const __KUKU_WEB_CONTROLLER__: boolean | undefined;
+
 function loadWebRuntime() {
-  if (!cachedWebRuntimePromise) {
-    cachedWebRuntimePromise = import("../web-runtime/webControllerRuntime");
+  if (typeof __KUKU_WEB_CONTROLLER__ !== "undefined" && __KUKU_WEB_CONTROLLER__) {
+    if (!cachedWebRuntimePromise) {
+      cachedWebRuntimePromise = import("../web-runtime/webControllerRuntime");
+    }
+    return cachedWebRuntimePromise;
   }
-  return cachedWebRuntimePromise;
+  return Promise.reject(new Error("web-runtime disabled in native build"));
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -568,6 +578,7 @@ export const remoteApi = {
     clearPendingHover(ws);
     if (liveFrameSockets.get(hostId) === ws) {
       liveFrameSockets.delete(hostId);
+      lastFallbackAckAt.delete(hostId);
     }
   },
 
@@ -4332,16 +4343,36 @@ export const remoteApi = {
   },
 
   async openExternalUrl(url: string): Promise<void> {
+    const trimmed = typeof url === "string" ? url.trim() : "";
+    let safeUrl: string;
     try {
-      await invoke<void>("open_external_url", { url });
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        return;
+      }
+      safeUrl = parsed.toString();
     } catch {
-      if (typeof window !== "undefined") {
-        window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    try {
+      await invoke<void>("open_external_url", { url: safeUrl });
+    } catch (err) {
+      const msg = String(err ?? "").toLowerCase();
+      const rejectedAsUnsafe =
+        msg.includes("http/https") ||
+        msg.includes("scheme") ||
+        msg.includes("invalid url") ||
+        msg.includes("unsafe");
+      if (rejectedAsUnsafe) {
+        return;
+      }
+      if (!hasNativeRuntime() && typeof window !== "undefined") {
+        window.open(safeUrl, "_blank", "noopener,noreferrer");
       }
       return;
     }
     if (typeof window !== "undefined" && isIosClient()) {
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(safeUrl, "_blank", "noopener,noreferrer");
     }
   },
 
@@ -5263,31 +5294,117 @@ export async function pasteTextSafe(): Promise<string> {
   }
 }
 
-export function getHotUiBootDescriptor(): Promise<import("../types/remote").HotUiBootDescriptor> {
-  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
-    return Promise.resolve({ active: false } as unknown as import("../types/remote").HotUiBootDescriptor);
-  }
-  return invoke<import("../types/remote").HotUiBootDescriptor>("get_hot_ui_boot_descriptor");
-}
+export { getHotUiBootDescriptor, reportHotUiBootFailure };
 
 export function confirmHotUiHealthy(version: string): Promise<void> {
   return invoke<void>("confirm_hot_ui_healthy", { version });
-}
-
-export function reportHotUiBootFailure(version: string, reason: string): Promise<void> {
-  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
-    return Promise.resolve();
-  }
-  return invoke<void>("report_hot_ui_boot_failure", { version, reason });
 }
 
 export function confirmAppBootHealthy(): Promise<void> {
   return invoke<void>("confirm_app_boot_healthy");
 }
 
-export function getOtaRollbackStatus(): Promise<import("../types/remote").OtaRollbackStatusView> {
+export interface PublicReleaseHistoryMirror {
+  id: string;
+  label: string;
+  region: string;
+  url: string;
+  primary: boolean;
+}
+
+export interface PublicReleaseHistoryItem {
+  id: string;
+  product: string;
+  platform: string;
+  channel: string;
+  version: string;
+  file_name: string;
+  sha256: string;
+  file_size_bytes: number;
+  apk_package_name?: string | null;
+  mirrors: PublicReleaseHistoryMirror[];
+  is_latest: boolean;
+  published_at_ms: number;
+  store_compliance_verified?: boolean;
+}
+
+export async function fetchPublicReleaseHistory(params?: {
+  product?: string;
+  platform?: string;
+  channel?: string;
+  limit?: number;
+}): Promise<PublicReleaseHistoryItem[]> {
   if (!CLOUD_COMPILED_IN) {
-    return Promise.resolve({ available: false } as unknown as import("../types/remote").OtaRollbackStatusView);
+    return [];
+  }
+  const candidates: string[] = [];
+  const pushCandidate = (raw?: string | null) => {
+    const clean = (raw ?? "").trim().replace(/\/+$/, "");
+    if (!clean) return;
+    if (!candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+  try {
+    if (hasNativeRuntime()) {
+      const acct = await remoteApi.getAccountSession();
+      pushCandidate(acct?.cloud_url);
+    } else {
+      const { loadWebAuthSession, DEFAULT_CONTROL_REMOTE_URL } = await import(
+        "../web-runtime/webLocalStorage"
+      );
+      pushCandidate(loadWebAuthSession()?.cloud_base_url);
+      pushCandidate(DEFAULT_CONTROL_REMOTE_URL);
+    }
+  } catch {
+    // ignore session lookup failure and fall back to default official origins
+  }
+  pushCandidate("https://control-remote.kukuvm.com");
+  pushCandidate("https://api.kukuvm.com");
+
+  const qs = new URLSearchParams();
+  qs.set("product", params?.product?.trim() || "kuku-remote");
+  if (params?.platform?.trim()) {
+    qs.set("platform", params.platform.trim());
+  }
+  if (params?.channel?.trim()) {
+    qs.set("channel", params.channel.trim());
+  }
+  if (typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
+    qs.set("limit", String(Math.floor(params.limit)));
+  }
+  const query = qs.toString();
+
+  for (const base of candidates) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+    try {
+      const resp = await fetch(`${base}/v1/releases/history?${query}`, {
+        signal: ctrl?.signal,
+      });
+      if (!resp.ok) continue;
+      const json = (await resp.json()) as
+        | PublicReleaseHistoryItem[]
+        | { items?: PublicReleaseHistoryItem[] };
+      if (Array.isArray(json)) return json;
+      if (json && Array.isArray(json.items)) return json.items;
+    } catch {
+      // try next official cloud origin
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+  return [];
+}
+
+export function getOtaRollbackStatus(): Promise<import("../types/remote").OtaRollbackStatusView> {
+  if (!CLOUD_COMPILED_IN || !hasNativeRuntime()) {
+    return Promise.resolve({
+      canRollback: false,
+      allowRollback: true,
+      suppressedVersions: [],
+      hasPendingFeedback: false,
+    });
   }
   return invoke<import("../types/remote").OtaRollbackStatusView>("get_ota_rollback_status");
 }
@@ -5497,6 +5614,9 @@ export async function syncNativePluginRevocationsJson(
   crlJson: string,
   killSwitchPubkeyHex: string
 ): Promise<string[]> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return [];
+  }
   return invoke<string[]>("sync_plugin_revocations_json", {
     crlJson,
     killSwitchPubkeyHex,

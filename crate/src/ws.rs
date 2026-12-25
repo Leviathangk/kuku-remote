@@ -917,7 +917,7 @@ pub fn is_public_unicast_ipv4(v4: std::net::Ipv4Addr) -> bool {
         && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
 }
 
-pub(crate) fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
+pub fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -1061,10 +1061,26 @@ pub(crate) async fn resolve_real_ipv4_via_physical_dns(
 #[allow(clippy::type_complexity)]
 static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
 
-const TUN_WS_PREFER_OS_ROUTE_TTL: Duration = Duration::from_secs(60);
-static TUN_WS_PREFER_OS_ROUTE: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+const TUN_WS_PREFER_OS_ROUTE_TTL: Duration = Duration::from_secs(600);
+#[allow(clippy::type_complexity)]
+static TUN_WS_PREFER_OS_ROUTE: OnceLock<
+    RwLock<HashMap<String, (bool, Instant, Option<std::net::Ipv4Addr>)>>,
+> = OnceLock::new();
 
-fn prefers_os_tun_ws_route(host_only: &str) -> bool {
+fn current_tun_ws_egress_v4() -> Option<std::net::Ipv4Addr> {
+    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+        .map(|(ip, _)| ip)
+        .or_else(|| {
+            crate::discovery::collect_all_physical_lan_ifaces_v4()
+                .first()
+                .map(|iface| iface.ip)
+        })
+}
+
+fn prefers_os_tun_ws_route_for_egress(
+    host_only: &str,
+    current_egress: Option<std::net::Ipv4Addr>,
+) -> bool {
     let key = host_only.trim().to_ascii_lowercase();
     if key.is_empty() {
         return false;
@@ -1074,10 +1090,22 @@ fn prefers_os_tun_ws_route(host_only: &str) -> bool {
         .read()
         .ok()
         .and_then(|g| g.get(&key).copied())
-        .is_some_and(|ts| ts.elapsed() < TUN_WS_PREFER_OS_ROUTE_TTL)
+        .is_some_and(|(prefer, ts, recorded_egress)| {
+            prefer
+                && ts.elapsed() < TUN_WS_PREFER_OS_ROUTE_TTL
+                && recorded_egress == current_egress
+        })
 }
 
-fn mark_prefer_os_tun_ws_route(host_only: &str, prefer: bool) {
+fn prefers_os_tun_ws_route(host_only: &str) -> bool {
+    prefers_os_tun_ws_route_for_egress(host_only, current_tun_ws_egress_v4())
+}
+
+fn mark_prefer_os_tun_ws_route_for_egress(
+    host_only: &str,
+    prefer: bool,
+    current_egress: Option<std::net::Ipv4Addr>,
+) {
     let key = host_only.trim().to_ascii_lowercase();
     if key.is_empty() {
         return;
@@ -1088,24 +1116,35 @@ fn mark_prefer_os_tun_ws_route(host_only: &str, prefer: bool) {
     {
         if prefer {
             if g.len() > 128 {
-                g.retain(|_, ts| ts.elapsed() < TUN_WS_PREFER_OS_ROUTE_TTL);
+                g.retain(|_, (pref, ts, eg)| {
+                    *pref && ts.elapsed() < TUN_WS_PREFER_OS_ROUTE_TTL && *eg == current_egress
+                });
             }
-            g.insert(key, Instant::now());
+            g.insert(key, (true, Instant::now(), current_egress));
         } else {
             g.remove(&key);
         }
     }
 }
 
-/// Clears cached DNS resolutions so reconnects after Windows sleep/wake or NIC switches resolve fresh routes.
-pub fn flush_dns_cache() {
-    if let Some(cache) = DNS_CACHE.get()
-        && let Ok(mut g) = cache.write()
+fn mark_prefer_os_tun_ws_route(host_only: &str, prefer: bool) {
+    mark_prefer_os_tun_ws_route_for_egress(host_only, prefer, current_tun_ws_egress_v4());
+}
+
+/// Explicitly clears cached OS/TUN WebSocket route preferences when user proxy settings change.
+pub fn clear_tun_ws_route_preferences() {
+    if let Some(pref) = TUN_WS_PREFER_OS_ROUTE.get()
+        && let Ok(mut g) = pref.write()
     {
         g.clear();
     }
-    if let Some(pref) = TUN_WS_PREFER_OS_ROUTE.get()
-        && let Ok(mut g) = pref.write()
+}
+
+/// Clears cached DNS resolutions so reconnects after Windows sleep/wake or NIC switches resolve fresh routes,
+/// while preserving same-NIC `TUN_WS_PREFER_OS_ROUTE` entries (keyed by physical egress IPv4).
+pub fn flush_dns_cache() {
+    if let Some(cache) = DNS_CACHE.get()
+        && let Ok(mut g) = cache.write()
     {
         g.clear();
     }
@@ -1243,17 +1282,59 @@ pub fn apply_tcp_notsent_lowat(stream: &TcpStream, lowat_bytes: usize) {
     let _ = (stream, lowat_bytes);
 }
 
+/// Best-effort `TCP_MAXSEG = 1350` clamp on Unix for non-LAN Direct WAN IPv6 or SD-WAN overlay
+/// IPv4 TCP streams so PPPoE (1492/1452), IPv6 tunnels, and EasyTier/WireGuard (1380/1420) links
+/// with blackholed ICMP `Packet Too Big` never stall on Frame-0 IDR bursts.
+pub fn apply_wan_tcp_mss_clamp(stream: &TcpStream, peer: SocketAddr) {
+    #[cfg(unix)]
+    {
+        let should_clamp = match peer.ip().to_canonical() {
+            std::net::IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !is_private_lan_ip(&std::net::IpAddr::V6(v6))
+                    && crate::discovery::is_global_unicast_ipv6(v6)
+            }
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && (crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                        || crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some())
+            }
+        };
+        if should_clamp {
+            use std::os::fd::AsRawFd;
+            let mss: libc::c_int = 1350;
+            unsafe {
+                let _ = libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_MAXSEG,
+                    (&raw const mss).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (stream, peer);
+}
+
 pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     configure_low_latency_tcp_for_mode(stream, false);
 }
 
-pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, is_relay: bool) {
+pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, via_relay: bool) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
+    let peer_addr = stream.peer_addr().ok();
+    let is_loopback = peer_addr.is_some_and(|addr| addr.ip().to_canonical().is_loopback());
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let (snd_bytes, rcv_bytes) = if is_relay {
+        let (snd_bytes, rcv_bytes) = if via_relay {
             (512 * 1024, 512 * 1024)
+        } else if cfg!(target_os = "windows") && !is_loopback {
+            // Windows lacks TCP_NOTSENT_LOWAT; tighten non-loopback Direct TCP SO_SNDBUF
+            // to 256 KiB so video cannot queue hundreds of milliseconds ahead of control frames.
+            (256 * 1024, 2 * 1024 * 1024)
         } else {
             // Keep Direct TCP send buffer bounded so Wi-Fi/Windows (where TCP_NOTSENT_LOWAT
             // is unsupported) cannot queue 1s+ of video ahead of control/cursor/ping frames.
@@ -1262,7 +1343,45 @@ pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, is_relay: b
         let _ = sock_ref.set_send_buffer_size(snd_bytes);
         let _ = sock_ref.set_recv_buffer_size(rcv_bytes);
     }
-    apply_tcp_notsent_lowat(stream, if is_relay { 64 * 1024 } else { 128 * 1024 });
+    if !is_loopback || cfg!(any(target_os = "macos", target_os = "ios")) {
+        // Best-effort `TCP_NOTSENT_LOWAT = 128 KiB` (64 KiB on relay) on supported targets.
+        apply_tcp_notsent_lowat(stream, if via_relay { 64 * 1024 } else { 131_072 });
+    }
+    // Fast dead-peer detection (10s) for half-open Wi-Fi / cellular / NAT drops.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let user_timeout_ms: u32 = 10_000;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw const user_timeout_ms).cast::<libc::c_void>(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::fd::AsRawFd;
+        const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+        let drop_secs: libc::c_int = 10;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_RXT_CONNDROPTIME,
+                (&raw const drop_secs).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    if !via_relay
+        && let Some(peer) = peer_addr
+    {
+        apply_wan_tcp_mss_clamp(stream, peer);
+    }
     if !crate::p2p_config::is_relay_dscp_disabled() {
         let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
     }
@@ -1299,7 +1418,14 @@ async fn connect_v4_fallback_virtual_or_os(
     sock_addr: SocketAddr,
     v4: std::net::Ipv4Addr,
 ) -> io::Result<TcpStream> {
-    if let Some(virt_bind) = crate::discovery::find_local_virtual_nic_bind_v4(v4)
+    let allow_if_pin =
+        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+    let virt_bind = if allow_if_pin {
+        crate::discovery::find_local_virtual_nic_bind_v4(v4)
+    } else {
+        None
+    };
+    if let Some(virt_bind) = virt_bind
         && let Some(vs) = build_tuned_v4_socket(Some(virt_bind))
             && let Ok(stream) = vs.connect(sock_addr).await {
                 return Ok(stream);
@@ -1628,19 +1754,22 @@ async fn connect_single_tuned_tcp_addr_with_mode(
 
     let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
         == crate::system_proxy::NetworkProxyMode::Direct;
+    let allow_if_pin =
+        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
-            let (phys_cand, headstart_ms) =
-                if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
-                    (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
-                } else if crate::discovery::should_bypass_tun_for_v4(v4) {
-                    (
-                        crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4),
-                        if is_explicit_direct { 400u64 } else { 250u64 },
-                    )
-                } else {
-                    (None, 120u64)
-                };
+            let (phys_cand, headstart_ms) = if !allow_if_pin {
+                (None, 120u64)
+            } else if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+                (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
+            } else if crate::discovery::should_bypass_tun_for_v4(v4) {
+                (
+                    crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4),
+                    if is_explicit_direct { 400u64 } else { 250u64 },
+                )
+            } else {
+                (None, 120u64)
+            };
             if let Some(phys_bind) = phys_cand {
                 if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
                     let phys_fut = phys_sock.connect(sock_addr);
@@ -1694,8 +1823,6 @@ async fn connect_single_tuned_tcp_addr_with_mode(
             }
         }
         std::net::IpAddr::V6(v6) => {
-            let allow_if_pin =
-                !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
             let phys_v6_cand = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) {
                 crate::discovery::find_primary_physical_egress_v6_if_tun_active()
             } else {
@@ -2128,7 +2255,228 @@ pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::
     Ok((stream, leftover))
 }
 
-type WsUpgrade = (WsStream, Vec<u8>, Option<kuku_proto::RelayTransportCapabilities>);
+pub type WsUpgrade = (WsStream, Vec<u8>, Option<kuku_proto::RelayTransportCapabilities>);
+
+/// Upgrades an already-connected `TcpStream` (e.g. from TCP Simultaneous Open) using the standard
+/// KuKu HTTP/1.1 WebSocket client handshake and low-latency Direct TCP tuning.
+pub async fn client_upgrade_existing_tcp_stream(
+    stream: TcpStream,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<WsUpgrade> {
+    if host_header.bytes().any(|b| b == b'\r' || b == b'\n')
+        || path.bytes().any(|b| b == b'\r' || b == b'\n')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid CRLF in WebSocket upgrade header or path",
+        ));
+    }
+    configure_low_latency_tcp_for_mode(&stream, false);
+    if path.is_empty() {
+        return Box::pin(client_ws_handshake_on_stream(
+            WsStream::Plain(stream),
+            None,
+            host_header,
+            "/",
+            extra_headers,
+            None,
+        ))
+        .await;
+    }
+    if path.starts_with('/') {
+        return Box::pin(client_ws_handshake_on_stream(
+            WsStream::Plain(stream),
+            None,
+            host_header,
+            path,
+            extra_headers,
+            None,
+        ))
+        .await;
+    }
+    let owned_path = format!("/{path}");
+    Box::pin(client_ws_handshake_on_stream(
+        WsStream::Plain(stream),
+        None,
+        host_header,
+        &owned_path,
+        extra_headers,
+        None,
+    ))
+    .await
+}
+
+async fn client_ws_handshake_on_stream(
+    stream: WsStream,
+    tcp_addr_for_cache: Option<&str>,
+    host_hdr: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    meter_target_url: Option<&str>,
+) -> io::Result<WsUpgrade> {
+    let invalidate_cache = || {
+        if let Some(tcp_addr) = tcp_addr_for_cache {
+            invalidate_dns_cache_host(tcp_addr);
+        }
+    };
+    let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
+    let key = base64_encode(&nonce_bytes);
+    let expected_accept = compute_ws_accept_key(&key);
+
+    let ua_ver = kuku_proto::app_display_version();
+    let session_hdrs = crate::session_pop::ws_upgrade_session_headers(path);
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         User-Agent: KuKuRemote/{ua_ver}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {key}\r\n"
+    );
+    for (hk, hv) in session_hdrs {
+        if !hv.bytes().any(|b| b == b'\r' || b == b'\n') {
+            req.push_str(hk);
+            req.push_str(": ");
+            req.push_str(&hv);
+            req.push_str("\r\n");
+        }
+    }
+    for &(hk, hv) in extra_headers {
+        if !hk.is_empty()
+            && !hk.bytes().any(|b| b == b'\r' || b == b'\n' || b == b':')
+            && !hv.bytes().any(|b| b == b'\r' || b == b'\n')
+        {
+            req.push_str(hk);
+            req.push_str(": ");
+            req.push_str(hv);
+            req.push_str("\r\n");
+        }
+    }
+    req.push_str("\r\n");
+
+    let mut reader_guard = RacedSocketGuard::new(
+        BufReader::new(stream),
+        abort_losing_ws_reader as fn(BufReader<WsStream>),
+    );
+    let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
+    if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
+        invalidate_cache();
+        return Err(e);
+    }
+    if let Err(e) = reader.get_mut().flush().await {
+        invalidate_cache();
+        return Err(e);
+    }
+
+    let mut status_line = String::new();
+    let status_n = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_bounded_line(reader, &mut status_line),
+    )
+    .await
+    {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            invalidate_cache();
+            return Err(e);
+        }
+        Err(_) => {
+            invalidate_cache();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WebSocket upgrade response timeout",
+            ));
+        }
+    };
+    if status_n == 0 || !status_line.contains("101") {
+        invalidate_cache();
+        let trimmed_status = status_line.trim();
+        let err_msg = if status_n == 0 || trimmed_status.is_empty() {
+            "WebSocket upgrade rejected (connection closed by host before HTTP response)".to_owned()
+        } else {
+            format!("WebSocket upgrade rejected: {trimmed_status}")
+        };
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, err_msg));
+    }
+
+    let mut got_accept = None;
+    let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
+    let mut saw_header_end = false;
+    for _ in 0..MAX_HTTP_HEADER_LINES {
+        let mut line = String::new();
+        let n = match tokio::time::timeout(
+            Duration::from_secs(10),
+            read_bounded_line(reader, &mut line),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                invalidate_cache();
+                return Err(e);
+            }
+            Err(_) => {
+                invalidate_cache();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WebSocket header timeout",
+                ));
+            }
+        };
+        if n == 0 || line == "\r\n" || line == "\n" {
+            saw_header_end = true;
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k_trim = k.trim();
+            if k_trim.eq_ignore_ascii_case("sec-websocket-accept") {
+                got_accept = Some(v.trim().to_owned());
+            } else if k_trim.eq_ignore_ascii_case("x-kuku-relay-caps") {
+                relay_caps =
+                    serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim()).ok();
+            } else if k_trim.eq_ignore_ascii_case("date") {
+                let _ = kuku_proto::calibrate_server_clock_from_http_date(v.trim());
+            }
+        }
+    }
+    if !saw_header_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket response header count exceeds limit",
+        ));
+    }
+
+    if got_accept.as_deref() != Some(expected_accept.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Sec-WebSocket-Accept mismatch",
+        ));
+    }
+
+    let finished_reader = reader_guard.take();
+    let leftover = finished_reader.buffer().to_vec();
+    let raw = finished_reader.into_inner();
+    let stream = if let Some(trimmed_target) = meter_target_url
+        && let Some((base_sid, role)) = extract_relay_base_session_and_role(trimmed_target)
+        && let Some(meter) = lookup_relay_byte_meter(&base_sid, role)
+    {
+        if !leftover.is_empty() {
+            meter
+                .rx_bytes
+                .fetch_add(leftover.len() as u64, Ordering::Relaxed);
+        }
+        WsStream::Metered {
+            inner: Box::new(raw),
+            guard: RelayByteMeterGuard::new(meter),
+        }
+    } else {
+        raw
+    };
+    Ok((stream, leftover, relay_caps))
+}
 
 /// Performs a WebSocket client upgrade and returns optional `X-KuKu-Relay-Caps` capabilities
 /// advertised by v0.1.9+ Official & Self-Hosted relays in 0 extra RTT!
@@ -2423,6 +2771,7 @@ pub(crate) async fn client_ws_connect_with_route(
                 let dial_and_tls = |mode: WsDialRouteMode, tcp_budget: Duration, tls_budget: Duration| {
                     let tcp_addr_ref = &tcp_addr;
                     let host_hdr_ref = &host_hdr;
+                    let is_relay_ws = force_public_wan_relay || path.starts_with("/v1/relay/");
                     async move {
                         let tcp = fast_tcp_connect_opts_with_mode(
                             tcp_addr_ref,
@@ -2431,6 +2780,9 @@ pub(crate) async fn client_ws_connect_with_route(
                             mode,
                         )
                         .await?;
+                        if is_relay_ws {
+                            configure_low_latency_tcp_for_mode(&tcp, true);
+                        }
                         if use_tls {
                             handshake_tls_ws_stream_with_timeout(tcp, host_hdr_ref, tls_budget)
                                 .await
@@ -2600,152 +2952,16 @@ pub(crate) async fn client_ws_connect_with_route(
             }
         };
 
-        let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
-        let key = base64_encode(&nonce_bytes);
-        let expected_accept = compute_ws_accept_key(&key);
-
-        let ua_ver = kuku_proto::app_display_version();
-        let extra_hdrs = crate::session_pop::ws_upgrade_session_headers(&path);
-        let mut req = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: {host_hdr}\r\n\
-             User-Agent: KuKuRemote/{ua_ver}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: {key}\r\n"
-        );
-        for (hk, hv) in extra_hdrs {
-            if !hv.bytes().any(|b| b == b'\r' || b == b'\n') {
-                req.push_str(hk);
-                req.push_str(": ");
-                req.push_str(&hv);
-                req.push_str("\r\n");
-            }
-        }
-        req.push_str("\r\n");
-
-        let mut reader_guard = RacedSocketGuard::new(
-            BufReader::new(stream),
-            abort_losing_ws_reader as fn(BufReader<WsStream>),
-        );
-        let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
-        if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
-            invalidate_dns_cache_host(&tcp_addr);
-            return Err(e);
-        }
-        if let Err(e) = reader.get_mut().flush().await {
-            invalidate_dns_cache_host(&tcp_addr);
-            return Err(e);
-        }
-
-        let mut status_line = String::new();
-        let status_n = match tokio::time::timeout(
-            Duration::from_secs(10),
-            read_bounded_line(reader, &mut status_line),
+        let upgrade = client_ws_handshake_on_stream(
+            stream,
+            Some(&tcp_addr),
+            &host_hdr,
+            &path,
+            &[],
+            Some(trimmed_target),
         )
-        .await
-        {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                invalidate_dns_cache_host(&tcp_addr);
-                return Err(e);
-            }
-            Err(_) => {
-                invalidate_dns_cache_host(&tcp_addr);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "WebSocket upgrade response timeout",
-                ));
-            }
-        };
-        if status_n == 0 || !status_line.contains("101") {
-            invalidate_dns_cache_host(&tcp_addr);
-            let trimmed_status = status_line.trim();
-            let err_msg = if status_n == 0 || trimmed_status.is_empty() {
-                "WebSocket upgrade rejected (connection closed by host before HTTP response)"
-                    .to_owned()
-            } else {
-                format!("WebSocket upgrade rejected: {trimmed_status}")
-            };
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, err_msg));
-        }
-
-        let mut got_accept = None;
-        let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
-        let mut saw_header_end = false;
-        for _ in 0..MAX_HTTP_HEADER_LINES {
-            let mut line = String::new();
-            let n = match tokio::time::timeout(
-                Duration::from_secs(10),
-                read_bounded_line(reader, &mut line),
-            )
-            .await
-            {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    invalidate_dns_cache_host(&tcp_addr);
-                    return Err(e);
-                }
-                Err(_) => {
-                    invalidate_dns_cache_host(&tcp_addr);
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "WebSocket header timeout",
-                    ));
-                }
-            };
-            if n == 0 || line == "\r\n" || line == "\n" {
-                saw_header_end = true;
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let k_trim = k.trim();
-                if k_trim.eq_ignore_ascii_case("sec-websocket-accept") {
-                    got_accept = Some(v.trim().to_owned());
-                } else if k_trim.eq_ignore_ascii_case("x-kuku-relay-caps") {
-                    relay_caps =
-                        serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim())
-                            .ok();
-                } else if k_trim.eq_ignore_ascii_case("date") {
-                    let _ = kuku_proto::calibrate_server_clock_from_http_date(v.trim());
-                }
-            }
-        }
-        if !saw_header_end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WebSocket response header count exceeds limit",
-            ));
-        }
-
-        if got_accept.as_deref() != Some(expected_accept.as_str()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Sec-WebSocket-Accept mismatch",
-            ));
-        }
-
-        let finished_reader = reader_guard.take();
-        let leftover = finished_reader.buffer().to_vec();
-        let raw = finished_reader.into_inner();
-        let stream = if let Some((base_sid, role)) =
-            extract_relay_base_session_and_role(trimmed_target)
-            && let Some(meter) = lookup_relay_byte_meter(&base_sid, role)
-        {
-            if !leftover.is_empty() {
-                meter
-                    .rx_bytes
-                    .fetch_add(leftover.len() as u64, Ordering::Relaxed);
-            }
-            WsStream::Metered {
-                inner: Box::new(raw),
-                guard: RelayByteMeterGuard::new(meter),
-            }
-        } else {
-            raw
-        };
-        Ok(((stream, leftover, relay_caps), via_proxy))
+        .await?;
+        Ok((upgrade, via_proxy))
     })
     .await
 }
@@ -2791,6 +3007,69 @@ pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
     } else {
         writer.write_all(&header[..hdr_len]).await?;
         writer.write_all(payload).await?;
+    }
+    writer.flush().await
+}
+
+/// Writes a WebSocket frame while masking `payload` **in place** when `mask_client` is true,
+/// avoiding a per-frame heap allocation and payload copy on masked relay client/host lanes.
+pub async fn write_ws_frame_in_place<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &mut [u8],
+    mask_client: bool,
+) -> io::Result<()> {
+    let mut header = [0u8; 14];
+    header[0] = 0x80 | (opcode & 0x0f);
+    let mask_bit = if mask_client { 0x80u8 } else { 0x00u8 };
+    let mut hdr_len = if payload.len() < 126 {
+        header[1] = mask_bit | (payload.len() as u8);
+        2
+    } else if payload.len() <= u16::MAX as usize {
+        header[1] = mask_bit | 126;
+        header[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        4
+    } else {
+        header[1] = mask_bit | 127;
+        header[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        10
+    };
+    if mask_client {
+        let mask: [u8; 4] = rand::random();
+        header[hdr_len..hdr_len + 4].copy_from_slice(&mask);
+        hdr_len += 4;
+        xor_mask_in_place(payload, mask);
+    }
+    let mut s0 = &header[..hdr_len];
+    let mut s1 = &*payload;
+    while !s0.is_empty() || !s1.is_empty() {
+        let mut slices = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
+        let mut count = 0usize;
+        if !s0.is_empty() {
+            slices[count] = io::IoSlice::new(s0);
+            count += 1;
+        }
+        if !s1.is_empty() {
+            slices[count] = io::IoSlice::new(s1);
+            count += 1;
+        }
+        let written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write in-place WebSocket frame",
+            ));
+        }
+        let mut rem = written;
+        if rem > 0 && !s0.is_empty() {
+            let take = rem.min(s0.len());
+            s0 = &s0[take..];
+            rem -= take;
+        }
+        if rem > 0 && !s1.is_empty() {
+            let take = rem.min(s1.len());
+            s1 = &s1[take..];
+        }
     }
     writer.flush().await
 }
@@ -2965,14 +3244,14 @@ pub fn try_pop_ws_frame_stateful(
             return Ok(None);
         }
 
-        let mut payload = vec![0u8; payload_len];
+        let mut payload = Vec::with_capacity(payload_len);
         if masked {
             let mask = [buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]];
             let start = offset + 4;
-            payload.copy_from_slice(&buf[start..start + payload_len]);
+            payload.extend_from_slice(&buf[start..start + payload_len]);
             xor_mask_in_place(&mut payload, mask);
         } else {
-            payload.copy_from_slice(&buf[offset..offset + payload_len]);
+            payload.extend_from_slice(&buf[offset..offset + payload_len]);
         }
         buf.drain(..total);
         if buf.is_empty() && buf.capacity() > 256 * 1024 {
@@ -3641,14 +3920,39 @@ mod tests {
             assert!(g.get(&key).is_none());
         }
 
-        // 3. Route preference memory sets and clears cleanly via flush_dns_cache().
-        mark_prefer_os_tun_ws_route("Api.KuKuVM.com", true);
-        assert!(prefers_os_tun_ws_route("api.kukuvm.com"));
-        mark_prefer_os_tun_ws_route("api.kukuvm.com", false);
-        assert!(!prefers_os_tun_ws_route("api.kukuvm.com"));
-        mark_prefer_os_tun_ws_route("api.kukuvm.com", true);
-        flush_dns_cache();
-        assert!(!prefers_os_tun_ws_route("api.kukuvm.com"));
+        // 3. Route preference memory survives routine `flush_dns_cache()`, auto-misses on
+        // physical egress IPv4 switch, and clears explicitly via `clear_tun_ws_route_preferences()`.
+        {
+            let _guard = TUN_ROUTE_PREF_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mark_prefer_os_tun_ws_route("Api.KuKuVM.com", true);
+            assert!(prefers_os_tun_ws_route("api.kukuvm.com"));
+            mark_prefer_os_tun_ws_route("api.kukuvm.com", false);
+            assert!(!prefers_os_tun_ws_route("api.kukuvm.com"));
+            mark_prefer_os_tun_ws_route("api.kukuvm.com", true);
+            flush_dns_cache();
+            assert!(prefers_os_tun_ws_route("api.kukuvm.com"));
+
+            let nic_a = Some(std::net::Ipv4Addr::new(192, 168, 1, 20));
+            let nic_b = Some(std::net::Ipv4Addr::new(10, 0, 0, 35));
+            mark_prefer_os_tun_ws_route_for_egress("egress-switch.kukuvm.example", true, nic_a);
+            assert!(prefers_os_tun_ws_route_for_egress(
+                "egress-switch.kukuvm.example",
+                nic_a
+            ));
+            assert!(!prefers_os_tun_ws_route_for_egress(
+                "egress-switch.kukuvm.example",
+                nic_b
+            ));
+
+            clear_tun_ws_route_preferences();
+            assert!(!prefers_os_tun_ws_route("api.kukuvm.com"));
+            assert!(!prefers_os_tun_ws_route_for_egress(
+                "egress-switch.kukuvm.example",
+                nic_a
+            ));
+        }
 
         // 4. End-to-end: when TUN is inactive, a poisoned Fake-IP entry for `localhost:<port>`
         // is purged and `client_ws_connect` connects to the real local listener.
@@ -3728,15 +4032,29 @@ mod tests {
         );
     }
 
+    static TUN_ROUTE_PREF_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn flush_dns_cache_clears_local_ipv6_lan_prefixes_cache() {
+        let _guard = TUN_ROUTE_PREF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let lock = LOCAL_IPV6_LAN_PREFIXES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(mut g) = lock.lock() {
             *g = Some((Instant::now(), vec![0x2409_8a34_1122_3344]));
         }
+        mark_prefer_os_tun_ws_route("persist-across-flush.kukuvm.example", true);
         flush_dns_cache();
         let g = lock.lock().unwrap();
         assert!(g.is_none());
+        drop(g);
+        assert!(prefers_os_tun_ws_route(
+            "persist-across-flush.kukuvm.example"
+        ));
+        clear_tun_ws_route_preferences();
+        assert!(!prefers_os_tun_ws_route(
+            "persist-across-flush.kukuvm.example"
+        ));
     }
 
     #[tokio::test]

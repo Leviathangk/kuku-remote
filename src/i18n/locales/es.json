@@ -1311,6 +1311,7 @@
     "winEncoderSavedToast": "Preferencia guardada. Se aplica en el siguiente fotograma.",
     "hybridGfxLabsSectionTitle": "Funciones experimentales (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX volvió al vídeo clásico ({reason})",
+    "degradedP2pSwitchedRelayToast": "Latencia P2P elevada detectada — cambiado automáticamente a retransmisión",
     "telemGfxMode": "Modo GFX",
     "telemSharpCoverage": "Cobertura nítida",
     "telemTilePerf": "Tile BW / Dec.",
@@ -3714,7 +3715,18 @@
     "dismissOnlyBtn": "Entendido",
     "sendFeedbackBtn": "Enviar opinión",
     "submittingBtn": "Enviando…",
-    "feedbackSubmittedToast": "Opinión enviada (Ticket {id})"
+    "feedbackSubmittedToast": "Opinión enviada (Ticket {id})",
+    "historyBtn": "Versiones anteriores",
+    "historyTitle": "Versiones anteriores y reversión manual",
+    "historyDesc": "Las actualizaciones nativas completas no conservan una instantánea local de reversión rápida. Puedes descargar manualmente una versión oficial anterior abajo.",
+    "historyAndroidHint": "Android requiere desinstalar el APK actual antes de instalar una versión anterior. Tu cuenta en la nube y los dispositivos vinculados permanecen seguros, pero los ajustes locales y permisos se restablecerán.",
+    "historySkipTip": "Después de volver a una versión anterior, pulsa \"Omitir esta versión\" en el aviso de actualización para evitar volver a actualizar automáticamente.",
+    "historyPlatformLabel": "Plataforma: {platform}",
+    "historyLoading": "Cargando versiones anteriores…",
+    "historyEmpty": "No se encontraron versiones anteriores ahora mismo. Puedes consultar todas las versiones en GitHub Releases.",
+    "historyCdnBtn": "Descarga CDN",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "Todas las versiones en GitHub"
   },
   "oauthBind": {
     "cardTitle": "Cuentas vinculadas",

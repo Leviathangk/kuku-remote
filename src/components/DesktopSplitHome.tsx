@@ -321,6 +321,56 @@ function formatDurationShort(connectedAtMs: number, nowMs: number): string {
   return `${mm}:${ss}`;
 }
 
+export function findCachedDirectLanOrOverlayAddr(
+  lanAddrs: string[] | undefined
+): string | null {
+  if (!lanAddrs || lanAddrs.length === 0) return null;
+  for (const raw of lanAddrs) {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.startsWith("ws://") ||
+      lower.startsWith("wss://") ||
+      lower.startsWith("relay://") ||
+      lower.startsWith("peer:") ||
+      lower === "relay" ||
+      lower === "cloud-relay" ||
+      lower === "self-hosted-relay" ||
+      lower.includes("/v1/relay") ||
+      lower.includes("/v1/self-relay")
+    ) {
+      continue;
+    }
+    const withoutScheme = lower
+      .replace(/^udp:\/\//, "")
+      .replace(/^tcp:\/\//, "")
+      .replace(/^https?:\/\//, "");
+    const authority = (withoutScheme.split(/[/?]/)[0] ?? "").trim();
+    if (!authority) continue;
+    let host = authority;
+    if (host.startsWith("[")) {
+      const end = host.indexOf("]");
+      if (end > 1) {
+        host = host.slice(1, end);
+      }
+    } else {
+      const lastColon = host.lastIndexOf(":");
+      if (lastColon > 0 && host.indexOf(":") === lastColon) {
+        host = host.slice(0, lastColon);
+      }
+    }
+    if (host.startsWith("::ffff:")) {
+      host = host.slice("::ffff:".length);
+    }
+    if (!host || host.startsWith("198.18.") || host.startsWith("198.19.")) {
+      continue;
+    }
+    return trimmed;
+  }
+  return null;
+}
+
 export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const {
     t,
@@ -1047,13 +1097,27 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       return;
     }
     if (!item.online) {
-      const customEp = !item.hostDisabled && !connecting ? resolveCustomDirectEndpoint(item.deviceId) : null;
-      if (customEp) {
+      if (item.hostDisabled || connecting) return;
+      const manualCustomEp = resolveCustomDirectEndpoint(item.deviceId);
+      if (manualCustomEp) {
         onConnectAddr(
           item.displayTitle || item.rawTitle,
-          customEp.addr,
-          customEp.requiresPin,
-          customEp.pin
+          manualCustomEp.addr,
+          manualCustomEp.requiresPin,
+          manualCustomEp.pin
+        );
+        return;
+      }
+      if (findCachedDirectLanOrOverlayAddr(item.node.lan_addrs)) {
+        const isHeadlessServer = item.node.node_kind === "linux_server";
+        onEnterCloudTarget(
+          item.node,
+          preferredTarget?.id ??
+            item.target?.id ??
+            item.node.targets[0]?.id ??
+            (isHeadlessServer ? "primary" : "display-0"),
+          isHeadlessServer ? "terminal" : "window",
+          isHeadlessServer ? false : viewOnly
         );
       }
       return;
@@ -2066,6 +2130,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 }
               };
 
+              const selectedManualCustomEndpoint =
+                selectedItem.kind === "cloud" && !selectedItem.online && !selectedItem.hostDisabled
+                  ? resolveCustomDirectEndpoint(selectedItem.deviceId)
+                  : null;
+              const selectedCachedLanOrOverlayAddr =
+                selectedItem.kind === "cloud" &&
+                !selectedItem.online &&
+                !selectedItem.hostDisabled &&
+                !selectedManualCustomEndpoint
+                  ? findCachedDirectLanOrOverlayAddr(selectedItem.node.lan_addrs)
+                  : null;
+              const selectedOfflineDirectAddr =
+                selectedManualCustomEndpoint?.addr ?? selectedCachedLanOrOverlayAddr;
+
               if (themePrefs.homeLayout !== "classic") {
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -2133,12 +2211,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onPrimaryEnter={(item, viewOnly, preferredTarget) =>
                         handlePrimaryEnter(item, viewOnly, preferredTarget)
                       }
-                      customDirectAddr={
-                        selectedItem.kind === "cloud" && !selectedItem.online
-                          ? resolveCustomDirectEndpoint(selectedItem.deviceId)?.addr ?? null
-                          : null
-                      }
+                      customDirectAddr={selectedOfflineDirectAddr}
                       onForceDirectConnect={(addr) => {
+                        if (
+                          selectedItem.kind === "cloud" &&
+                          !selectedItem.online &&
+                          !selectedItem.hostDisabled &&
+                          !selectedManualCustomEndpoint
+                        ) {
+                          handlePrimaryEnter(selectedItem, false);
+                          return;
+                        }
                         const bm = bookmarksById.get(selectedItem.deviceId);
                         onConnectAddr(
                           selectedItem.displayTitle || selectedItem.rawTitle,
@@ -2340,14 +2423,23 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           className="ku-classic-primary"
                           style={{ height: 38, padding: "0 20px", fontSize: 13.5 }}
                           disabled={
-                            (!selectedItem.online && !isVm) ||
+                            (!selectedItem.online && !isVm && !selectedOfflineDirectAddr) ||
                             (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
                             connecting
+                          }
+                          title={
+                            !selectedItem.online && !isVm && selectedOfflineDirectAddr
+                              ? t("proHome.forceDirectConnectHint", {
+                                  addr: selectedOfflineDirectAddr,
+                                })
+                              : undefined
                           }
                           onClick={() => handlePrimaryEnter(selectedItem, false)}
                         >
                           {isVm && !selectedItem.online
                             ? t("proHome.bootVmBtn")
+                            : !selectedItem.online && selectedOfflineDirectAddr
+                            ? t("proHome.forceDirectConnectBtn")
                             : (selectedItem.kind === "connected" &&
                                 (selectedItem.target.capabilities.node_kind === "linux_server" ||
                                   selectedItem.target.resolution[0] === 0)) ||

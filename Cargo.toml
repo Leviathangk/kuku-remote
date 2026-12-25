@@ -57,7 +57,19 @@ tauri-build = { version = "2.0", features = [] }
 [profile.release]
 lto = "thin"
 codegen-units = 16
-strip = "debuginfo"
+strip = "symbols"
 
 [profile.release.package.kuku-gfx]
+codegen-units = 1
+
+[profile.release.package.kuku-remote]
+codegen-units = 1
+
+[profile.release.package.kuku-remote-backend]
+codegen-units = 1
+
+[profile.release.package.kuku-remote-app]
+codegen-units = 1
+
+[profile.release.package.kuku-remote-lite]
 codegen-units = 1

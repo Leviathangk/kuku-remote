@@ -389,6 +389,30 @@ pub enum PortalCaptureOutcome {
 }
 
 #[cfg(target_os = "linux")]
+struct CachedMemFdMap {
+    ptr: *mut c_void,
+    map_len: usize,
+    delta: usize,
+    fd: i32,
+    raw_off: usize,
+    maxsize: usize,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for CachedMemFdMap {}
+
+#[cfg(target_os = "linux")]
+impl Drop for CachedMemFdMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.ptr != libc::MAP_FAILED && self.map_len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.map_len);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct StreamCallbackCtx {
     lib: &'static PipeWireLib,
     node_id: u32,
@@ -413,6 +437,7 @@ struct StreamCallbackCtx {
     first_frame_logged: AtomicBool,
     stream_broken: AtomicBool,
     scratch: Mutex<Vec<u8>>,
+    memfd_cache: Mutex<HashMap<usize, CachedMemFdMap>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -493,12 +518,16 @@ fn copy_raw_pixels_to_rgba(
                 for y in 0..h {
                     let srow = &src[y * src_stride..y * src_stride + dst_stride];
                     let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-                    for i in 0..w {
-                        let o = i * 4;
-                        drow[o] = srow[o + 2];
-                        drow[o + 1] = srow[o + 1];
-                        drow[o + 2] = srow[o];
-                        drow[o + 3] = srow[o + 3];
+                    for (sp, dp) in srow
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(drow.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = sp[3];
                     }
                 }
             } else {
@@ -511,18 +540,28 @@ fn copy_raw_pixels_to_rgba(
             true
         }
         SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => {
-            for y in 0..h {
-                let srow = &src[y * src_stride..y * src_stride + dst_stride];
-                let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-                if keep_alpha && spa_fmt == SPA_VIDEO_FORMAT_RGBA {
-                    drow.copy_from_slice(srow);
+            if keep_alpha && spa_fmt == SPA_VIDEO_FORMAT_RGBA {
+                if src_stride == dst_stride {
+                    dst[..dst_stride * h].copy_from_slice(&src[..dst_stride * h]);
                 } else {
-                    for i in 0..w {
-                        let o = i * 4;
-                        drow[o] = srow[o];
-                        drow[o + 1] = srow[o + 1];
-                        drow[o + 2] = srow[o + 2];
-                        drow[o + 3] = 255;
+                    for y in 0..h {
+                        let srow = &src[y * src_stride..y * src_stride + dst_stride];
+                        let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+                        drow.copy_from_slice(srow);
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    let srow = &src[y * src_stride..y * src_stride + dst_stride];
+                    let drow = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+                    for (sp, dp) in srow
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(drow.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        let word = u32::from_ne_bytes(*sp) | u32::from_ne_bytes([0, 0, 0, 0xFF]);
+                        *dp = word.to_ne_bytes();
                     }
                 }
             }
@@ -913,25 +952,55 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                         converted_dims = Some((fmt.width, fmt.height));
                     }
                 } else {
-                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+                    let buf_key = latest_buf as usize;
                     let raw_off = d0.mapoffset as usize;
-                    let aligned_off = raw_off & !(page_size - 1);
-                    let delta = raw_off - aligned_off;
-                    let map_len = delta.saturating_add(d0.maxsize as usize);
-                    let ptr = unsafe {
-                        libc::mmap(
-                            ptr::null_mut(),
-                            map_len,
-                            libc::PROT_READ,
-                            libc::MAP_SHARED,
-                            d0.fd as c_int,
-                            aligned_off as libc::off_t,
-                        )
-                    };
-                    if ptr != libc::MAP_FAILED {
-                        let mapped =
-                            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) };
-                        let start = delta.saturating_add(chunk_offset);
+                    let maxsize = d0.maxsize as usize;
+                    let fd = d0.fd as c_int;
+                    let mut cache = ctx.memfd_cache.lock().ok();
+                    let cache_hit = cache.as_ref().and_then(|m| m.get(&buf_key)).is_some_and(
+                        |entry| {
+                            entry.fd == fd
+                                && entry.raw_off == raw_off
+                                && entry.maxsize == maxsize
+                        },
+                    );
+                    if !cache_hit && let Some(ref mut m) = cache {
+                        let page_size =
+                            unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+                        let aligned_off = raw_off & !(page_size - 1);
+                        let delta = raw_off - aligned_off;
+                        let map_len = delta.saturating_add(maxsize);
+                        let ptr = unsafe {
+                            libc::mmap(
+                                ptr::null_mut(),
+                                map_len,
+                                libc::PROT_READ,
+                                libc::MAP_SHARED,
+                                fd,
+                                aligned_off as libc::off_t,
+                            )
+                        };
+                        if ptr != libc::MAP_FAILED {
+                            m.insert(
+                                buf_key,
+                                CachedMemFdMap {
+                                    ptr,
+                                    map_len,
+                                    delta,
+                                    fd,
+                                    raw_off,
+                                    maxsize,
+                                },
+                            );
+                        } else {
+                            m.remove(&buf_key);
+                        }
+                    }
+                    if let Some(entry) = cache.as_ref().and_then(|m| m.get(&buf_key)) {
+                        let mapped = unsafe {
+                            std::slice::from_raw_parts(entry.ptr.cast::<u8>(), entry.map_len)
+                        };
+                        let start = entry.delta.saturating_add(chunk_offset);
                         if start < mapped.len()
                             && copy_raw_pixels_to_rgba(
                                 fmt.spa_format,
@@ -944,9 +1013,6 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                             )
                         {
                             converted_dims = Some((fmt.width, fmt.height));
-                        }
-                        unsafe {
-                            let _ = libc::munmap(ptr, map_len);
                         }
                     }
                 }
@@ -1109,6 +1175,17 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
 }
 
 #[cfg(target_os = "linux")]
+unsafe extern "C" fn on_pw_remove_buffer(data: *mut c_void, buf: *mut PwBuffer) {
+    if data.is_null() || buf.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(data.cast::<StreamCallbackCtx>()) };
+    if let Ok(mut cache) = ctx.memfd_cache.lock() {
+        cache.remove(&(buf as usize));
+    }
+}
+
+#[cfg(target_os = "linux")]
 static PW_STREAM_EVENTS: PwStreamEvents = PwStreamEvents {
     version: 2,
     destroy: None,
@@ -1117,7 +1194,7 @@ static PW_STREAM_EVENTS: PwStreamEvents = PwStreamEvents {
     io_changed: None,
     param_changed: Some(on_pw_param_changed),
     add_buffer: None,
-    remove_buffer: None,
+    remove_buffer: Some(on_pw_remove_buffer),
     process: Some(on_pw_process),
     drained: None,
     command: None,
@@ -1159,6 +1236,9 @@ impl Drop for ActivePortalContext {
                 for (_, slot) in self.streams.drain() {
                     if let Ok(mut cg) = slot.ctx.cursor_cache.lock() {
                         *cg = CachedCursorBitmap::default();
+                    }
+                    if let Ok(mut mc) = slot.ctx.memfd_cache.lock() {
+                        mc.clear();
                     }
                     slot.ctx.stream_broken.store(true, Ordering::Release);
                     slot.ctx.frame_cond.notify_all();
@@ -1283,6 +1363,7 @@ impl ActivePortalContext {
                 first_frame_logged: AtomicBool::new(false),
                 stream_broken: AtomicBool::new(false),
                 scratch: Mutex::new(Vec::new()),
+                memfd_cache: Mutex::new(HashMap::new()),
             });
             let ctx_ptr: *mut c_void = Arc::as_ptr(&ctx).cast_mut().cast::<c_void>();
             unsafe {

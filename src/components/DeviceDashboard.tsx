@@ -3160,15 +3160,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                         : undefined
                                     }
                                     onSelect={(payload) => {
-                                      if (payload.forceRelay) {
-                                        setDeviceRouteModeOverride(devId, "force_relay");
-                                      } else {
-                                        setDevicePreferredEndpoint(devId, payload.addr);
-                                      }
                                       if (curHost?.connected && onReconnectWithEndpoint) {
                                         onReconnectWithEndpoint(devId, { ...payload, persist: true });
                                         setMobileDetail(null);
                                       } else {
+                                        if (payload.forceRelay) {
+                                          setDeviceRouteModeOverride(devId, "force_relay");
+                                        } else {
+                                          setDevicePreferredEndpoint(devId, payload.addr);
+                                        }
                                         onShowToast?.(
                                           payload.forceRelay
                                             ? t("bento.routeModeSavedToast")

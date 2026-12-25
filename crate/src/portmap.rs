@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const NAT_PMP_PORT: u16 = 5351;
@@ -48,8 +48,87 @@ impl PortMapSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ActiveMappingHandle {
+    NatPmp {
+        local_v4: Ipv4Addr,
+        gateway: Ipv4Addr,
+        internal_port: u16,
+        ext_tcp: Option<u16>,
+        ext_udp: Option<u16>,
+    },
+    Pcp {
+        local_v4: Ipv4Addr,
+        gateway: Ipv4Addr,
+        internal_port: u16,
+        nonce_udp: [u8; 12],
+        nonce_tcp: [u8; 12],
+        ext_tcp: Option<u16>,
+        ext_udp: Option<u16>,
+    },
+    Upnp {
+        igd_addr: SocketAddr,
+        host_hdr: String,
+        ctrl_path: String,
+        svc_type: &'static str,
+        ext_tcp: Option<u16>,
+        ext_udp: Option<u16>,
+    },
+}
+
+const EPHEMERAL_EXT_PORT_MIN: u16 = 32_768;
+const EPHEMERAL_EXT_PORT_MAX: u16 = 60_999;
+
 static PORTMAP_STATE: OnceLock<RwLock<PortMapSnapshot>> = OnceLock::new();
 static PORTMAP_WAKE_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static EPHEMERAL_EXT_PORT_CACHE: OnceLock<Mutex<Option<(u64, u16)>>> = OnceLock::new();
+static LAST_ACTIVE_MAPPING: OnceLock<Mutex<Option<ActiveMappingHandle>>> = OnceLock::new();
+
+fn roll_ephemeral_ext_port() -> u16 {
+    let span = EPHEMERAL_EXT_PORT_MAX - EPHEMERAL_EXT_PORT_MIN + 1;
+    EPHEMERAL_EXT_PORT_MIN + (rand::random::<u16>() % span)
+}
+
+fn update_cached_ephemeral_ext_port(nic_hash: u64, port: u16) {
+    if (EPHEMERAL_EXT_PORT_MIN..=EPHEMERAL_EXT_PORT_MAX).contains(&port)
+        && let Ok(mut g) = EPHEMERAL_EXT_PORT_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+    {
+        *g = Some((nic_hash, port));
+    }
+}
+
+fn choose_suggested_external_port_with_cfg(
+    cfg: &crate::p2p_config::LocalNetworkTransportConfig,
+    nic_hash: u64,
+    cache: &Mutex<Option<(u64, u16)>>,
+) -> u16 {
+    if cfg.external_wan_port > 0 {
+        return cfg.external_wan_port;
+    }
+    if cfg.custom_p2p_port >= 1024 {
+        return cfg.custom_p2p_port;
+    }
+    if let Ok(mut g) = cache.lock() {
+        if let Some((cached_hash, port)) = *g
+            && cached_hash == nic_hash
+            && (EPHEMERAL_EXT_PORT_MIN..=EPHEMERAL_EXT_PORT_MAX).contains(&port)
+        {
+            return port;
+        }
+        let fresh = roll_ephemeral_ext_port();
+        *g = Some((nic_hash, fresh));
+        return fresh;
+    }
+    roll_ephemeral_ext_port()
+}
+
+pub(crate) fn choose_suggested_external_port(_krp_port: u16, nic_hash: u64) -> u16 {
+    let cfg = crate::p2p_config::snapshot();
+    let cache = EPHEMERAL_EXT_PORT_CACHE.get_or_init(|| Mutex::new(None));
+    choose_suggested_external_port_with_cfg(&cfg, nic_hash, cache)
+}
 
 fn is_portmap_feature_enabled() -> bool {
     crate::net_profile::active_network_profile().enable_upnp_portmap
@@ -114,6 +193,38 @@ pub fn active_portmap_external_ipv4() -> Option<Ipv4Addr> {
         .filter(|&ip| is_routable_wan_ipv4(ip))
 }
 
+/// Non-blocking 0ms read of the active router-mapped external UDP port (if fresh).
+pub fn active_portmap_external_udp_port() -> Option<u16> {
+    if !is_portmap_feature_enabled() {
+        return None;
+    }
+    PORTMAP_STATE
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .filter(|snap| {
+            snap.updated_at
+                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(45 * 60))
+        })
+        .and_then(|snap| snap.external_udp_port)
+        .filter(|&p| p > 0)
+}
+
+/// Non-blocking 0ms read of the active router-mapped external TCP port (if fresh).
+pub fn active_portmap_external_tcp_port() -> Option<u16> {
+    if !is_portmap_feature_enabled() {
+        return None;
+    }
+    PORTMAP_STATE
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .filter(|snap| {
+            snap.updated_at
+                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(45 * 60))
+        })
+        .and_then(|snap| snap.external_tcp_port)
+        .filter(|&p| p > 0)
+}
+
 /// Clears cached router port-mapping state after an OS network switch so stale home-router WAN IPs
 /// are never advertised or matched on a new network.
 pub fn invalidate_portmap_cache() {
@@ -121,6 +232,11 @@ pub fn invalidate_portmap_cache() {
         && let Ok(mut g) = lk.write()
     {
         *g = PortMapSnapshot::default();
+    }
+    if let Some(lk) = EPHEMERAL_EXT_PORT_CACHE.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        *g = None;
     }
 }
 
@@ -278,6 +394,187 @@ fn discover_candidate_gateways_and_local_v4() -> (Option<Ipv4Addr>, Vec<Ipv4Addr
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+            GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        };
+        use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut buf_len: u32 = 16 * 1024;
+        let mut aligned: Vec<u64> = vec![0u64; (buf_len as usize).div_ceil(8)];
+        unsafe {
+            let mut rc = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut buf_len,
+            );
+            if rc == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 && buf_len <= 4 * 1024 * 1024 {
+                aligned.resize((buf_len as usize).div_ceil(8), 0);
+                rc = GetAdaptersAddresses(
+                    AF_INET.0 as u32,
+                    flags,
+                    None,
+                    Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                    &mut buf_len,
+                );
+            }
+            if rc == 0 {
+                let mut cur: *const IP_ADAPTER_ADDRESSES_LH =
+                    aligned.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+                let mut ad_guard = 0usize;
+                while !cur.is_null() && ad_guard < 128 {
+                    ad_guard += 1;
+                    let ad = &*cur;
+                    if ad.OperStatus == IfOperStatusUp {
+                        let mut gw_ptr = ad.FirstGatewayAddress.cast_const();
+                        let mut gw_guard = 0usize;
+                        while !gw_ptr.is_null() && gw_guard < 16 {
+                            gw_guard += 1;
+                            let gwa = &*gw_ptr;
+                            let sa_ptr = gwa.Address.lpSockaddr;
+                            if !sa_ptr.is_null()
+                                && (*sa_ptr).sa_family == AF_INET
+                                && gwa.Address.iSockaddrLength >= size_of::<SOCKADDR_IN>() as i32
+                            {
+                                let sin = &*(sa_ptr as *const SOCKADDR_IN);
+                                let gw = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                                if is_strict_private_gateway_v4(gw) && !gateways.contains(&gw) {
+                                    gateways.push(gw);
+                                }
+                            }
+                            gw_ptr = gwa.Next.cast_const();
+                        }
+                    }
+                    cur = ad.Next.cast_const();
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // Verified against macOS SDK <net/route.h> & <sys/sysctl.h>:
+        // sizeof(struct rt_msghdr) == 92, rtm_flags at 8, rtm_addrs at 12.
+        const CTL_NET_DARWIN: libc::c_int = 4;
+        const NET_RT_FLAGS_DARWIN: libc::c_int = 2;
+        const RTF_UP_DARWIN: i32 = 0x1;
+        const RTF_GATEWAY_DARWIN: i32 = 0x2;
+        const RTA_DST_DARWIN: i32 = 0x1;
+        const RTA_GATEWAY_DARWIN: i32 = 0x2;
+        const RT_MSGHDR_LEN: usize = 92;
+
+        let mut mib = [
+            CTL_NET_DARWIN,
+            libc::PF_ROUTE,
+            0,
+            libc::AF_INET,
+            NET_RT_FLAGS_DARWIN,
+            RTF_GATEWAY_DARWIN,
+        ];
+        let mut needed: libc::size_t = 0;
+        unsafe {
+            if libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut needed,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+                && needed > 0
+                && needed <= 512 * 1024
+            {
+                let alloc_len = needed.saturating_add(4096);
+                let mut buf = vec![0u8; alloc_len];
+                let mut actual = alloc_len;
+                if libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    &mut actual,
+                    std::ptr::null_mut(),
+                    0,
+                ) == 0
+                {
+                    let valid_len = actual.min(buf.len());
+                    let mut off = 0usize;
+                    while off + RT_MSGHDR_LEN <= valid_len {
+                        let msglen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+                        if msglen < RT_MSGHDR_LEN || off + msglen > valid_len {
+                            break;
+                        }
+                        let rtm_flags = i32::from_ne_bytes([
+                            buf[off + 8],
+                            buf[off + 9],
+                            buf[off + 10],
+                            buf[off + 11],
+                        ]);
+                        let rtm_addrs = i32::from_ne_bytes([
+                            buf[off + 12],
+                            buf[off + 13],
+                            buf[off + 14],
+                            buf[off + 15],
+                        ]);
+                        let need_flags = RTF_UP_DARWIN | RTF_GATEWAY_DARWIN;
+                        let need_addrs = RTA_DST_DARWIN | RTA_GATEWAY_DARWIN;
+                        if (rtm_flags & need_flags) == need_flags
+                            && (rtm_addrs & need_addrs) == need_addrs
+                        {
+                            let dst_off = off + RT_MSGHDR_LEN;
+                            let msg_end = off + msglen;
+                            if dst_off + 2 <= msg_end {
+                                let dst_len = buf[dst_off] as usize;
+                                let dst_fam = buf[dst_off + 1];
+                                let is_default_dst = if dst_len == 0 {
+                                    true
+                                } else if dst_fam == libc::AF_INET as u8 && dst_off + 8 <= msg_end {
+                                    buf[dst_off + 4..dst_off + 8] == [0, 0, 0, 0]
+                                } else {
+                                    false
+                                };
+                                if is_default_dst {
+                                    let dst_step = if dst_len == 0 {
+                                        4
+                                    } else {
+                                        (dst_len + 3) & !3
+                                    };
+                                    let gw_off = dst_off + dst_step;
+                                    if gw_off + 8 <= msg_end
+                                        && buf[gw_off] as usize >= 8
+                                        && buf[gw_off + 1] == libc::AF_INET as u8
+                                    {
+                                        let gw = Ipv4Addr::new(
+                                            buf[gw_off + 4],
+                                            buf[gw_off + 5],
+                                            buf[gw_off + 6],
+                                            buf[gw_off + 7],
+                                        );
+                                        if is_strict_private_gateway_v4(gw)
+                                            && !gateways.contains(&gw)
+                                        {
+                                            gateways.push(gw);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        off += msglen;
+                    }
+                }
+            }
+        }
+    }
+
     for addr_s in crate::discovery::detect_local_lan_ips(0) {
         let Ok(sa) = addr_s.parse::<SocketAddr>() else {
             continue;
@@ -303,73 +600,136 @@ fn discover_candidate_gateways_and_local_v4() -> (Option<Ipv4Addr>, Vec<Ipv4Addr
     (primary_local, gateways)
 }
 
-fn try_nat_pmp_or_pcp(local_v4: Ipv4Addr, gateway: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
+fn udp_exchange_with_retry<T>(
+    sock: &UdpSocket,
+    payload: &[u8],
+    gw_addr: SocketAddr,
+    expected_gw: Ipv4Addr,
+    mut parse: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let mut buf = [0u8; 128];
+    for timeout_ms in [100u64, 180u64] {
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+        let _ = sock.send_to(payload, gw_addr);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                break;
+            };
+            if src.ip() != IpAddr::V4(expected_gw) {
+                continue;
+            }
+            if let Some(val) = parse(&buf[..n]) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn try_nat_pmp_or_pcp(
+    local_v4: Ipv4Addr,
+    gateway: Ipv4Addr,
+    krp_port: u16,
+    suggested_ext_port: u16,
+) -> Option<(PortMapSnapshot, ActiveMappingHandle)> {
     let sock = UdpSocket::bind((local_v4, 0)).ok()?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(90)));
-    let _ = sock.set_write_timeout(Some(Duration::from_millis(90)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(100)));
     let gw_addr = SocketAddr::new(IpAddr::V4(gateway), NAT_PMP_PORT);
 
     // 1. Try NAT-PMP (RFC 6886)
-    let _ = sock.send_to(&[0u8, 0u8], gw_addr);
-    let mut buf = [0u8; 128];
-    if let Ok((n, src)) = sock.recv_from(&mut buf)
-        && src.ip() == IpAddr::V4(gateway)
-            && let Some(ext_ip) = parse_nat_pmp_external_ip_response(&buf[..n]) {
-                let udp_req = encode_nat_pmp_map_request(false, krp_port, krp_port, LEASE_LIFETIME_SECS);
-                let _ = sock.send_to(&udp_req, gw_addr);
-                let ext_udp = sock
-                    .recv_from(&mut buf)
-                    .ok()
-                    .and_then(|(rn, _)| parse_nat_pmp_map_response(&buf[..rn], false, krp_port));
+    if let Some(ext_ip) = udp_exchange_with_retry(
+        &sock,
+        &[0u8, 0u8],
+        gw_addr,
+        gateway,
+        parse_nat_pmp_external_ip_response,
+    ) {
+        let udp_req =
+            encode_nat_pmp_map_request(false, krp_port, suggested_ext_port, LEASE_LIFETIME_SECS);
+        let ext_udp = udp_exchange_with_retry(&sock, &udp_req, gw_addr, gateway, |pkt| {
+            parse_nat_pmp_map_response(pkt, false, krp_port)
+        });
 
-                let tcp_req = encode_nat_pmp_map_request(true, krp_port, krp_port, LEASE_LIFETIME_SECS);
-                let _ = sock.send_to(&tcp_req, gw_addr);
-                let ext_tcp = sock
-                    .recv_from(&mut buf)
-                    .ok()
-                    .and_then(|(rn, _)| parse_nat_pmp_map_response(&buf[..rn], true, krp_port));
+        let tcp_req =
+            encode_nat_pmp_map_request(true, krp_port, suggested_ext_port, LEASE_LIFETIME_SECS);
+        let ext_tcp = udp_exchange_with_retry(&sock, &tcp_req, gw_addr, gateway, |pkt| {
+            parse_nat_pmp_map_response(pkt, true, krp_port)
+        });
 
-                if ext_tcp.is_some() || ext_udp.is_some() {
-                    return Some(PortMapSnapshot {
-                        external_ip: Some(ext_ip),
-                        external_tcp_port: ext_tcp,
-                        external_udp_port: ext_udp,
-                        protocol: "nat-pmp",
-                        updated_at: Some(Instant::now()),
-                    });
-                }
-            }
+        if ext_tcp.is_some() || ext_udp.is_some() {
+            return Some((
+                PortMapSnapshot {
+                    external_ip: Some(ext_ip),
+                    external_tcp_port: ext_tcp,
+                    external_udp_port: ext_udp,
+                    protocol: "nat-pmp",
+                    updated_at: Some(Instant::now()),
+                },
+                ActiveMappingHandle::NatPmp {
+                    local_v4,
+                    gateway,
+                    internal_port: krp_port,
+                    ext_tcp,
+                    ext_udp,
+                },
+            ));
+        }
+    }
 
     // 2. Try PCP v2 (RFC 6887)
     let nonce_udp: [u8; 12] = rand::random();
-    let pcp_udp = encode_pcp_map_request(local_v4, &nonce_udp, false, krp_port, krp_port, LEASE_LIFETIME_SECS);
-    let _ = sock.send_to(&pcp_udp, gw_addr);
+    let pcp_udp = encode_pcp_map_request(
+        local_v4,
+        &nonce_udp,
+        false,
+        krp_port,
+        suggested_ext_port,
+        LEASE_LIFETIME_SECS,
+    );
     let mut pcp_ip: Option<Ipv4Addr> = None;
     let mut pcp_ext_udp: Option<u16> = None;
-    if let Ok((n, src)) = sock.recv_from(&mut buf)
-        && src.ip() == IpAddr::V4(gateway)
-            && let Some((ip, port)) = parse_pcp_map_response(&buf[..n], &nonce_udp, false, krp_port) {
-                pcp_ip = Some(ip);
-                pcp_ext_udp = Some(port);
-            }
+    if let Some((ip, port)) = udp_exchange_with_retry(&sock, &pcp_udp, gw_addr, gateway, |pkt| {
+        parse_pcp_map_response(pkt, &nonce_udp, false, krp_port)
+    }) {
+        pcp_ip = Some(ip);
+        pcp_ext_udp = Some(port);
+    }
     let nonce_tcp: [u8; 12] = rand::random();
-    let pcp_tcp = encode_pcp_map_request(local_v4, &nonce_tcp, true, krp_port, krp_port, LEASE_LIFETIME_SECS);
-    let _ = sock.send_to(&pcp_tcp, gw_addr);
+    let pcp_tcp = encode_pcp_map_request(
+        local_v4,
+        &nonce_tcp,
+        true,
+        krp_port,
+        suggested_ext_port,
+        LEASE_LIFETIME_SECS,
+    );
     let mut pcp_ext_tcp: Option<u16> = None;
-    if let Ok((n, src)) = sock.recv_from(&mut buf)
-        && src.ip() == IpAddr::V4(gateway)
-            && let Some((ip, port)) = parse_pcp_map_response(&buf[..n], &nonce_tcp, true, krp_port) {
-                pcp_ip = pcp_ip.or(Some(ip));
-                pcp_ext_tcp = Some(port);
-            }
+    if let Some((ip, port)) = udp_exchange_with_retry(&sock, &pcp_tcp, gw_addr, gateway, |pkt| {
+        parse_pcp_map_response(pkt, &nonce_tcp, true, krp_port)
+    }) {
+        pcp_ip = pcp_ip.or(Some(ip));
+        pcp_ext_tcp = Some(port);
+    }
     if let Some(ext_ip) = pcp_ip.filter(|_| pcp_ext_tcp.is_some() || pcp_ext_udp.is_some()) {
-        return Some(PortMapSnapshot {
-            external_ip: Some(ext_ip),
-            external_tcp_port: pcp_ext_tcp,
-            external_udp_port: pcp_ext_udp,
-            protocol: "pcp",
-            updated_at: Some(Instant::now()),
-        });
+        return Some((
+            PortMapSnapshot {
+                external_ip: Some(ext_ip),
+                external_tcp_port: pcp_ext_tcp,
+                external_udp_port: pcp_ext_udp,
+                protocol: "pcp",
+                updated_at: Some(Instant::now()),
+            },
+            ActiveMappingHandle::Pcp {
+                local_v4,
+                gateway,
+                internal_port: krp_port,
+                nonce_udp,
+                nonce_tcp,
+                ext_tcp: pcp_ext_tcp,
+                ext_udp: pcp_ext_udp,
+            },
+        ));
     }
     None
 }
@@ -472,6 +832,10 @@ pub(crate) fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a s
     Some(xml[val_start..val_start + slash_pos].trim())
 }
 
+pub(crate) fn parse_upnp_error_code(xml: &str) -> Option<u16> {
+    extract_xml_tag_value(xml, "errorCode")?.parse::<u16>().ok()
+}
+
 fn extract_upnp_service_control(desc_xml: &str, base_path: &str) -> Option<(&'static str, String)> {
     for svc in [
         "urn:schemas-upnp-org:service:WANIPConnection:2",
@@ -504,12 +868,19 @@ fn extract_upnp_service_control(desc_xml: &str, base_path: &str) -> Option<(&'st
     None
 }
 
-fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
+fn try_upnp_igd(
+    local_v4: Ipv4Addr,
+    krp_port: u16,
+    suggested_ext_port: u16,
+    nic_hash: u64,
+) -> Option<(PortMapSnapshot, ActiveMappingHandle)> {
     let sock = UdpSocket::bind((local_v4, 0)).ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(160)));
     for st in [
+        "urn:schemas-upnp-org:service:WANIPConnection:2",
         "urn:schemas-upnp-org:service:WANIPConnection:1",
         "urn:schemas-upnp-org:service:WANPPPConnection:1",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
         "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
     ] {
         let msearch = format!(
@@ -524,10 +895,17 @@ fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
 
     let mut location_url: Option<String> = None;
     let mut buf = [0u8; 2048];
-    let deadline = Instant::now() + Duration::from_millis(180);
+    let deadline = Instant::now() + Duration::from_millis(650);
     while Instant::now() < deadline {
-        let Ok((n, src)) = sock.recv_from(&mut buf) else {
-            break;
+        let (n, src) = match sock.recv_from(&mut buf) {
+            Ok(pair) => pair,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
         };
         let IpAddr::V4(src_v4) = src.ip() else {
             continue;
@@ -538,10 +916,11 @@ fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
         let resp = String::from_utf8_lossy(&buf[..n]);
         for line in resp.lines() {
             if let Some((k, v)) = line.split_once(':')
-                && k.trim().eq_ignore_ascii_case("location") {
-                    location_url = Some(v.trim().to_owned());
-                    break;
-                }
+                && k.trim().eq_ignore_ascii_case("location")
+            {
+                location_url = Some(v.trim().to_owned());
+                break;
+            }
         }
         if location_url.is_some() {
             break;
@@ -585,53 +964,179 @@ fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
         return None;
     }
 
-    let map_proto = |proto: &str| -> Option<u16> {
-        let soap = format!(
-            "<?xml version=\"1.0\"?>\
-             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
-             <s:Body><u:AddPortMapping xmlns:u=\"{svc_type}\">\
-             <NewRemoteHost></NewRemoteHost>\
-             <NewExternalPort>{krp_port}</NewExternalPort>\
-             <NewProtocol>{proto}</NewProtocol>\
-             <NewInternalPort>{krp_port}</NewInternalPort>\
-             <NewInternalClient>{local_v4}</NewInternalClient>\
-             <NewEnabled>1</NewEnabled>\
-             <NewPortMappingDescription>KuKu Remote P2P</NewPortMappingDescription>\
-             <NewLeaseDuration>{LEASE_LIFETIME_SECS}</NewLeaseDuration>\
-             </u:AddPortMapping></s:Body></s:Envelope>"
-        );
+    let map_proto = |proto: &str, start_ext_port: u16| -> Option<u16> {
+        let mut candidate_port = start_ext_port;
+        let mut lease_secs = LEASE_LIFETIME_SECS;
+        let mut permanent_retried = false;
+        let mut conflict_retries = 0usize;
         let action = format!("\"{svc_type}#AddPortMapping\"");
-        let (st_code, _) = tiny_lan_http_request(
-            igd_addr,
-            &host_hdr,
-            "POST",
-            &ctrl_path,
-            &[
-                ("Content-Type", "text/xml; charset=\"utf-8\""),
-                ("SOAPAction", &action),
-            ],
-            &soap,
-        )?;
-        (200..300).contains(&st_code).then_some(krp_port)
+
+        loop {
+            let soap = format!(
+                "<?xml version=\"1.0\"?>\
+                 <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+                 <s:Body><u:AddPortMapping xmlns:u=\"{svc_type}\">\
+                 <NewRemoteHost></NewRemoteHost>\
+                 <NewExternalPort>{candidate_port}</NewExternalPort>\
+                 <NewProtocol>{proto}</NewProtocol>\
+                 <NewInternalPort>{krp_port}</NewInternalPort>\
+                 <NewInternalClient>{local_v4}</NewInternalClient>\
+                 <NewEnabled>1</NewEnabled>\
+                 <NewPortMappingDescription>KuKu Remote P2P</NewPortMappingDescription>\
+                 <NewLeaseDuration>{lease_secs}</NewLeaseDuration>\
+                 </u:AddPortMapping></s:Body></s:Envelope>"
+            );
+            let (st_code, resp_xml) = tiny_lan_http_request(
+                igd_addr,
+                &host_hdr,
+                "POST",
+                &ctrl_path,
+                &[
+                    ("Content-Type", "text/xml; charset=\"utf-8\""),
+                    ("SOAPAction", &action),
+                ],
+                &soap,
+            )?;
+            if (200..300).contains(&st_code) {
+                if candidate_port != start_ext_port {
+                    update_cached_ephemeral_ext_port(nic_hash, candidate_port);
+                }
+                return Some(candidate_port);
+            }
+            match parse_upnp_error_code(&resp_xml) {
+                Some(725) if !permanent_retried => {
+                    lease_secs = 0;
+                    permanent_retried = true;
+                }
+                Some(718) if conflict_retries < 3 => {
+                    conflict_retries += 1;
+                    candidate_port = roll_ephemeral_ext_port();
+                }
+                _ => return None,
+            }
+        }
     };
 
-    let mapped_udp = map_proto("UDP");
-    let mapped_tcp = map_proto("TCP");
+    let mapped_udp = map_proto("UDP", suggested_ext_port);
+    let tcp_start = mapped_udp.unwrap_or(suggested_ext_port);
+    let mapped_tcp = map_proto("TCP", tcp_start);
     if mapped_tcp.is_none() && mapped_udp.is_none() {
         return None;
     }
-    Some(PortMapSnapshot {
-        external_ip: Some(ext_ip),
-        external_tcp_port: mapped_tcp,
-        external_udp_port: mapped_udp,
-        protocol: "upnp-igd",
-        updated_at: Some(Instant::now()),
-    })
+    Some((
+        PortMapSnapshot {
+            external_ip: Some(ext_ip),
+            external_tcp_port: mapped_tcp,
+            external_udp_port: mapped_udp,
+            protocol: "upnp-igd",
+            updated_at: Some(Instant::now()),
+        },
+        ActiveMappingHandle::Upnp {
+            igd_addr,
+            host_hdr,
+            ctrl_path,
+            svc_type,
+            ext_tcp: mapped_tcp,
+            ext_udp: mapped_udp,
+        },
+    ))
+}
+
+fn best_effort_unmap_last_mapping_blocking() {
+    let Some(handle) = LAST_ACTIVE_MAPPING
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .and_then(|mut g| g.take())
+    else {
+        return;
+    };
+    match handle {
+        ActiveMappingHandle::NatPmp {
+            local_v4,
+            gateway,
+            internal_port,
+            ext_tcp,
+            ext_udp,
+        } => {
+            if let Ok(sock) = UdpSocket::bind((local_v4, 0)) {
+                let _ = sock.set_write_timeout(Some(Duration::from_millis(80)));
+                let gw_addr = SocketAddr::new(IpAddr::V4(gateway), NAT_PMP_PORT);
+                if ext_udp.is_some() {
+                    let req = encode_nat_pmp_map_request(false, internal_port, 0, 0);
+                    let _ = sock.send_to(&req, gw_addr);
+                }
+                if ext_tcp.is_some() {
+                    let req = encode_nat_pmp_map_request(true, internal_port, 0, 0);
+                    let _ = sock.send_to(&req, gw_addr);
+                }
+            }
+        }
+        ActiveMappingHandle::Pcp {
+            local_v4,
+            gateway,
+            internal_port,
+            nonce_udp,
+            nonce_tcp,
+            ext_tcp,
+            ext_udp,
+        } => {
+            if let Ok(sock) = UdpSocket::bind((local_v4, 0)) {
+                let _ = sock.set_write_timeout(Some(Duration::from_millis(80)));
+                let gw_addr = SocketAddr::new(IpAddr::V4(gateway), NAT_PMP_PORT);
+                if let Some(ep) = ext_udp {
+                    let req =
+                        encode_pcp_map_request(local_v4, &nonce_udp, false, internal_port, ep, 0);
+                    let _ = sock.send_to(&req, gw_addr);
+                }
+                if let Some(ep) = ext_tcp {
+                    let req =
+                        encode_pcp_map_request(local_v4, &nonce_tcp, true, internal_port, ep, 0);
+                    let _ = sock.send_to(&req, gw_addr);
+                }
+            }
+        }
+        ActiveMappingHandle::Upnp {
+            igd_addr,
+            host_hdr,
+            ctrl_path,
+            svc_type,
+            ext_tcp,
+            ext_udp,
+        } => {
+            let action = format!("\"{svc_type}#DeletePortMapping\"");
+            for (proto, ext_port) in [("UDP", ext_udp), ("TCP", ext_tcp)] {
+                let Some(ep) = ext_port else {
+                    continue;
+                };
+                let soap = format!(
+                    "<?xml version=\"1.0\"?>\
+                     <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+                     <s:Body><u:DeletePortMapping xmlns:u=\"{svc_type}\">\
+                     <NewRemoteHost></NewRemoteHost>\
+                     <NewExternalPort>{ep}</NewExternalPort>\
+                     <NewProtocol>{proto}</NewProtocol>\
+                     </u:DeletePortMapping></s:Body></s:Envelope>"
+                );
+                let _ = tiny_lan_http_request(
+                    igd_addr,
+                    &host_hdr,
+                    "POST",
+                    &ctrl_path,
+                    &[
+                        ("Content-Type", "text/xml; charset=\"utf-8\""),
+                        ("SOAPAction", &action),
+                    ],
+                    &soap,
+                );
+            }
+        }
+    }
 }
 
 /// Runs one bounded synchronous router port-mapping pass (`NAT-PMP` -> `PCP` -> `UPnP-IGD`).
 pub fn refresh_router_port_mapping_blocking(krp_port: u16) -> Option<PortMapSnapshot> {
     if krp_port == 0 || !is_portmap_feature_enabled() {
+        best_effort_unmap_last_mapping_blocking();
         if let Some(lk) = PORTMAP_STATE.get()
             && let Ok(mut g) = lk.write()
         {
@@ -642,23 +1147,29 @@ pub fn refresh_router_port_mapping_blocking(krp_port: u16) -> Option<PortMapSnap
     let (Some(local_v4), gateways) = discover_candidate_gateways_and_local_v4() else {
         return None;
     };
-    let mut winner: Option<PortMapSnapshot> = None;
-    for gw in gateways.into_iter().take(2) {
-        if let Some(snap) = try_nat_pmp_or_pcp(local_v4, gw, krp_port) {
-            winner = Some(snap);
+    let nic_hash = crate::discovery::cached_or_compute_local_nic_hash();
+    let suggested_ext_port = choose_suggested_external_port(krp_port, nic_hash);
+    let mut winner: Option<(PortMapSnapshot, ActiveMappingHandle)> = None;
+    for gw in gateways.into_iter().take(4) {
+        if let Some(res) = try_nat_pmp_or_pcp(local_v4, gw, krp_port, suggested_ext_port) {
+            winner = Some(res);
             break;
         }
     }
     if winner.is_none() {
-        winner = try_upnp_igd(local_v4, krp_port);
+        winner = try_upnp_igd(local_v4, krp_port, suggested_ext_port, nic_hash);
     }
-    if let Some(ref snap) = winner {
+    if let Some((ref snap, ref handle)) = winner {
         let lock = PORTMAP_STATE.get_or_init(|| RwLock::new(PortMapSnapshot::default()));
         if let Ok(mut g) = lock.write() {
             *g = snap.clone();
         }
+        let handle_lock = LAST_ACTIVE_MAPPING.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = handle_lock.lock() {
+            *g = Some(handle.clone());
+        }
     }
-    winner
+    winner.map(|(snap, _)| snap)
 }
 
 /// Spawns a background router port-mapping lease maintainer (`NAT-PMP` / `PCP` / `UPnP-IGD`)
@@ -688,6 +1199,7 @@ pub fn spawn_router_port_mapper(
                 _ = tokio::time::sleep(Duration::from_secs(20 * 60)) => {}
             }
         }
+        let _ = tokio::task::spawn_blocking(best_effort_unmap_last_mapping_blocking).await;
     });
 }
 
@@ -767,5 +1279,61 @@ mod tests {
             snap.advertised_wan_addrs(),
             vec!["198.51.100.77:17582".to_owned(), "udp://198.51.100.77:17582".to_owned()]
         );
+    }
+
+    #[test]
+    fn parse_upnp_error_code_handles_plain_namespaced_and_missing_tags() {
+        assert_eq!(
+            parse_upnp_error_code(
+                r#"<s:Fault><detail><UPnPError><errorCode>725</errorCode><errorDescription>OnlyPermanentLeasesSupported</errorDescription></UPnPError></detail></s:Fault>"#
+            ),
+            Some(725)
+        );
+        assert_eq!(
+            parse_upnp_error_code(
+                r#"<s:Fault><detail><u:UPnPError><u:errorCode>718</u:errorCode></u:UPnPError></detail></s:Fault>"#
+            ),
+            Some(718)
+        );
+        assert_eq!(
+            parse_upnp_error_code(r#"<s:Fault><errorCode>notanumber</errorCode></s:Fault>"#),
+            None
+        );
+        assert_eq!(parse_upnp_error_code(r#"<s:Body/>"#), None);
+    }
+
+    #[test]
+    fn choose_suggested_external_port_honors_overrides_and_caches_ephemeral_per_nic() {
+        let cache = Mutex::new(None);
+        let mut cfg = crate::p2p_config::LocalNetworkTransportConfig::default();
+
+        // Unconfigured -> random ephemeral port in 32768..=60999, cached for same nic_hash.
+        let p1 = choose_suggested_external_port_with_cfg(&cfg, 0x1111, &cache);
+        assert!((EPHEMERAL_EXT_PORT_MIN..=EPHEMERAL_EXT_PORT_MAX).contains(&p1));
+        assert_eq!(choose_suggested_external_port_with_cfg(&cfg, 0x1111, &cache), p1);
+
+        // Explicit custom_p2p_port takes precedence over ephemeral rolling.
+        cfg.custom_p2p_port = 27582;
+        assert_eq!(choose_suggested_external_port_with_cfg(&cfg, 0x1111, &cache), 27582);
+
+        // Explicit external_wan_port takes highest precedence.
+        cfg.external_wan_port = 39999;
+        assert_eq!(choose_suggested_external_port_with_cfg(&cfg, 0x1111, &cache), 39999);
+    }
+
+    #[test]
+    fn active_portmap_external_ports_return_fresh_mapped_values() {
+        let lock = PORTMAP_STATE.get_or_init(|| RwLock::new(PortMapSnapshot::default()));
+        if let Ok(mut g) = lock.write() {
+            *g = PortMapSnapshot {
+                external_ip: Some(Ipv4Addr::new(198, 51, 100, 77)),
+                external_tcp_port: Some(41234),
+                external_udp_port: Some(41235),
+                protocol: "upnp-igd",
+                updated_at: Some(Instant::now()),
+            };
+        }
+        assert_eq!(active_portmap_external_tcp_port(), Some(41234));
+        assert_eq!(active_portmap_external_udp_port(), Some(41235));
     }
 }

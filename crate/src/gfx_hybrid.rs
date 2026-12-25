@@ -4105,18 +4105,24 @@ pub fn encode_cursor_bitmap_packet(
     format: PixelFormat,
     pixels: &[u8],
 ) -> Result<GfxCursorBitmapPacket, kuku_gfx::EncodeError> {
-    let mut enc = TileEncoder::new();
-    encode_cursor_bitmap_with_encoder(
-        &mut enc,
-        source_id,
-        shape_hash,
-        hot_x,
-        hot_y,
-        width,
-        height,
-        format,
-        pixels,
-    )
+    thread_local! {
+        static CURSOR_TILE_ENC: std::cell::RefCell<TileEncoder> =
+            std::cell::RefCell::new(TileEncoder::new());
+    }
+    CURSOR_TILE_ENC.with(|cell| {
+        let mut enc = cell.borrow_mut();
+        encode_cursor_bitmap_with_encoder(
+            &mut enc,
+            source_id,
+            shape_hash,
+            hot_x,
+            hot_y,
+            width,
+            height,
+            format,
+            pixels,
+        )
+    })
 }
 
 #[inline(always)]

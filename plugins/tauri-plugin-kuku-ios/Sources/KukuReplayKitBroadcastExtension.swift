@@ -1,6 +1,9 @@
 import CKukuIosRing
 import Darwin
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 #if canImport(CoreMedia)
 import CoreMedia
 #endif
@@ -1043,6 +1046,87 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
     ) {
         let maxUvRow = max(0, (srcH / 2) - 1)
         let maxUvCol = max(0, (srcW & ~1) - 2)
+        #if canImport(Accelerate)
+        // Fast path via Accelerate vImage for upright (1), 90° CW (6), 180° (3), and 270° CW (8).
+        let rotConst: UInt8? = {
+            switch orientation {
+            case 1: return UInt8(kRotate0DegreesClockwise)
+            case 6: return UInt8(kRotate90DegreesClockwise)
+            case 3: return UInt8(kRotate180DegreesClockwise)
+            case 8: return UInt8(kRotate270DegreesClockwise)
+            default: return nil
+            }
+        }()
+        if let rot = rotConst, (srcW & 1) == 0, (srcH & 1) == 0, (dstW & 1) == 0, (dstH & 1) == 0 {
+            let uvSrcW = srcW / 2
+            let uvSrcH = srcH / 2
+            let uvDstW = dstW / 2
+            let uvDstH = dstH / 2
+            let vOk: Bool = {
+                var srcYBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcY),
+                    height: vImagePixelCount(srcH),
+                    width: vImagePixelCount(srcW),
+                    rowBytes: srcYStride
+                )
+                var dstYBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(dstY),
+                    height: vImagePixelCount(dstH),
+                    width: vImagePixelCount(dstW),
+                    rowBytes: dstYStride
+                )
+                var srcUvBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcUV),
+                    height: vImagePixelCount(uvSrcH),
+                    width: vImagePixelCount(uvSrcW),
+                    rowBytes: srcUVStride
+                )
+                var dstUvBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(dstUV),
+                    height: vImagePixelCount(uvDstH),
+                    width: vImagePixelCount(uvDstW),
+                    rowBytes: dstUVStride
+                )
+                let flags = vImage_Flags(kvImageNoFlags)
+                if orientation == 1 {
+                    let yErr = vImageScale_Planar8(&srcYBuf, &dstYBuf, nil, flags)
+                    let uvErr = vImageScale_CbCr8(&srcUvBuf, &dstUvBuf, nil, flags)
+                    return yErr == kvImageNoError && uvErr == kvImageNoError
+                }
+                let preW = (orientation == 6 || orientation == 8) ? dstH : dstW
+                let preH = (orientation == 6 || orientation == 8) ? dstW : dstH
+                let uvPreW = preW / 2
+                let uvPreH = preH / 2
+                let yTmpBytes = preW * preH
+                let uvTmpBytes = uvPreW * uvPreH * 2
+                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: yTmpBytes + uvTmpBytes) { tmp in
+                    guard let base = tmp.baseAddress else { return false }
+                    var scaledYBuf = vImage_Buffer(
+                        data: base,
+                        height: vImagePixelCount(preH),
+                        width: vImagePixelCount(preW),
+                        rowBytes: preW
+                    )
+                    var scaledUvBuf = vImage_Buffer(
+                        data: base.advanced(by: yTmpBytes),
+                        height: vImagePixelCount(uvPreH),
+                        width: vImagePixelCount(uvPreW),
+                        rowBytes: uvPreW * 2
+                    )
+                    let sY = vImageScale_Planar8(&srcYBuf, &scaledYBuf, nil, flags)
+                    let sUv = vImageScale_CbCr8(&srcUvBuf, &scaledUvBuf, nil, flags)
+                    guard sY == kvImageNoError && sUv == kvImageNoError else { return false }
+                    let rY = vImageRotate90_Planar8(&scaledYBuf, &dstYBuf, rot, 16, flags)
+                    // Each interleaved (Cb, Cr) pair is a 16-bit pixel (`0x8080` = neutral chroma).
+                    let rUv = vImageRotate90_Planar16U(&scaledUvBuf, &dstUvBuf, rot, 0x8080, flags)
+                    return rY == kvImageNoError && rUv == kvImageNoError
+                }
+            }()
+            if vOk {
+                return
+            }
+        }
+        #endif
         withUnsafeTemporaryAllocation(of: Int.self, capacity: dstW + dstH) {
             (mapBuf: UnsafeMutableBufferPointer<Int>) -> Void in
             guard let baseMap = mapBuf.baseAddress else { return }
@@ -1223,8 +1307,8 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 120 as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 1800 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 30.0 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCMFormatDescriptionTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)

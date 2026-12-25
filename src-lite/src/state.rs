@@ -230,9 +230,12 @@ fn save_lite_endpoint_prefs(
             .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
             .collect(),
     };
-    if let Ok(json) = serde_json::to_vec_pretty(&payload) {
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
         let _ = std::fs::create_dir_all(data_dir);
-        let _ = std::fs::write(data_dir.join(LITE_DEVICE_ENDPOINTS_FILE), json);
+        let _ = kuku_remote::vault::atomic_write_string(
+            &data_dir.join(LITE_DEVICE_ENDPOINTS_FILE),
+            &json,
+        );
     }
 }
 
@@ -299,6 +302,17 @@ pub struct PendingToast {
     pub is_error: bool,
 }
 
+pub struct DebugClientRef(pub Arc<kuku_remote::KrpRemoteClient>);
+
+impl std::fmt::Debug for DebugClientRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DebugClientRef")
+            .field("host_id", &self.0.host_id)
+            .field("addr", &self.0.addr)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub enum LiteMsg {
     RefreshAll,
@@ -353,6 +367,13 @@ pub enum LiteMsg {
     RemoteDisconnected {
         host_id: String,
         reason: String,
+    },
+    RemoteUpgraded {
+        host_id: String,
+        session_uid: u64,
+        new_client: DebugClientRef,
+        transport_kind: kuku_proto::TransportPathKind,
+        probe_node: Option<MeshNodeSummary>,
     },
     RemoteHybridGfxAck {
         host_id: String,

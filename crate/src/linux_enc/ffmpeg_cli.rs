@@ -533,7 +533,7 @@ pub(crate) fn build_linux_ffmpeg_args_with_node_and_effort(
 ) -> Vec<String> {
     let fps = fps.clamp(5, 144);
     let bps = bitrate_bps.clamp(150_000, 100_000_000);
-    let gop = fps.saturating_mul(2).clamp(30, 120);
+    let gop = fps.saturating_mul(60).clamp(300, 3600);
     let nvenc_bufsize = (bps / 2).max(150_000);
     let is_vaapi = matches!(
         codec,

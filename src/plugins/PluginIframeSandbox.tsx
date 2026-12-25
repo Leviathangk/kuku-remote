@@ -9,7 +9,6 @@ import type {
 } from "../types/remote";
 import { isHostOnLan } from "../utils/lanTransport";
 import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
-import officialPluginDocsRaw from "./officialPluginDocs.json";
 import { pluginRegistry, useInstalledPluginPackageVersion } from "./pluginRegistry";
 import {
   applyPluginTheme,
@@ -17,6 +16,9 @@ import {
   closePluginBinaryStream,
   closePluginFloatingPanel,
   collectHostDesignTokens,
+  compressPluginBinary,
+  decodePluginBinaryBytes,
+  encodePluginBinaryBase64,
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
   getPluginHostGuardStyle,
@@ -65,10 +67,30 @@ import {
 } from "./pluginI18n";
 import type { PluginChangelogEntryData, PluginGuideData, PluginI18nMeta } from "./pluginTypes";
 
-const OFFICIAL_PLUGIN_DOCS = officialPluginDocsRaw as Record<
+type OfficialPluginDocsMap = Record<
   string,
   { i18n?: PluginI18nMeta; guide?: PluginGuideData; changelog?: PluginChangelogEntryData[] }
 >;
+
+let officialPluginDocsCache: OfficialPluginDocsMap | null = null;
+let officialPluginDocsPromise: Promise<OfficialPluginDocsMap> | null = null;
+
+function loadOfficialPluginDocs(): Promise<OfficialPluginDocsMap> {
+  if (officialPluginDocsCache) return Promise.resolve(officialPluginDocsCache);
+  if (!officialPluginDocsPromise) {
+    officialPluginDocsPromise = import("./officialPluginDocs.json")
+      .then((mod) => {
+        const map = (mod.default ?? mod) as OfficialPluginDocsMap;
+        officialPluginDocsCache = map;
+        return map;
+      })
+      .catch(() => {
+        officialPluginDocsPromise = null;
+        return {};
+      });
+  }
+  return officialPluginDocsPromise;
+}
 
 export const HOST_PLUGIN_ABI_VERSION = "1.6.0";
 
@@ -679,6 +701,14 @@ function PluginIframeSandboxInner({
   const hostContextRef = useRef<PluginIframeSandboxHostContext | undefined>(hostContext);
   hostContextRef.current = hostContext;
   const initialThemeRef = useRef<string>(hostContext?.theme === "dark" ? "dark" : "light");
+  const lastIframeBaseRef = useRef<string>("");
+  const recentRpcRef = useRef<
+    Map<
+      string,
+      | { state: "inflight"; atMs: number }
+      | { state: "done"; payload: { result?: unknown; error?: { code: number; message: string } }; atMs: number }
+    >
+  >(new Map());
   const lastSnapshotAtRef = useRef(0);
   const lastThumbAtMapRef = useRef<Map<string, number>>(new Map());
   const inFlightThumbCountRef = useRef(0);
@@ -700,11 +730,16 @@ function PluginIframeSandboxInner({
   assetBaseUrlRef.current = assetLoc.assetBaseUrl;
   const iframeSrc = useMemo(() => {
     const base = assetLoc.iframeSrc;
+    if (lastIframeBaseRef.current !== base) {
+      lastIframeBaseRef.current = base;
+      initialThemeRef.current = hostContextRef.current?.theme === "dark" ? "dark" : "light";
+    }
     const sep = base.includes("?") ? "&" : "?";
     return `${base}${sep}theme=${encodeURIComponent(initialThemeRef.current)}`;
   }, [assetLoc.iframeSrc]);
 
   useEffect(() => {
+    recentRpcRef.current.clear();
     setIframeReady(false);
     const safetyTimer = window.setTimeout(() => {
       setIframeReady(true);
@@ -878,11 +913,10 @@ function PluginIframeSandboxInner({
   }, [pluginId]);
 
   useEffect(() => {
-    const reply = (
+    const postEnvelope = (
       id: string | number | null | undefined,
       payload: { result?: unknown; error?: { code: number; message: string } }
     ) => {
-      if (id === undefined) return;
       const envelope = {
         jsonrpc: "2.0",
         id,
@@ -900,6 +934,31 @@ function PluginIframeSandboxInner({
       }
     };
 
+    const reply = (
+      id: string | number | null | undefined,
+      payload: { result?: unknown; error?: { code: number; message: string } }
+    ) => {
+      if (id === undefined) return;
+      if (id !== null) {
+        const key = String(id);
+        const cache = recentRpcRef.current;
+        cache.set(key, { state: "done", payload, atMs: Date.now() });
+        if (cache.size > 128) {
+          const now = Date.now();
+          for (const [k, v] of cache) {
+            if (v.state === "done" && now - v.atMs > 15_000) {
+              cache.delete(k);
+            }
+          }
+          if (cache.size > 128) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) cache.delete(oldestKey);
+          }
+        }
+      }
+      postEnvelope(id, payload);
+    };
+
     const handleMessage = (event: MessageEvent) => {
       const targetWin = iframeRef.current?.contentWindow;
       if (!targetWin || event.source !== targetWin) {
@@ -908,6 +967,21 @@ function PluginIframeSandboxInner({
       const msg = event.data as JsonRpcRequest | null | undefined;
       if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || !msg.method) {
         return;
+      }
+      // Coalesce duplicate postMessage frames sharing the same request id.
+      if (msg.id !== undefined && msg.id !== null) {
+        const dedupKey = String(msg.id);
+        const existing = recentRpcRef.current.get(dedupKey);
+        if (existing) {
+          if (existing.state === "done" && Date.now() - existing.atMs < 15_000) {
+            postEnvelope(msg.id, existing.payload);
+            return;
+          }
+          if (existing.state === "inflight" && Date.now() - existing.atMs < 60_000) {
+            return;
+          }
+        }
+        recentRpcRef.current.set(dedupKey, { state: "inflight", atMs: Date.now() });
       }
       const method = msg.method;
       const params =
@@ -949,55 +1023,56 @@ function PluginIframeSandboxInner({
             typeof params.locale === "string" && params.locale.trim()
               ? params.locale.trim()
               : ctx?.locale ?? (typeof navigator !== "undefined" ? navigator.language : "en");
-          const officialDoc = isOfficialPluginId(pluginId) ? OFFICIAL_PLUGIN_DOCS[pluginId] : undefined;
-          const customDoc = pluginRegistry.getCustomManifest(pluginId);
-          const i18nMeta = customDoc?.i18n ?? officialDoc?.i18n;
-          const guide = customDoc?.guide ?? officialDoc?.guide;
-          const changelog = customDoc?.changelog ?? officialDoc?.changelog ?? [];
-          const supportedLocales = i18nMeta?.supported_locales?.length
-            ? i18nMeta.supported_locales
-            : ["en"];
-          const resolvedGuide = {
-            summary: resolvePluginLocalizedText(guide?.summary, reqLocale, "", 400),
-            sections: (guide?.sections ?? []).map((sec) => ({
-              id: sec.id,
-              title: resolvePluginLocalizedText(sec.title, reqLocale, sec.id, 80),
-              body: resolvePluginLocalizedMultilineText(sec.body, reqLocale, "", 2000),
-            })),
-          };
-          const resolvedChangelog = changelog.map((entry) => ({
-            version: entry.version,
-            date: entry.date,
-            changes: (entry.changes ?? []).map((c) => ({
-              type: c.type,
-              text: resolvePluginLocalizedText(c.text, reqLocale, "", 300),
-            })),
-          }));
-
-          if (method === "plugin.getDocs") {
-            reply(msg.id, {
-              result: {
-                locale: reqLocale,
-                supportedLocales,
-                guide: resolvedGuide,
-                changelog: resolvedChangelog,
-              },
-            });
-            return;
-          }
-
-          const localesDir = i18nMeta?.locales_dir || "locales";
-          const loadBundle = async (loc: string): Promise<Record<string, unknown> | null> => {
-            try {
-              const resp = await fetch(`${assetBaseUrlRef.current}/${localesDir}/${encodeURIComponent(loc)}.json`);
-              if (!resp.ok) return null;
-              const json = (await resp.json()) as Record<string, unknown>;
-              return json && typeof json === "object" ? json : null;
-            } catch {
-              return null;
-            }
-          };
           void (async () => {
+            const docsMap = isOfficialPluginId(pluginId) ? await loadOfficialPluginDocs() : {};
+            const officialDoc = isOfficialPluginId(pluginId) ? docsMap[pluginId] : undefined;
+            const customDoc = pluginRegistry.getCustomManifest(pluginId);
+            const i18nMeta = customDoc?.i18n ?? officialDoc?.i18n;
+            const guide = customDoc?.guide ?? officialDoc?.guide;
+            const changelog = customDoc?.changelog ?? officialDoc?.changelog ?? [];
+            const supportedLocales = i18nMeta?.supported_locales?.length
+              ? i18nMeta.supported_locales
+              : ["en"];
+            const resolvedGuide = {
+              summary: resolvePluginLocalizedText(guide?.summary, reqLocale, "", 400),
+              sections: (guide?.sections ?? []).map((sec) => ({
+                id: sec.id,
+                title: resolvePluginLocalizedText(sec.title, reqLocale, sec.id, 80),
+                body: resolvePluginLocalizedMultilineText(sec.body, reqLocale, "", 2000),
+              })),
+            };
+            const resolvedChangelog = changelog.map((entry) => ({
+              version: entry.version,
+              date: entry.date,
+              changes: (entry.changes ?? []).map((c) => ({
+                type: c.type,
+                text: resolvePluginLocalizedText(c.text, reqLocale, "", 300),
+              })),
+            }));
+
+            if (method === "plugin.getDocs") {
+              reply(msg.id, {
+                result: {
+                  locale: reqLocale,
+                  supportedLocales,
+                  guide: resolvedGuide,
+                  changelog: resolvedChangelog,
+                },
+              });
+              return;
+            }
+
+            const localesDir = i18nMeta?.locales_dir || "locales";
+            const loadBundle = async (loc: string): Promise<Record<string, unknown> | null> => {
+              try {
+                const resp = await fetch(`${assetBaseUrlRef.current}/${localesDir}/${encodeURIComponent(loc)}.json`);
+                if (!resp.ok) return null;
+                const json = (await resp.json()) as Record<string, unknown>;
+                return json && typeof json === "object" ? json : null;
+              } catch {
+                return null;
+              }
+            };
             const norm = reqLocale.replace(/_/g, "-");
             const matched =
               supportedLocales.find((l) => l.toLowerCase() === norm.toLowerCase()) ??
@@ -1485,7 +1560,11 @@ function PluginIframeSandboxInner({
             return;
           }
           reply(msg.id, {
-            result: setPluginInputPolicy(params as Partial<RuntimeInputPolicy>, ctx?.activeHostId),
+            result: setPluginInputPolicy(
+              params as Partial<RuntimeInputPolicy>,
+              ctx?.activeHostId,
+              pluginId
+            ),
           });
           return;
         }
@@ -1570,7 +1649,7 @@ function PluginIframeSandboxInner({
             reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
             return;
           }
-          reply(msg.id, { result: setPluginHudPolicy(params as Partial<RuntimeHudPolicy>) });
+          reply(msg.id, { result: setPluginHudPolicy(params as Partial<RuntimeHudPolicy>, pluginId) });
           return;
         }
 
@@ -1588,7 +1667,9 @@ function PluginIframeSandboxInner({
             reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
             return;
           }
-          reply(msg.id, { result: setPluginHudDockLayout(params as Partial<RuntimeHudDockLayout>) });
+          reply(msg.id, {
+            result: setPluginHudDockLayout(params as Partial<RuntimeHudDockLayout>, pluginId),
+          });
           return;
         }
 
@@ -1677,7 +1758,7 @@ function PluginIframeSandboxInner({
             });
             return;
           }
-          reply(msg.id, { result: setPluginNetworkPolicy(params) });
+          reply(msg.id, { result: setPluginNetworkPolicy(params, pluginId) });
           return;
         }
 
@@ -1693,7 +1774,7 @@ function PluginIframeSandboxInner({
             });
             return;
           }
-          reply(msg.id, { result: setPluginMediaQosPolicy(params) });
+          reply(msg.id, { result: setPluginMediaQosPolicy(params, pluginId) });
           return;
         }
 
@@ -2835,8 +2916,30 @@ function PluginIframeSandboxInner({
             return;
           }
           const streamId = typeof params.streamId === "string" ? params.streamId : "";
-          const dataBase64 = typeof params.dataBase64 === "string" ? params.dataBase64 : "";
-          const wr = writePluginBinaryStream(pluginId, streamId, dataBase64);
+          const rawBinary =
+            params.data instanceof Uint8Array || params.data instanceof ArrayBuffer
+              ? params.data
+              : params.bytes instanceof Uint8Array || params.bytes instanceof ArrayBuffer
+                ? params.bytes
+                : typeof params.dataBase64 === "string"
+                  ? params.dataBase64
+                  : "";
+          const comp =
+            params.compression === "gzip" || params.compression === "deflate"
+              ? params.compression
+              : "none";
+          if (comp !== "none" && typeof rawBinary !== "string") {
+            void compressPluginBinary(decodePluginBinaryBytes(rawBinary), comp)
+              .then((compressed) => {
+                const wr = writePluginBinaryStream(pluginId, streamId, compressed);
+                reply(msg.id, { result: { ...wr, compressed: true } });
+              })
+              .catch((err: unknown) =>
+                reply(msg.id, { error: { code: -32005, message: String(err) } })
+              );
+            return;
+          }
+          const wr = writePluginBinaryStream(pluginId, streamId, rawBinary);
           reply(msg.id, { result: wr });
           return;
         }
@@ -2860,7 +2963,14 @@ function PluginIframeSandboxInner({
             reply(msg.id, { error: { code: -32002, message: `schema must start with '${requiredPrefix}'` } });
             return;
           }
-          const dataBase64 = typeof params.dataBase64 === "string" ? params.dataBase64 : "";
+          const rawBinary =
+            params.data instanceof Uint8Array || params.data instanceof ArrayBuffer
+              ? params.data
+              : params.bytes instanceof Uint8Array || params.bytes instanceof ArrayBuffer
+                ? params.bytes
+                : typeof params.dataBase64 === "string"
+                  ? params.dataBase64
+                  : "";
           const comp =
             params.compression === "gzip" || params.compression === "deflate"
               ? params.compression
@@ -2869,8 +2979,15 @@ function PluginIframeSandboxInner({
             reply(msg.id, { result: { ok: true, queued: false } });
             return;
           }
-          void ctx
-            .onSendBinaryExt(schema, dataBase64, comp)
+          void (async () => {
+            const payloadBase64 =
+              comp !== "none"
+                ? encodePluginBinaryBase64(
+                    await compressPluginBinary(decodePluginBinaryBytes(rawBinary), comp)
+                  )
+                : encodePluginBinaryBase64(rawBinary);
+            await ctx.onSendBinaryExt!(schema, payloadBase64, comp);
+          })()
             .then(() => reply(msg.id, { result: { ok: true } }))
             .catch((err: unknown) =>
               reply(msg.id, { error: { code: -32005, message: String(err) } })

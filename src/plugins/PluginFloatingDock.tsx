@@ -1,5 +1,5 @@
 import { GripHorizontal, Maximize2, Minimize2, X } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
   PluginIframeSandbox,
@@ -25,6 +25,14 @@ function PluginFloatingDockInner({
     origX: number;
     origY: number;
   } | null>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+      cleanupDragRef.current = null;
+    };
+  }, []);
 
   if (panels.length === 0) return null;
 
@@ -47,6 +55,7 @@ function PluginFloatingDockInner({
             onPointerDown={(ev) => {
               const tgt = ev.target as HTMLElement | null;
               if (tgt?.closest("button")) return;
+              cleanupDragRef.current?.();
               dragRef.current = {
                 pluginId: panel.pluginId,
                 startX: ev.clientX,
@@ -61,13 +70,17 @@ function PluginFloatingDockInner({
                   y: dragRef.current.origY + (mv.clientY - dragRef.current.startY),
                 });
               };
-              const onUp = () => {
+              const onEnd = () => {
                 dragRef.current = null;
                 window.removeEventListener("pointermove", onMove);
-                window.removeEventListener("pointerup", onUp);
+                window.removeEventListener("pointerup", onEnd);
+                window.removeEventListener("pointercancel", onEnd);
+                cleanupDragRef.current = null;
               };
+              cleanupDragRef.current = onEnd;
               window.addEventListener("pointermove", onMove);
-              window.addEventListener("pointerup", onUp);
+              window.addEventListener("pointerup", onEnd);
+              window.addEventListener("pointercancel", onEnd);
             }}
           >
             <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium">

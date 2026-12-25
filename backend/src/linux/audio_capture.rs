@@ -304,7 +304,7 @@ impl LinuxAudioFrameFramer {
 
         while self.accum.len() >= LINUX_AUDIO_FRAME_SAMPLES {
             let frame = &self.accum[..LINUX_AUDIO_FRAME_SAMPLES];
-            let is_digital_silence = frame.iter().all(|&s| s == 0);
+            let is_digital_silence = frame.iter().all(|&s| s.unsigned_abs() <= 20);
             if is_digital_silence {
                 self.silent_frame_streak = self.silent_frame_streak.saturating_add(1);
             } else {
@@ -2224,14 +2224,14 @@ mod tests {
             .sqrt();
         assert!(rms > 2_000.0, "unexpectedly low RMS={rms}");
 
-        // `ImaAdpcmStereoEncoder` gates silence after a 2-frame tail (outer framer also gates
-        // after 10 frames / 200ms to skip encoder calls during sustained silence).
+        // `ImaAdpcmStereoEncoder` gates silence after an 8-frame (160ms) reverb-decay hangover
+        // (outer framer also gates after 10 frames / 200ms to skip encoder calls during sustained silence).
         let silence = vec![0u8; LINUX_AUDIO_FRAME_BYTES];
         out.clear();
         for _ in 0..15 {
             framer.push_pcm_s16le_bytes(&silence, &mut out);
         }
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 8);
         let last_tail_seq = out.last().unwrap().0;
         out.clear();
         for _ in 0..10 {

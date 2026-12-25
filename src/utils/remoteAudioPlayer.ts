@@ -67,6 +67,7 @@ export class RemoteAudioStreamPlayer {
   private gainNode: GainNode | null = null;
   private nextPlayTime = 0;
   private inFlightNodes = 0;
+  private activeNodes = new Set<AudioBufferSourceNode>();
   private lastResumeAttemptAt = 0;
   private lastPacketAtMs = 0;
   private idleSuspendTimer: number | null = null;
@@ -221,9 +222,28 @@ export class RemoteAudioStreamPlayer {
     }
   }
 
+  private clearActiveNodes() {
+    for (const node of this.activeNodes) {
+      node.onended = null;
+      try {
+        node.stop();
+      } catch {
+        // ignore if not started or already stopped
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeNodes.clear();
+    this.inFlightNodes = 0;
+  }
+
   public stop() {
     this.clearIdleSuspendTimer();
     this.pendingPackets.length = 0;
+    this.clearActiveNodes();
     this.nextPlayTime = 0;
     if (this.ctx && this.gainNode) {
       this.gainNode.gain.setValueAtTime(0.0, this.ctx.currentTime);
@@ -401,17 +421,23 @@ export class RemoteAudioStreamPlayer {
     }
 
     const now = ctx.currentTime;
-    if (this.nextPlayTime < now + 0.008 || this.nextPlayTime > now + 0.145) {
-      // 36ms interactive jitter cushion; clamp if drift exceeds 145ms so audio never lags video!
+    if (this.nextPlayTime > now + 0.145) {
+      // Stop queued nodes before clamping so ~110ms old audio never overlaps new audio.
+      this.clearActiveNodes();
+      this.nextPlayTime = now + 0.036;
+    } else if (this.nextPlayTime < now) {
+      // 36ms interactive jitter cushion after underrun.
       this.nextPlayTime = now + 0.036;
     }
 
     const src = ctx.createBufferSource();
     src.buffer = audioBuf;
     src.connect(gainNode);
-    this.inFlightNodes += 1;
+    this.activeNodes.add(src);
+    this.inFlightNodes = this.activeNodes.size;
     src.onended = () => {
-      this.inFlightNodes = Math.max(0, this.inFlightNodes - 1);
+      this.activeNodes.delete(src);
+      this.inFlightNodes = this.activeNodes.size;
       try {
         src.disconnect();
       } catch {
@@ -422,7 +448,8 @@ export class RemoteAudioStreamPlayer {
       src.start(this.nextPlayTime);
       this.nextPlayTime += audioBuf.duration;
     } catch {
-      this.inFlightNodes = Math.max(0, this.inFlightNodes - 1);
+      this.activeNodes.delete(src);
+      this.inFlightNodes = this.activeNodes.size;
       try {
         src.disconnect();
       } catch {
@@ -435,6 +462,7 @@ export class RemoteAudioStreamPlayer {
     this.disposed = true;
     this.clearIdleSuspendTimer();
     this.pendingPackets.length = 0;
+    this.clearActiveNodes();
     if (typeof window !== "undefined" && this.unlockHandler) {
       for (const evName of GESTURE_UNLOCK_EVENTS) {
         window.removeEventListener(evName, this.unlockHandler, { capture: true });

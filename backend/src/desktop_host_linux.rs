@@ -4295,7 +4295,9 @@ fn linux_capture_worker_loop() {
                     g = parked;
                     continue;
                 }
-                let m = g.monitor.clone().unwrap();
+                let Some(m) = g.monitor.clone() else {
+                    continue;
+                };
                 let fs = g.force_seed_frame;
                 let ep = g.capture_epoch;
                 g.force_seed_frame = false;
@@ -9159,10 +9161,11 @@ fn read_linux_clipboard_image_png(wl_mimes_hint: Option<&WlPasteOfferedMimes>) -
             read_bin,
             read_args,
             Duration::from_millis(900),
-            kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
-        ) && super::is_valid_png_bytes(&png_bytes)
+            16 * 1024 * 1024,
+        ) && let Some(fitted) = super::fit_clipboard_png_bytes(png_bytes)
+            && super::is_valid_png_bytes(&fitted)
         {
-            return Some(png_bytes);
+            return Some(fitted);
         }
     }
     None
@@ -11052,6 +11055,15 @@ pub fn maybe_wake_linux_dpms_display(reason: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn can_inject_ascii_password_cleanly_checks_printable_ascii() {
+        assert!(can_inject_ascii_password_cleanly("S3cur3! p@ss-Word_99"));
+        assert!(!can_inject_ascii_password_cleanly(""));
+        assert!(!can_inject_ascii_password_cleanly("pass\nword"));
+        assert!(!can_inject_ascii_password_cleanly("密码123"));
+        assert!(!can_inject_ascii_password_cleanly(&"a".repeat(1025)));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn niri_cache_probe_does_not_hold_mutex_or_publish_invalidated_result() {
@@ -11952,14 +11964,5 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert_eq!(compute_still_capture_backoff_fps(12, 2_500), 8);
         assert_eq!(compute_still_capture_backoff_fps(3, 10_000), 3);
         assert_eq!(compute_still_capture_backoff_fps(0, 0), 1);
-    }
-
-    #[test]
-    fn can_inject_ascii_password_cleanly_checks_printable_ascii() {
-        assert!(can_inject_ascii_password_cleanly("S3cur3! p@ss-Word_99"));
-        assert!(!can_inject_ascii_password_cleanly(""));
-        assert!(!can_inject_ascii_password_cleanly("pass\nword"));
-        assert!(!can_inject_ascii_password_cleanly("密码123"));
-        assert!(!can_inject_ascii_password_cleanly(&"a".repeat(1025)));
     }
 }

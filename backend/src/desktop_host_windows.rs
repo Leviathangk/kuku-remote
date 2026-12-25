@@ -494,6 +494,13 @@ unsafe extern "system" {
         wparam: usize,
         lparam: isize,
     ) -> i32;
+    fn PostMessageW(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> i32;
+    fn IsChild(hwnd_parent: *mut c_void, hwnd: *mut c_void) -> i32;
     fn RegisterPowerSettingNotification(
         h_recipient: *mut c_void,
         power_setting_guid: *const windows::core::GUID,
@@ -10889,6 +10896,27 @@ static WIN_PT_UIPI_CACHE_MS: std::sync::atomic::AtomicU64 =
 static WIN_PT_UIPI_CACHE_VAL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static WIN_WHEEL_TARGET_CACHE_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_WHEEL_TARGET_CACHE_ROOT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_WHEEL_TARGET_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_WHEEL_TARGET_CACHE_KIND: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static WIN_WHEEL_FG_CACHE_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_WHEEL_FG_CACHE_ROOT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_WHEEL_FG_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_WHEEL_FG_CACHE_KIND: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static WIN_WHEEL_ROUTING_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_WHEEL_ROUTING_MOUSE_POS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 #[repr(C)]
 struct WinSidAndAttributes {
     sid: *mut c_void,
@@ -11109,12 +11137,12 @@ fn packet_target_requires_uac_bridge(
     if foreground_window_exceeds_own_uipi_cached() {
         return true;
     }
-    // Route `HidKey` and `TextCommit` through the elevated UAC bridge when available for VMware /
-    // VM guest windows (`MKSEmbedded` etc.) so keyboard input reaches elevated/SYSTEM `vmware-vmx`.
-    if matches!(
-        packet,
-        KrpInputPacket::HidKey { .. } | KrpInputPacket::TextCommit(_)
-    ) && is_foreground_or_focus_vm_guest_window_cached()
+    // Route pointer, wheel, touch, trackpad gesture, keyboard, and text input through the
+    // elevated `SYSTEM` + `TokenUIAccess = 1` UAC bridge when available for VMware / VM guest
+    // windows (`MKSEmbedded`, `VMUIFrame`, etc.) so both guest input (`vmware-vmx` / `mkssandbox`)
+    // and outer-menu `ClipCursor(NULL)` escape clicks execute in a unified `TokenUIAccess = 1` context.
+    if super::is_windows_vm_guest_uac_bridge_packet(packet)
+        && is_foreground_or_focus_vm_guest_window_cached()
         && crate::win_service::is_uac_bridge_available_fast()
     {
         return true;
@@ -11167,6 +11195,38 @@ fn packet_target_requires_uac_bridge(
             &WIN_PT_UIPI_CACHE_VAL,
         ) {
             return true;
+        }
+        let prev_buttons = if state.routed_via_uac_bridge {
+            state.uac_bridge_buttons
+        } else {
+            state.last_buttons
+        };
+        if let KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons,
+            ..
+        } = packet
+            && (*buttons & !prev_buttons & 0x07) != 0
+            && !own_uia
+            && crate::win_service::is_uac_bridge_available_fast()
+        {
+            let mut clip_rc: RECT = unsafe { zeroed() };
+            if unsafe { GetClipCursor(&mut clip_rc) } != 0 {
+                let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+                let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }).max(1);
+                let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }).max(1);
+                if super::should_clear_host_clip_cursor(
+                    false,
+                    true,
+                    pt.x,
+                    pt.y,
+                    (clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom),
+                    (vx, vy, vx.saturating_add(vw), vy.saturating_add(vh)),
+                ) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -14864,7 +14924,7 @@ fn ensure_win_wasapi_loopback_worker() {
 
                         while accum.len() >= 960 {
                             let frame_slice = &accum[..960];
-                            let is_digital_silence = frame_slice.iter().all(|&s| s == 0);
+                            let is_digital_silence = frame_slice.iter().all(|&s| s.unsigned_abs() <= 20);
                             if is_digital_silence {
                                 silent_frame_streak = silent_frame_streak.saturating_add(1);
                             } else {
@@ -15642,6 +15702,43 @@ fn poke_winlogon_display_wake_if_needed(packet: &KrpInputPacket, prev_buttons: u
     }
 }
 
+fn record_win_remote_mouse_move_telemetry(
+    relative: bool,
+    x_or_dx: i32,
+    y_or_dy: i32,
+    inject_sx: i32,
+    inject_sy: i32,
+) {
+    let moved_px = if relative {
+        let rdx = i64::from(x_or_dx);
+        let rdy = i64::from(y_or_dy);
+        ((rdx.saturating_mul(rdx).saturating_add(rdy.saturating_mul(rdy))) as f64)
+            .sqrt()
+            .round() as u64
+    } else {
+        let mut dist = 0u64;
+        if let Ok(mut prev) = WIN_LAST_REMOTE_MOUSE_ABS_PX.lock() {
+            if let Some((px, py)) = *prev {
+                let adx = i64::from(inject_sx) - i64::from(px);
+                let ady = i64::from(inject_sy) - i64::from(py);
+                dist = ((adx.saturating_mul(adx).saturating_add(ady.saturating_mul(ady))) as f64)
+                    .sqrt()
+                    .round() as u64;
+                if dist >= 2 {
+                    *prev = Some((inject_sx, inject_sy));
+                }
+            } else {
+                *prev = Some((inject_sx, inject_sy));
+            }
+        }
+        dist
+    };
+    if moved_px >= if relative { 1 } else { 2 } {
+        WIN_REMOTE_MOUSE_DIST_PX.fetch_add(moved_px, Ordering::Relaxed);
+        WIN_LAST_REMOTE_MOUSE_MOVE_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+    }
+}
+
 pub fn dispatch_input(
     monitor: &DesktopMonitorInfo,
     state: &mut DesktopInputState,
@@ -15650,9 +15747,14 @@ pub fn dispatch_input(
     if !matches!(packet, KrpInputPacket::ReleaseAll) {
         let now_in_ms = win_monotonic_ms();
         WIN_LAST_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
+        let active_prev_buttons = if state.routed_via_uac_bridge {
+            state.uac_bridge_buttons
+        } else {
+            state.last_buttons
+        };
         if is_visual_mutating_input_packet_with_touch(
             packet,
-            state.last_buttons,
+            active_prev_buttons,
             state.multitouch_down,
         ) {
             WIN_LAST_VISUAL_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
@@ -15729,9 +15831,17 @@ fn dispatch_input_inner(
                 state.routed_via_uac_bridge = false;
                 state.uac_bridge_buttons = 0;
                 state.uac_bridge_mods = 0;
+                WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
                 let _ = crate::win_service::uac_bridge_dispatch_input(monitor, packet);
             }
         } else {
+            let was_routed_via_uac_bridge = state.routed_via_uac_bridge;
+            let prev_uac_bridge_buttons = state.uac_bridge_buttons;
+            let carried_mods = if was_routed_via_uac_bridge {
+                0
+            } else {
+                state.held_modifier_mask
+            };
             let target_requires_bridge = packet_target_requires_uac_bridge(monitor, state, packet);
             let next_bridge_mods = match packet {
                 KrpInputPacket::HidKey {
@@ -15740,10 +15850,10 @@ fn dispatch_input_inner(
                     modifiers,
                     ..
                 } => {
-                    let prev_bridge_mods = if state.routed_via_uac_bridge {
+                    let prev_bridge_mods = if was_routed_via_uac_bridge {
                         state.uac_bridge_mods
                     } else {
-                        state.held_modifier_mask
+                        carried_mods
                     };
                     super::compute_uac_bridge_next_mods(
                         prev_bridge_mods,
@@ -15752,16 +15862,24 @@ fn dispatch_input_inner(
                         *modifiers,
                     )
                 }
+                KrpInputPacket::PointerMouse { .. } | KrpInputPacket::WheelScroll { .. }
+                    if !was_routed_via_uac_bridge && carried_mods != 0 =>
+                {
+                    carried_mods
+                }
                 _ => state.uac_bridge_mods,
             };
             let next_bridge_buttons = match packet {
                 KrpInputPacket::PointerMouse { buttons, .. } => *buttons,
                 _ => state.uac_bridge_buttons,
             };
-            let bridge_interaction_still_held = state.routed_via_uac_bridge
+            let bridge_interaction_still_held = was_routed_via_uac_bridge
                 && match packet {
                     KrpInputPacket::PointerMouse { buttons, .. } => {
                         *buttons != 0 || state.uac_bridge_mods != 0
+                    }
+                    KrpInputPacket::WheelScroll { .. } => {
+                        state.uac_bridge_mods != 0 || state.uac_bridge_buttons != 0
                     }
                     KrpInputPacket::Multitouch { slots, .. } => {
                         slots.iter().any(|s| s.tracking_id >= 0 && s.pressure > 0)
@@ -15771,7 +15889,7 @@ fn dispatch_input_inner(
                     }
                     _ => false,
                 };
-            let completing_bridge_release = state.routed_via_uac_bridge
+            let completing_bridge_release = was_routed_via_uac_bridge
                 && match packet {
                     KrpInputPacket::PointerMouse { buttons, .. } => {
                         *buttons == 0
@@ -15791,13 +15909,14 @@ fn dispatch_input_inner(
                 target_requires_bridge || bridge_interaction_still_held || completing_bridge_release;
 
             if want_uac_bridge {
-                let bridge_ready = state.routed_via_uac_bridge
+                let bridge_ready = was_routed_via_uac_bridge
                     || crate::win_service::is_uac_bridge_available_fast();
                 let mut bridge_ok = false;
+                let mut bridge_ptr_target: Option<(f64, f64, i32, i32)> = None;
+                let mut bridge_escaped_clip_cursor = false;
                 if bridge_ready {
                     let mut entry_ok = true;
-                    if !state.routed_via_uac_bridge {
-                        let carried_mods = state.held_modifier_mask;
+                    if !was_routed_via_uac_bridge {
                         if state.last_buttons != 0
                             || state.multitouch_down
                             || state.held_modifier_mask != 0
@@ -15807,7 +15926,13 @@ fn dispatch_input_inner(
                             WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
                             state.multitouch_down = false;
                         }
-                        if matches!(packet, KrpInputPacket::HidKey { .. }) && carried_mods != 0 {
+                        if matches!(
+                            packet,
+                            KrpInputPacket::HidKey { .. }
+                                | KrpInputPacket::PointerMouse { .. }
+                                | KrpInputPacket::WheelScroll { .. }
+                        ) && carried_mods != 0
+                        {
                             for mod_hid in super::held_modifier_hid_usages_from_mask(carried_mods) {
                                 if !crate::win_service::uac_bridge_dispatch_input(
                                     monitor,
@@ -15825,6 +15950,106 @@ fn dispatch_input_inner(
                         }
                     }
                     if entry_ok {
+                        match packet {
+                            KrpInputPacket::PointerMouse {
+                                relative,
+                                buttons,
+                                x_or_dx,
+                                y_or_dy,
+                            } => {
+                                if !cfg!(test)
+                                    && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Relaxed)
+                                    && unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } == 0
+                                {
+                                    ensure_headless_virtual_mouse_present(true);
+                                }
+                                LAST_REMOTE_POINTER_INJECT_MS
+                                    .store(kuku_remote::now_epoch_ms(), Ordering::Release);
+                                let (mx, my, sx, sy) = if !*relative {
+                                    let (mx, my) =
+                                        super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                                    (mx, my, mx.round() as i32, my.round() as i32)
+                                } else {
+                                    let mut cur_pt = POINT { x: 0, y: 0 };
+                                    if !cfg!(test) {
+                                        unsafe {
+                                            let _ = GetCursorPos(&mut cur_pt);
+                                        }
+                                    }
+                                    let sx = cur_pt.x.saturating_add(*x_or_dx);
+                                    let sy = cur_pt.y.saturating_add(*y_or_dy);
+                                    (f64::from(sx), f64::from(sy), sx, sy)
+                                };
+                                let prev_btns = if was_routed_via_uac_bridge {
+                                    prev_uac_bridge_buttons
+                                } else {
+                                    0
+                                };
+                                if !cfg!(test)
+                                    && !*relative
+                                    && (*buttons & !prev_btns & 0x07) != 0
+                                    && WIN_SMART_RELATIVE_DETECTOR.get().is_some()
+                                {
+                                    let mut clip_rc: RECT = unsafe { zeroed() };
+                                    if unsafe { GetClipCursor(&mut clip_rc) } != 0 {
+                                        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                                        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+                                        let vw =
+                                            (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }).max(1);
+                                        let vh =
+                                            (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }).max(1);
+                                        bridge_escaped_clip_cursor =
+                                            super::should_clear_host_clip_cursor(
+                                                false,
+                                                true,
+                                                sx,
+                                                sy,
+                                                (
+                                                    clip_rc.left,
+                                                    clip_rc.top,
+                                                    clip_rc.right,
+                                                    clip_rc.bottom,
+                                                ),
+                                                (vx, vy, vx.saturating_add(vw), vy.saturating_add(vh)),
+                                            );
+                                    }
+                                }
+                                maybe_dodge_host_guard_from_remote_pointer(sx, sy);
+                                bridge_ptr_target = Some((mx, my, sx, sy));
+                            }
+                            KrpInputPacket::Multitouch { normalized, slots } => {
+                                if let Some(s) =
+                                    slots.iter().find(|s| s.tracking_id >= 0 && s.pressure > 0)
+                                {
+                                    LAST_REMOTE_POINTER_INJECT_MS
+                                        .store(kuku_remote::now_epoch_ms(), Ordering::Release);
+                                    let (sx, sy) = if *normalized {
+                                        let (mx, my) = super::map_pointer_to_monitor(
+                                            monitor,
+                                            s.x as i32,
+                                            s.y as i32,
+                                        );
+                                        (mx.round() as i32, my.round() as i32)
+                                    } else {
+                                        (
+                                            monitor.origin_x.saturating_add(s.x as i32),
+                                            monitor.origin_y.saturating_add(s.y as i32),
+                                        )
+                                    };
+                                    maybe_dodge_host_guard_from_remote_pointer(sx, sy);
+                                }
+                            }
+                            KrpInputPacket::WheelScroll { .. } => {
+                                let mut cursor_pt = POINT { x: 0, y: 0 };
+                                if !cfg!(test) && unsafe { GetCursorPos(&mut cursor_pt) } != 0 {
+                                    maybe_dodge_host_guard_from_remote_pointer(
+                                        cursor_pt.x,
+                                        cursor_pt.y,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                         bridge_ok = crate::win_service::uac_bridge_dispatch_input(monitor, packet);
                     }
                 }
@@ -15833,26 +16058,91 @@ fn dispatch_input_inner(
                         && !target_requires_bridge
                         && !bridge_interaction_still_held
                     {
-                        let _ = crate::win_service::uac_bridge_dispatch_input(
-                            monitor,
-                            &KrpInputPacket::ReleaseAll,
-                        );
+                        if next_bridge_buttons != 0 || next_bridge_mods != 0 {
+                            let _ = crate::win_service::uac_bridge_dispatch_input(
+                                monitor,
+                                &KrpInputPacket::ReleaseAll,
+                            );
+                        }
                         state.routed_via_uac_bridge = false;
                         state.uac_bridge_buttons = 0;
                         state.uac_bridge_mods = 0;
+                        WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
                     } else {
                         state.routed_via_uac_bridge = true;
                         state.uac_bridge_buttons = next_bridge_buttons;
                         state.uac_bridge_mods = next_bridge_mods;
                     }
-                    if matches!(packet, KrpInputPacket::HidKey { .. }) {
-                        maybe_log_win_hid_key_diag(true, true);
+                    match packet {
+                        KrpInputPacket::PointerMouse {
+                            relative,
+                            buttons,
+                            x_or_dx,
+                            y_or_dy,
+                        } => {
+                            let (mx, my, sx, sy) = bridge_ptr_target.unwrap_or_else(|| {
+                                let (mx, my) =
+                                    super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                                (mx, my, mx.round() as i32, my.round() as i32)
+                            });
+                            if !*relative {
+                                state.last_abs_x = mx;
+                                state.last_abs_y = my;
+                                state.seeded_abs = true;
+                            }
+                            if bridge_escaped_clip_cursor
+                                && let Some(det) = WIN_SMART_RELATIVE_DETECTOR.get()
+                                && let Ok(mut guard) = det.lock()
+                            {
+                                *guard = super::WinSmartRelativeCursorDetector::default();
+                            }
+                            let prev_btns = if was_routed_via_uac_bridge {
+                                prev_uac_bridge_buttons
+                            } else {
+                                0
+                            };
+                            let left_now = (*buttons & 0x01) != 0 && state.routed_via_uac_bridge;
+                            if left_now && (prev_btns & 0x01) == 0 {
+                                WIN_DRAG_DOWN_X.store(sx, Ordering::Relaxed);
+                                WIN_DRAG_DOWN_Y.store(sy, Ordering::Relaxed);
+                            }
+                            WIN_DRAG_LEFT_HELD.store(left_now, Ordering::Release);
+                            // Keep user-process `state.last_buttons == 0` while routed via the
+                            // UAC bridge so `state.uac_bridge_buttons` exclusively owns bridge
+                            // button state without double-releasing or swallowing direct clicks.
+                            state.last_buttons = 0;
+                            record_win_remote_mouse_move_telemetry(
+                                *relative, *x_or_dx, *y_or_dy, sx, sy,
+                            );
+                        }
+                        KrpInputPacket::HidKey { pressed, .. } => {
+                            if *pressed {
+                                WIN_LAST_REMOTE_KEY_MS
+                                    .store(win_monotonic_ms(), Ordering::Relaxed);
+                            }
+                            maybe_log_win_hid_key_diag(true, true);
+                        }
+                        KrpInputPacket::TextCommit(text) => {
+                            if !text.is_empty() {
+                                WIN_LAST_REMOTE_KEY_MS
+                                    .store(win_monotonic_ms(), Ordering::Relaxed);
+                            }
+                        }
+                        _ => {}
                     }
                     return Ok(());
                 }
                 state.routed_via_uac_bridge = false;
                 state.uac_bridge_buttons = 0;
                 state.uac_bridge_mods = 0;
+                WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
+                if was_routed_via_uac_bridge && prev_uac_bridge_buttons != 0 {
+                    let _ = crate::win_service::uac_bridge_dispatch_input(
+                        monitor,
+                        &KrpInputPacket::ReleaseAll,
+                    );
+                    state.last_buttons = prev_uac_bridge_buttons;
+                }
                 static LAST_WIN_UIPI_FG_DIAG_MS: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let now_ms = win_monotonic_ms();
@@ -15876,6 +16166,7 @@ fn dispatch_input_inner(
                 state.routed_via_uac_bridge = false;
                 state.uac_bridge_buttons = 0;
                 state.uac_bridge_mods = 0;
+                WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
                 let _ = crate::win_service::uac_bridge_dispatch_input(
                     monitor,
                     &KrpInputPacket::ReleaseAll,
@@ -15950,31 +16241,6 @@ fn dispatch_input_inner(
                         (vy + vh) as i32,
                     )),
                 )
-            };
-            let moved_px = if *relative {
-                let rdx = i64::from(*x_or_dx);
-                let rdy = i64::from(*y_or_dy);
-                ((rdx.saturating_mul(rdx).saturating_add(rdy.saturating_mul(rdy))) as f64)
-                    .sqrt()
-                    .round() as u64
-            } else {
-                let mut dist = 0u64;
-                if let Ok(mut prev) = WIN_LAST_REMOTE_MOUSE_ABS_PX.lock() {
-                    if let Some((px, py)) = *prev {
-                        let adx = i64::from(inject_sx) - i64::from(px);
-                        let ady = i64::from(inject_sy) - i64::from(py);
-                        dist = ((adx.saturating_mul(adx).saturating_add(ady.saturating_mul(ady)))
-                            as f64)
-                            .sqrt()
-                            .round() as u64;
-                        if dist >= 2 {
-                            *prev = Some((inject_sx, inject_sy));
-                        }
-                    } else {
-                        *prev = Some((inject_sx, inject_sy));
-                    }
-                }
-                dist
             };
             maybe_dodge_host_guard_from_remote_pointer(inject_sx, inject_sy);
             let prev = state.last_buttons;
@@ -16151,9 +16417,10 @@ fn dispatch_input_inner(
             }
             if !send_inputs(&batch) {
                 send_blocked = true;
-            } else if moved_px >= if *relative { 1 } else { 2 } {
-                WIN_REMOTE_MOUSE_DIST_PX.fetch_add(moved_px, Ordering::Relaxed);
-                WIN_LAST_REMOTE_MOUSE_MOVE_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+            } else {
+                record_win_remote_mouse_move_telemetry(
+                    *relative, *x_or_dx, *y_or_dy, inject_sx, inject_sy,
+                );
             }
         }
         KrpInputPacket::Multitouch { normalized, slots } => {
@@ -16364,15 +16631,30 @@ fn dispatch_input_inner(
             line_units,
             dx,
             dy,
-            ..
+            phase_flags,
         } => {
-            if !cfg!(test) {
-                let mut pt = POINT { x: 0, y: 0 };
-                if unsafe { GetCursorPos(&mut pt) } != 0 {
-                    maybe_dodge_host_guard_from_remote_pointer(pt.x, pt.y);
-                }
+            let mut cursor_pt = POINT { x: 0, y: 0 };
+            let has_cursor_pt =
+                !cfg!(test) && unsafe { GetCursorPos(&mut cursor_pt) } != 0;
+            if has_cursor_pt {
+                maybe_dodge_host_guard_from_remote_pointer(cursor_pt.x, cursor_pt.y);
             }
-            let (v_opt, h_opt) = compute_windows_wheel_deltas(*line_units, *dx, *dy);
+            let wheel_target = if cfg!(test) {
+                WinWheelTargetInfo::default()
+            } else {
+                inspect_win_wheel_target(has_cursor_pt.then_some(cursor_pt))
+            };
+            let (raw_v, raw_h) = compute_windows_wheel_deltas(*line_units, *dx, *dy);
+            let now_ms = if cfg!(test) { 1 } else { win_monotonic_ms() };
+            let (v_opt, h_opt) = super::quantize_windows_wheel_detents(
+                &mut state.win_wheel_quantizer,
+                raw_v,
+                raw_h,
+                *phase_flags,
+                *line_units,
+                wheel_target.quantize_120,
+                now_ms,
+            );
             let mut batch = Vec::with_capacity(2);
             if let Some(v) = v_opt {
                 batch.push(INPUT {
@@ -16404,8 +16686,57 @@ fn dispatch_input_inner(
                     },
                 });
             }
-            if !send_inputs(&batch) {
-                send_blocked = true;
+            if !batch.is_empty() {
+                let mut posted_direct = false;
+                if !cfg!(test) && !wheel_target.direct_post_child_hwnd.is_null() {
+                    const WM_MOUSEWHEEL: u32 = 0x020A;
+                    const WM_MOUSEHWHEEL: u32 = 0x020E;
+                    let mut post_ok = true;
+                    if let Some(v) = v_opt {
+                        let (wparam, lparam) = super::encode_win_mousewheel_message_params(
+                            v,
+                            state.last_buttons,
+                            state.held_modifier_mask,
+                            cursor_pt.x,
+                            cursor_pt.y,
+                        );
+                        if unsafe {
+                            PostMessageW(
+                                wheel_target.direct_post_child_hwnd,
+                                WM_MOUSEWHEEL,
+                                wparam,
+                                lparam,
+                            )
+                        } == 0
+                        {
+                            post_ok = false;
+                        }
+                    }
+                    if post_ok && let Some(h) = h_opt {
+                        let (wparam, lparam) = super::encode_win_mousewheel_message_params(
+                            h,
+                            state.last_buttons,
+                            state.held_modifier_mask,
+                            cursor_pt.x,
+                            cursor_pt.y,
+                        );
+                        if unsafe {
+                            PostMessageW(
+                                wheel_target.direct_post_child_hwnd,
+                                WM_MOUSEHWHEEL,
+                                wparam,
+                                lparam,
+                            )
+                        } == 0
+                        {
+                            post_ok = false;
+                        }
+                    }
+                    posted_direct = post_ok;
+                }
+                if !posted_direct && !send_inputs(&batch) {
+                    send_blocked = true;
+                }
             }
         }
         KrpInputPacket::TrackpadGesture {
@@ -16843,6 +17174,7 @@ fn release_all_modifiers_with_state_ex(
             st.held_modifier_mask = 0;
             st.fn_globe_held = false;
             st.pinch_zoom_accum = 0.0;
+            st.win_wheel_quantizer = super::WinWheelDetentQuantizer::default();
         }
         cancel_all_active_win_touches(reset_touch_init);
         return true;
@@ -16923,6 +17255,7 @@ fn release_all_modifiers_with_state_ex(
         st.held_modifier_mask = 0;
         st.fn_globe_held = false;
         st.pinch_zoom_accum = 0.0;
+        st.win_wheel_quantizer = super::WinWheelDetentQuantizer::default();
         b
     } else {
         let mut b = 0u8;
@@ -17073,6 +17406,171 @@ fn compute_windows_wheel_deltas(
         None
     };
     (v_delta, h_delta)
+}
+
+#[derive(Clone, Copy, Default)]
+struct WinWheelTargetInfo {
+    quantize_120: bool,
+    direct_post_child_hwnd: *mut c_void,
+}
+
+fn classify_win_wheel_hwnd_uncached(hwnd: *mut c_void, root: *mut c_void) -> u32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    let hit_cls = win_hwnd_class_name(hwnd);
+    if super::is_windows_android_emulator_window_class(&hit_cls) {
+        return 2;
+    }
+    if super::is_windows_vm_guest_window_class(&hit_cls) {
+        return 1;
+    }
+    if !root.is_null() && root != hwnd {
+        let root_cls = win_hwnd_class_name(root);
+        if super::is_windows_android_emulator_window_class(&root_cls) {
+            return 2;
+        }
+        if super::is_windows_vm_guest_window_class(&root_cls) {
+            return 1;
+        }
+    }
+    let hit_exe = win_hwnd_exe_basename(hwnd);
+    if super::is_windows_android_emulator_process_name(&hit_exe) {
+        return 2;
+    }
+    if super::is_windows_vm_guest_process_name(&hit_exe) {
+        return 1;
+    }
+    if !root.is_null() && root != hwnd {
+        let root_exe = win_hwnd_exe_basename(root);
+        if super::is_windows_android_emulator_process_name(&root_exe) {
+            return 2;
+        }
+        if super::is_windows_vm_guest_process_name(&root_exe) {
+            return 1;
+        }
+    }
+    0
+}
+
+fn classify_win_wheel_hwnd_cached_with(
+    hwnd: *mut c_void,
+    root: *mut c_void,
+    cache_hwnd: &std::sync::atomic::AtomicUsize,
+    cache_root: &std::sync::atomic::AtomicUsize,
+    cache_ms: &std::sync::atomic::AtomicU64,
+    cache_kind: &std::sync::atomic::AtomicU32,
+) -> u32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    let hwnd_key = hwnd as usize;
+    let root_key = root as usize;
+    let now_ms = win_monotonic_ms();
+    let prev_ms = cache_ms.load(Ordering::Acquire);
+    if prev_ms > 0
+        && now_ms.saturating_sub(prev_ms) < 400
+        && cache_hwnd.load(Ordering::Acquire) == hwnd_key
+        && cache_root.load(Ordering::Acquire) == root_key
+    {
+        return cache_kind.load(Ordering::Acquire);
+    }
+    let kind = classify_win_wheel_hwnd_uncached(hwnd, root);
+    cache_hwnd.store(hwnd_key, Ordering::Release);
+    cache_root.store(root_key, Ordering::Release);
+    cache_kind.store(kind, Ordering::Release);
+    cache_ms.store(now_ms.max(1), Ordering::Release);
+    kind
+}
+
+fn win_mouse_wheel_routes_to_mouse_pos_cached() -> bool {
+    const SPI_GETMOUSEWHEELROUTING: u32 = 0x201C;
+    const MOUSEWHEEL_ROUTING_MOUSE_POS: u32 = 2;
+    let now_ms = win_monotonic_ms();
+    let prev_ms = WIN_WHEEL_ROUTING_CACHE_MS.load(Ordering::Acquire);
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 2_000 {
+        return WIN_WHEEL_ROUTING_MOUSE_POS.load(Ordering::Acquire);
+    }
+    let mut routing: u32 = 0;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEWHEELROUTING,
+            0,
+            (&mut routing as *mut u32).cast::<c_void>(),
+            0,
+        )
+    };
+    let routes_to_mouse_pos = ok != 0 && routing == MOUSEWHEEL_ROUTING_MOUSE_POS;
+    WIN_WHEEL_ROUTING_MOUSE_POS.store(routes_to_mouse_pos, Ordering::Release);
+    WIN_WHEEL_ROUTING_CACHE_MS.store(now_ms.max(1), Ordering::Release);
+    routes_to_mouse_pos
+}
+
+fn inspect_win_wheel_target(pt: Option<POINT>) -> WinWheelTargetInfo {
+    const GA_ROOT: u32 = 2;
+    unsafe {
+        let hit = pt.map(|p| WindowFromPoint(p)).unwrap_or(ptr::null_mut());
+        let root_hit = if !hit.is_null() {
+            let r = GetAncestor(hit, GA_ROOT);
+            if r.is_null() { hit } else { r }
+        } else {
+            ptr::null_mut()
+        };
+        let mut kind = classify_win_wheel_hwnd_cached_with(
+            hit,
+            root_hit,
+            &WIN_WHEEL_TARGET_CACHE_HWND,
+            &WIN_WHEEL_TARGET_CACHE_ROOT,
+            &WIN_WHEEL_TARGET_CACHE_MS,
+            &WIN_WHEEL_TARGET_CACHE_KIND,
+        );
+        if kind == 0 {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != hit && fg != root_hit {
+                let root_fg = {
+                    let r = GetAncestor(fg, GA_ROOT);
+                    if r.is_null() { fg } else { r }
+                };
+                kind = classify_win_wheel_hwnd_cached_with(
+                    fg,
+                    root_fg,
+                    &WIN_WHEEL_FG_CACHE_HWND,
+                    &WIN_WHEEL_FG_CACHE_ROOT,
+                    &WIN_WHEEL_FG_CACHE_MS,
+                    &WIN_WHEEL_FG_CACHE_KIND,
+                );
+            }
+            if kind == 0 && is_foreground_or_focus_vm_guest_window_cached() {
+                kind = 1;
+            }
+        }
+        let mut direct_post_child_hwnd = ptr::null_mut();
+        if kind == 2
+            && !hit.is_null()
+            && !root_hit.is_null()
+            && hit != root_hit
+            && !win_mouse_wheel_routes_to_mouse_pos_cached()
+        {
+            let fg = GetForegroundWindow();
+            let root_fg = if !fg.is_null() {
+                let r = GetAncestor(fg, GA_ROOT);
+                if r.is_null() { fg } else { r }
+            } else {
+                ptr::null_mut()
+            };
+            let (_, focus) = query_gui_thread_active_and_focus_hwnds(0);
+            if root_fg == root_hit
+                && focus != hit
+                && (focus.is_null() || IsChild(hit, focus) == 0)
+            {
+                direct_post_child_hwnd = hit;
+            }
+        }
+        WinWheelTargetInfo {
+            quantize_120: kind != 0,
+            direct_post_child_hwnd,
+        }
+    }
 }
 
 fn make_unicode_input(unit: u16, key_up: bool) -> INPUT {
@@ -22235,6 +22733,24 @@ mod win_unit_tests {
         assert_eq!(
             compute_windows_wheel_deltas(false, 120.0, 0.0),
             (None, Some(-120))
+        );
+
+        // 1b. Android emulator / VM guest 120-WHEEL_DELTA quantization end-to-end:
+        // legacy -115 & DPI-scaled -80 promote to -120; mobile -26 accumulates 5 ticks -> -120.
+        let mut q = super::WinWheelDetentQuantizer::default();
+        let (rv_legacy, rh_legacy) = compute_windows_wheel_deltas(false, 0.0, -115.0);
+        assert_eq!(
+            super::quantize_windows_wheel_detents(
+                &mut q, rv_legacy, rh_legacy, 0, false, true, 100
+            ),
+            (Some(-120), None)
+        );
+        let (rv_dpi150, rh_dpi150) = compute_windows_wheel_deltas(false, 0.0, -80.0);
+        assert_eq!(
+            super::quantize_windows_wheel_detents(
+                &mut q, rv_dpi150, rh_dpi150, 0, false, true, 150
+            ),
+            (Some(-120), None)
         );
 
         // 2. Surrogate pair `[hi_down, lo_down, lo_up, hi_up]` + 16-UTF16-unit chunking

@@ -46,6 +46,24 @@ export interface PluginSlotManifestEntry {
   ui?: PluginSlotUiMeta;
 }
 
+export interface CustomPluginSettingOption {
+  value: string;
+  label?: Record<string, string>;
+}
+
+export interface CustomPluginSettingField {
+  key: string;
+  type: PluginSettingFieldType;
+  scope: PluginSettingScope;
+  default: boolean | number | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: CustomPluginSettingOption[];
+  label?: Record<string, string>;
+  description?: Record<string, string>;
+}
+
 export interface PluginSlotDynamicState {
   label?: Record<string, string> | string;
   tooltip?: Record<string, string> | string;
@@ -183,6 +201,7 @@ export interface InstalledCustomPluginManifest {
   permissions: string[];
   declaredDomains?: string[];
   slots: PluginSlotManifestEntry[];
+  settingsSchema?: CustomPluginSettingField[];
   i18n?: PluginI18nMeta;
   guide?: PluginGuideData;
   changelog?: PluginChangelogEntryData[];

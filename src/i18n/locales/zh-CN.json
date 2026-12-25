@@ -1310,6 +1310,7 @@
     "winEncoderSavedToast": "编码器偏好已保存，下一帧自动生效",
     "hybridGfxLabsSectionTitle": "实验性功能 (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX 已自动回退至经典视频编码（{reason}）",
+    "degradedP2pSwitchedRelayToast": "检测到 P2P 延迟过高，已自动切换至中继线路",
     "telemGfxMode": "GFX 模式",
     "telemSharpCoverage": "无损锐化覆盖率",
     "telemTilePerf": "图块带宽 / 解码",
@@ -3713,7 +3714,18 @@
     "dismissOnlyBtn": "我知道了（不反馈）",
     "sendFeedbackBtn": "发送反馈帮助修复",
     "submittingBtn": "正在发送…",
-    "feedbackSubmittedToast": "已提交版本回退反馈（工单 {id}）"
+    "feedbackSubmittedToast": "已提交版本回退反馈（工单 {id}）",
+    "historyBtn": "历史版本",
+    "historyTitle": "历史版本与手动回退",
+    "historyDesc": "整包原生升级不保留本地热回退快照。您可以在下方手动下载并重新安装较旧的官方版本。",
+    "historyAndroidHint": "Android 安装旧版 APK 前必须先卸载当前版本；您的云端账号与绑定设备不会丢失，但仅保存在本机的设置与系统权限需要重新配置。",
+    "historySkipTip": "降级完成后，建议在更新提示中点击“跳过此版本”，避免再次自动升级到问题版本。",
+    "historyPlatformLabel": "当前平台：{platform}",
+    "historyLoading": "正在加载历史版本…",
+    "historyEmpty": "暂未获取到更早的历史版本，您可以前往 GitHub Releases 查看全部版本。",
+    "historyCdnBtn": "CDN 下载",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "查看全部 GitHub 版本"
   },
   "oauthBind": {
     "cardTitle": "第三方账号绑定",

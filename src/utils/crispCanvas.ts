@@ -129,7 +129,6 @@ export class CrispFrameRenderer {
   private last2dFrameH = 0;
   private offscreen2dHasFrame = false;
   private offscreen2dDirtyFromMain = false;
-  private lastOffscreen2dBlitAt = 0;
   private glFailed = false;
   private webglTainted = false;
   private hybridEnabled = false;
@@ -2990,18 +2989,16 @@ void main() {
         }
       }
       if (!this.isAndroid && !this.isIos) {
-        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
         const dimsChanged =
           !this.offscreen2dCanvas ||
           this.offscreen2dCanvas.width !== w ||
           this.offscreen2dCanvas.height !== h;
-        if (targetW === w && targetH === h && !dimsChanged && this.offscreen2dHasFrame) {
+        if (targetW === w && targetH === h) {
+          if (dimsChanged) {
+            this.offscreen2dHasFrame = false;
+          }
           this.offscreen2dDirtyFromMain = true;
-        } else if (
-          dimsChanged ||
-          !this.offscreen2dHasFrame ||
-          now - this.lastOffscreen2dBlitAt >= 1000
-        ) {
+        } else if (dimsChanged || !this.offscreen2dHasFrame) {
           const offCtx = this.ensureOffscreen2dSurface(w, h);
           if (offCtx) {
             try {
@@ -3012,11 +3009,12 @@ void main() {
               }
               this.offscreen2dHasFrame = true;
               this.offscreen2dDirtyFromMain = false;
-              this.lastOffscreen2dBlitAt = now;
             } catch {
               // ignore transient offscreen copy failure
             }
           }
+        } else {
+          this.offscreen2dDirtyFromMain = true;
         }
       }
       return;
@@ -3206,7 +3204,9 @@ void main() {
       } else {
         this.hybridDiagMaskedFrames++;
       }
-      this.drawWebGLQuad(gl, w, h, isPix, sharpen);
+      if (present) {
+        this.drawWebGLQuad(gl, w, h, isPix, sharpen);
+      }
       return;
     }
 

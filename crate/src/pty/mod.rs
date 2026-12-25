@@ -333,6 +333,13 @@ impl Drop for PtySessionManager {
     }
 }
 
+#[cfg(not(test))]
+impl Drop for PtySessionManager {
+    fn drop(&mut self) {
+        self.close_non_persistent_terminals();
+    }
+}
+
 impl PtySessionManager {
     pub fn new() -> Self {
         #[cfg(test)]
@@ -812,6 +819,31 @@ impl PtySessionManager {
             }
         }
         self.broadcast_metadata();
+    }
+
+    /// Reaps all non-persistent (`persistent == false`) terminal child processes while leaving
+    /// persistent (`persistent == true`) `kuku-mux` sessions untouched.
+    pub fn close_non_persistent_terminals(&self) {
+        let to_close: Vec<String> = self
+            .sessions
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, entry)| {
+                        entry
+                            .gate
+                            .state
+                            .lock()
+                            .map(|st| !st.persistent)
+                            .unwrap_or(false)
+                    })
+                    .map(|(tid, _)| tid.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tid in to_close {
+            let _ = self.close_terminal(&tid, true);
+        }
     }
 
     /// Writes upstream stdin bytes from `OP_TERM_DATA` (`0x20`) into the session mapped to `(viewer, term_num)`.
@@ -5272,6 +5304,10 @@ fn finalize_exited_session(
     if let Ok(mut st) = gate.state.lock() {
         st.exited = true;
         st.exit_code = exit_code;
+        st.raw_ring.clear();
+        st.raw_ring.shrink_to_fit();
+        st.ring_start_offset = st.current_offset;
+        st.vt.cap_scrollback(500);
         closed_by_user = st.closed_by_user;
         for v in st.viewers.values() {
             attached.push((v.term_num, v.tx.clone()));

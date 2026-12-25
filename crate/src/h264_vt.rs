@@ -1562,6 +1562,121 @@ unsafe fn convert_rgba_band_to_nv12_ssse3(
     }
 }
 
+/// Bit-exact ARM64 NEON BT.709 studio-swing `RGBA -> NV12` row-pair kernel (`8x2` pixels per step).
+#[cfg(all(
+    target_arch = "aarch64",
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux",
+        test
+    )
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn convert_rgba_band_to_nv12_neon(
+    rgba: &[u8],
+    src_stride: usize,
+    ew: usize,
+    dst_stride: usize,
+    y_start_row: usize,
+    y_band: &mut [u8],
+    uv_band: &mut [u8],
+) {
+    use std::arch::aarch64::*;
+    let band_rows = y_band.len() / dst_stride;
+    let neon_w = ew & !7usize;
+    unsafe {
+        let k_yr = vdup_n_u8(47);
+        let k_yg = vdup_n_u8(157);
+        let k_yb = vdup_n_u8(16);
+        let y_round = vdupq_n_u16(128);
+        let y_off = vdupq_n_u16(16);
+        let y_min = vdupq_n_u16(16);
+        let y_max = vdupq_n_u16(235);
+
+        let k_ur = vdup_n_s16(-26);
+        let k_ug = vdup_n_s16(-87);
+        let k_ub = vdup_n_s16(112);
+        let k_vr = vdup_n_s16(112);
+        let k_vg = vdup_n_s16(-102);
+        let k_vb = vdup_n_s16(-10);
+        let uv_round = vdup_n_s16(128);
+        let uv_off = vdup_n_s16(128);
+        let uv_min = vdup_n_s16(16);
+        let uv_max = vdup_n_s16(240);
+
+        for local_py in (0..band_rows).step_by(2) {
+            let py = y_start_row + local_py;
+            let r0 = &rgba[py * src_stride..py * src_stride + ew * 4];
+            let r1 = &rgba[(py + 1) * src_stride..(py + 1) * src_stride + ew * 4];
+            let (y_full0, y_full1) =
+                y_band[local_py * dst_stride..(local_py + 2) * dst_stride].split_at_mut(dst_stride);
+            let uv_full =
+                &mut uv_band[(local_py / 2) * dst_stride..(local_py / 2 + 1) * dst_stride];
+
+            let mut px = 0usize;
+            while px < neon_w {
+                let p0 = vld4_u8(r0.as_ptr().add(px * 4));
+                let p1 = vld4_u8(r1.as_ptr().add(px * 4));
+
+                let y0_acc = vaddq_u16(
+                    vaddq_u16(vmull_u8(p0.0, k_yr), vmull_u8(p0.1, k_yg)),
+                    vaddq_u16(vmull_u8(p0.2, k_yb), y_round),
+                );
+                let y0 = vmovn_u16(vminq_u16(vmaxq_u16(vaddq_u16(vshrq_n_u16::<8>(y0_acc), y_off), y_min), y_max));
+                vst1_u8(y_full0.as_mut_ptr().add(px), y0);
+
+                let y1_acc = vaddq_u16(
+                    vaddq_u16(vmull_u8(p1.0, k_yr), vmull_u8(p1.1, k_yg)),
+                    vaddq_u16(vmull_u8(p1.2, k_yb), y_round),
+                );
+                let y1 = vmovn_u16(vminq_u16(vmaxq_u16(vaddq_u16(vshrq_n_u16::<8>(y1_acc), y_off), y_min), y_max));
+                vst1_u8(y_full1.as_mut_ptr().add(px), y1);
+
+                let r_avg = vreinterpret_s16_u16(vrshr_n_u16::<2>(vadd_u16(vpaddl_u8(p0.0), vpaddl_u8(p1.0))));
+                let g_avg = vreinterpret_s16_u16(vrshr_n_u16::<2>(vadd_u16(vpaddl_u8(p0.1), vpaddl_u8(p1.1))));
+                let b_avg = vreinterpret_s16_u16(vrshr_n_u16::<2>(vadd_u16(vpaddl_u8(p0.2), vpaddl_u8(p1.2))));
+
+                let u_acc = vadd_s16(
+                    vadd_s16(vmul_s16(r_avg, k_ur), vmul_s16(g_avg, k_ug)),
+                    vadd_s16(vmul_s16(b_avg, k_ub), uv_round),
+                );
+                let v_acc = vadd_s16(
+                    vadd_s16(vmul_s16(r_avg, k_vr), vmul_s16(g_avg, k_vg)),
+                    vadd_s16(vmul_s16(b_avg, k_vb), uv_round),
+                );
+                let u_s16 = vmin_s16(vmax_s16(vadd_s16(vshr_n_s16::<8>(u_acc), uv_off), uv_min), uv_max);
+                let v_s16 = vmin_s16(vmax_s16(vadd_s16(vshr_n_s16::<8>(v_acc), uv_off), uv_min), uv_max);
+                let uv_pair = uint8x8x2_t(
+                    vmovn_u16(vreinterpretq_u16_s16(vcombine_s16(u_s16, u_s16))),
+                    vmovn_u16(vreinterpretq_u16_s16(vcombine_s16(v_s16, v_s16))),
+                );
+                // Only lower 4 UV pairs (8 bytes) are valid for the 8 luma pixels.
+                let mut tmp = [0u8; 16];
+                vst2_u8(tmp.as_mut_ptr(), uv_pair);
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), uv_full.as_mut_ptr().add(px), 8);
+
+                px += 8;
+            }
+            if neon_w < ew {
+                convert_rgba_row_pair_to_nv12_scalar_tail(
+                    r0,
+                    r1,
+                    neon_w,
+                    ew,
+                    &mut y_full0[..ew],
+                    &mut y_full1[..ew],
+                    &mut uv_full[..ew],
+                );
+            }
+        }
+    }
+}
+
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -1582,6 +1697,21 @@ fn convert_rgba_band_to_nv12(
     y_band: &mut [u8],
     uv_band: &mut [u8],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if ew >= 8 {
+            convert_rgba_band_to_nv12_neon(
+                rgba,
+                src_stride,
+                ew,
+                dst_stride,
+                y_start_row,
+                y_band,
+                uv_band,
+            );
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if ew >= 16 && std::arch::is_x86_feature_detected!("avx2") {
@@ -2028,6 +2158,8 @@ fn convert_rgba_scaled_band_to_nv12(
     };
 
     let band_rows = y_band.len() / dw;
+    let row_bytes = dw * 4;
+    let mut pair_rgba = vec![0u8; row_bytes * 2];
     for local_dy in (0..band_rows).step_by(2) {
         let dy0 = dy_start + local_dy;
         let dy1 = dy0 + 1;
@@ -2039,36 +2171,24 @@ fn convert_rgba_scaled_band_to_nv12(
         let r1_a = &rgba[sy1_a * src_stride..sy1_a * src_stride + src_stride];
         let r1_b = &rgba[sy1_b * src_stride..sy1_b * src_stride + src_stride];
 
-        let (y_row0, y_row1) = y_band[local_dy * dw..(local_dy + 2) * dw].split_at_mut(dw);
-        let uv_row = &mut uv_band[(local_dy / 2) * dw..(local_dy / 2 + 1) * dw];
-
-        for dx in (0..dw).step_by(2) {
-            let (sx0_a, sx0_b, wx0) = x_taps[dx];
-            let (sx1_a, sx1_b, wx1) = x_taps[dx + 1];
-
-            let (r_00, g_00, b_00) = bilinear_sample_rgb(r0_a, r0_b, sx0_a, sx0_b, wx0, wy0);
-            let (r_01, g_01, b_01) = bilinear_sample_rgb(r0_a, r0_b, sx1_a, sx1_b, wx1, wy0);
-            let (r_10, g_10, b_10) = bilinear_sample_rgb(r1_a, r1_b, sx0_a, sx0_b, wx0, wy1);
-            let (r_11, g_11, b_11) = bilinear_sample_rgb(r1_a, r1_b, sx1_a, sx1_b, wx1, wy1);
-
-            y_row0[dx] =
-                (((47 * r_00 + 157 * g_00 + 16 * b_00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row0[dx + 1] =
-                (((47 * r_01 + 157 * g_01 + 16 * b_01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[dx] =
-                (((47 * r_10 + 157 * g_10 + 16 * b_10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[dx + 1] =
-                (((47 * r_11 + 157 * g_11 + 16 * b_11 + 128) >> 8) + 16).clamp(16, 235) as u8;
-
-            let r_avg = (r_00 + r_01 + r_10 + r_11 + 2) >> 2;
-            let g_avg = (g_00 + g_01 + g_10 + g_11 + 2) >> 2;
-            let b_avg = (b_00 + b_01 + b_10 + b_11 + 2) >> 2;
-
-            uv_row[dx] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
-                .clamp(16, 240) as u8;
-            uv_row[dx + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
-                .clamp(16, 240) as u8;
+        let (dst_r0, dst_r1) = pair_rgba.split_at_mut(row_bytes);
+        for (dx, &(sx_a, sx_b, wx)) in x_taps.iter().enumerate() {
+            let (r0, g0, b0) = bilinear_sample_rgb(r0_a, r0_b, sx_a, sx_b, wx, wy0);
+            let (r1, g1, b1) = bilinear_sample_rgb(r1_a, r1_b, sx_a, sx_b, wx, wy1);
+            let off = dx * 4;
+            dst_r0[off] = r0 as u8;
+            dst_r0[off + 1] = g0 as u8;
+            dst_r0[off + 2] = b0 as u8;
+            dst_r0[off + 3] = 255;
+            dst_r1[off] = r1 as u8;
+            dst_r1[off + 1] = g1 as u8;
+            dst_r1[off + 2] = b1 as u8;
+            dst_r1[off + 3] = 255;
         }
+
+        let y_pair = &mut y_band[local_dy * dw..(local_dy + 2) * dw];
+        let uv_pair = &mut uv_band[(local_dy / 2) * dw..(local_dy / 2 + 1) * dw];
+        convert_rgba_band_to_nv12(&pair_rgba, row_bytes, dw, dw, 0, y_pair, uv_pair);
     }
 }
 
@@ -3267,6 +3387,8 @@ mod macos_vt {
         compression_effort: super::VideoCompressionEffort,
         qp_bounds: Option<(u8, u8)>,
         quality_applied: bool,
+        strict_cap_active: bool,
+        above_high_bps_since: Option<std::time::Instant>,
         frame_index: i64,
         next_pts_us: i64,
         last_encode_at: Option<std::time::Instant>,
@@ -3533,6 +3655,8 @@ mod macos_vt {
                 compression_effort: super::VideoCompressionEffort::HighCompression,
                 qp_bounds: None,
                 quality_applied: false,
+                strict_cap_active: bps_clamped <= 25_000_000,
+                above_high_bps_since: None,
                 frame_index: 0,
                 next_pts_us: 0,
                 last_encode_at: None,
@@ -3756,9 +3880,37 @@ mod macos_vt {
             self.bitrate_bps
         }
 
+        /// Hysteresis deadband preventing VT session destroy/recreate churn near 25 Mbps:
+        /// enter strict cap at `<= 23.5 Mbps` (or `qp_max >= 40`), exit only after `>= 30 Mbps`
+        /// sustained for `>= 5 s`.
+        fn update_strict_cap_hysteresis(&mut self, bitrate_bps: u32, force_strict_qp: bool) -> bool {
+            if force_strict_qp || bitrate_bps <= 23_500_000 {
+                self.strict_cap_active = true;
+                self.above_high_bps_since = None;
+            } else if bitrate_bps >= 30_000_000 {
+                if self.strict_cap_active {
+                    match self.above_high_bps_since {
+                        Some(since) if since.elapsed() >= std::time::Duration::from_secs(5) => {
+                            self.strict_cap_active = false;
+                            self.above_high_bps_since = None;
+                        }
+                        Some(_) => {}
+                        None => self.above_high_bps_since = Some(std::time::Instant::now()),
+                    }
+                }
+            } else {
+                self.above_high_bps_since = None;
+            }
+            self.strict_cap_active
+        }
+
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
             let clamped = bitrate_bps.clamp(100_000, 100_000_000);
-            let crossing_strict = self.quality_applied && clamped <= 25_000_000;
+            let strict_cap = self.update_strict_cap_hysteresis(
+                clamped,
+                self.qp_bounds.is_some_and(|(_, q)| q >= 40),
+            );
+            let crossing_strict = self.quality_applied && strict_cap;
             if clamped.abs_diff(self.bitrate_bps) < 35_000 && !crossing_strict {
                 return;
             }
@@ -3797,9 +3949,8 @@ mod macos_vt {
         }
 
         pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
-            let prev_strict = self.bitrate_bps <= 25_000_000
-                || self.qp_bounds.is_some_and(|(_, qmax)| qmax >= 40);
-            let strict_cap = self.bitrate_bps <= 25_000_000 || qp_max >= 40;
+            let prev_strict = self.strict_cap_active;
+            let strict_cap = self.update_strict_cap_hysteresis(self.bitrate_bps, qp_max >= 40);
             let qmin = qp_min.clamp(10, 40);
             let eff_qp_max = if strict_cap { qp_max.max(44) } else { qp_max };
             let qmax = eff_qp_max.clamp(qmin.saturating_add(4), 48);
@@ -11181,7 +11332,7 @@ mod cross_platform_h264_tests {
         assert!(linux_bitrate_changed_significantly(20_000_000, 11_000_000));
         assert!(linux_bitrate_changed_significantly(20_000_000, 32_000_000));
 
-        // GOP is tightened to `fps * 2` clamped within `30..=120`
+        // GOP uses 60s closed interval (`fps * 60` clamped within `300..=3600`) with instant on-demand PLI
         let args_60 = build_linux_ffmpeg_args_with_node(
             LinuxFfmpegCodec::Libx264,
             1920,
@@ -11190,7 +11341,7 @@ mod cross_platform_h264_tests {
             8_000_000,
             None,
         );
-        assert!(args_60.windows(2).any(|w| w == ["-g", "120"]));
+        assert!(args_60.windows(2).any(|w| w == ["-g", "3600"]));
 
         let args_10 = build_linux_ffmpeg_args_with_node(
             LinuxFfmpegCodec::Libx264,
@@ -11200,7 +11351,7 @@ mod cross_platform_h264_tests {
             2_000_000,
             None,
         );
-        assert!(args_10.windows(2).any(|w| w == ["-g", "30"]));
+        assert!(args_10.windows(2).any(|w| w == ["-g", "600"]));
 
         let args_144 = build_linux_ffmpeg_args_with_node(
             LinuxFfmpegCodec::Libx264,
@@ -11210,7 +11361,7 @@ mod cross_platform_h264_tests {
             12_000_000,
             None,
         );
-        assert!(args_144.windows(2).any(|w| w == ["-g", "120"]));
+        assert!(args_144.windows(2).any(|w| w == ["-g", "3600"]));
 
         // Dual YUV444 bitrate split stays 65%/35% with >= 100 kbps floor on both substreams
         assert_eq!(split_dual_yuv444_bitrate(20_000_000), (13_000_000, 7_000_000));

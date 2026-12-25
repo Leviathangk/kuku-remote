@@ -282,15 +282,15 @@ mod win_reg {
     }
 }
 
-#[cfg(target_os = "windows")]
-static WIN_AUTOSTART_CACHE_STATE: std::sync::atomic::AtomicU8 =
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static AUTOSTART_CACHE_STATE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0); // 0 = uncached, 1 = false, 2 = true
-#[cfg(target_os = "windows")]
-static WIN_AUTOSTART_CACHE_EPOCH_MS: std::sync::atomic::AtomicU64 =
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static AUTOSTART_CACHE_EPOCH_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(target_os = "windows")]
-fn win_autostart_now_ms() -> u64 {
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn autostart_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -298,11 +298,11 @@ fn win_autostart_now_ms() -> u64 {
         .max(1)
 }
 
-#[cfg(target_os = "windows")]
-fn store_win_autostart_cache(enabled: bool) {
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn store_autostart_cache(enabled: bool) {
     use std::sync::atomic::Ordering;
-    WIN_AUTOSTART_CACHE_STATE.store(if enabled { 2 } else { 1 }, Ordering::Release);
-    WIN_AUTOSTART_CACHE_EPOCH_MS.store(win_autostart_now_ms(), Ordering::Release);
+    AUTOSTART_CACHE_STATE.store(if enabled { 2 } else { 1 }, Ordering::Release);
+    AUTOSTART_CACHE_EPOCH_MS.store(autostart_now_ms(), Ordering::Release);
 }
 
 #[cfg(target_os = "windows")]
@@ -365,30 +365,29 @@ pub fn is_autostart_enabled() -> bool {
     if kuku_remote::portable::is_portable_mode() {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos_plist_path()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .is_some_and(|raw| raw.contains("<key>RunAtLoad</key>") && raw.contains("<true/>"))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_desktop_path()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .is_some_and(|raw| !raw.contains("X-GNOME-Autostart-enabled=false") && !raw.contains("Hidden=true"))
-    }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         use std::sync::atomic::Ordering;
         const CACHE_TTL_MS: u64 = 120_000;
-        let now = win_autostart_now_ms();
-        let cached = WIN_AUTOSTART_CACHE_STATE.load(Ordering::Acquire);
-        let cached_at = WIN_AUTOSTART_CACHE_EPOCH_MS.load(Ordering::Acquire);
+        let now = autostart_now_ms();
+        let cached = AUTOSTART_CACHE_STATE.load(Ordering::Acquire);
+        let cached_at = AUTOSTART_CACHE_EPOCH_MS.load(Ordering::Acquire);
         if cached != 0 && now.saturating_sub(cached_at) < CACHE_TTL_MS {
             return cached == 2;
         }
+        #[cfg(target_os = "macos")]
+        let enabled = macos_plist_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|raw| raw.contains("<key>RunAtLoad</key>") && raw.contains("<true/>"));
+        #[cfg(target_os = "linux")]
+        let enabled = linux_desktop_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|raw| {
+                !raw.contains("X-GNOME-Autostart-enabled=false") && !raw.contains("Hidden=true")
+            });
+        #[cfg(target_os = "windows")]
         let enabled = query_windows_autostart_uncached();
-        store_win_autostart_cache(enabled);
+        store_autostart_cache(enabled);
         enabled
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -460,11 +459,13 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             }
             let exe = current_executable_string()?;
             let content = format_macos_launch_agent_plist(&exe);
-            fs::write(&plist, content)
+            kuku_remote::atomic_write_string(&plist, &content)
                 .map_err(|e| format!("failed to write LaunchAgent plist: {e}"))?;
+            store_autostart_cache(true);
             Ok(true)
         } else {
             remove_file_if_exists(&plist)?;
+            store_autostart_cache(false);
             Ok(false)
         }
     }
@@ -484,11 +485,13 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
                 .map(Ok)
                 .unwrap_or_else(current_executable_string)?;
             let content = format_linux_autostart_desktop(&exe);
-            fs::write(&desktop, content)
+            kuku_remote::atomic_write_string(&desktop, &content)
                 .map_err(|e| format!("failed to write XDG autostart file: {e}"))?;
+            store_autostart_cache(true);
             Ok(true)
         } else {
             remove_file_if_exists(&desktop)?;
+            store_autostart_cache(false);
             Ok(false)
         }
     }
@@ -572,7 +575,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
                 if query_windows_scheduled_task_exists() {
-                    WIN_AUTOSTART_CACHE_STATE.store(0, std::sync::atomic::Ordering::Release);
+                    AUTOSTART_CACHE_STATE.store(0, std::sync::atomic::Ordering::Release);
                     return Err(
                         "需要管理员权限以移除高权限开机自启任务（UAC 授权被取消或失败）"
                             .into(),
@@ -582,9 +585,9 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             reg_res
         };
         if let Ok(applied) = res {
-            store_win_autostart_cache(applied);
+            store_autostart_cache(applied);
         } else {
-            WIN_AUTOSTART_CACHE_STATE.store(0, std::sync::atomic::Ordering::Release);
+            AUTOSTART_CACHE_STATE.store(0, std::sync::atomic::Ordering::Release);
         }
         res
     }

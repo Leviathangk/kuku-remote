@@ -172,43 +172,46 @@ fn register_linux_guard_dodge_hook(app: &AppHandle) {
         });
         if !LINUX_GUARD_RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
             let app_restore = app_for_hook.clone();
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    if !LINUX_GUARD_VISIBLE.load(Ordering::Acquire)
-                        || !LINUX_GUARD_DODGE_ACTIVE.load(Ordering::Acquire)
-                    {
-                        LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
-                        break;
-                    }
-                    let last_hit = LINUX_GUARD_DODGE_LAST_HIT_MS.load(Ordering::Acquire);
-                    if linux_monotonic_ms().saturating_sub(last_hit) < 900 {
-                        continue;
-                    }
-                    let Some((hx, hy, hw, hh)) =
-                        LINUX_GUARD_HOME_RECT.lock().ok().and_then(|g| *g)
-                    else {
-                        LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
-                        break;
-                    };
-                    if let Ok(mut g) = LINUX_GUARD_RECT.lock()
-                        && let Some((_, _, _, _, wl, wt, wr, wb)) = *g
-                    {
-                        *g = Some((hx, hy, hw, hh, wl, wt, wr, wb));
-                    }
-                    LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
-                    let app_back = app_restore.clone();
-                    let _ = app_restore.run_on_main_thread(move || {
-                        if let Some(win) = app_back.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
-                            let _ = win.set_position(tauri::Position::Physical(
-                                tauri::PhysicalPosition::new(hx, hy),
-                            ));
+            let _ = kuku_remote_backend::thread_guard::spawn_guarded_once(
+                "kuku-linux-guard-restore",
+                move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        if !LINUX_GUARD_VISIBLE.load(Ordering::Acquire)
+                            || !LINUX_GUARD_DODGE_ACTIVE.load(Ordering::Acquire)
+                        {
+                            LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                            break;
                         }
-                    });
-                    break;
-                }
-                LINUX_GUARD_RESTORE_RUNNING.store(false, Ordering::Release);
-            });
+                        let last_hit = LINUX_GUARD_DODGE_LAST_HIT_MS.load(Ordering::Acquire);
+                        if linux_monotonic_ms().saturating_sub(last_hit) < 900 {
+                            continue;
+                        }
+                        let Some((hx, hy, hw, hh)) =
+                            LINUX_GUARD_HOME_RECT.lock().ok().and_then(|g| *g)
+                        else {
+                            LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                            break;
+                        };
+                        if let Ok(mut g) = LINUX_GUARD_RECT.lock()
+                            && let Some((_, _, _, _, wl, wt, wr, wb)) = *g
+                        {
+                            *g = Some((hx, hy, hw, hh, wl, wt, wr, wb));
+                        }
+                        LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                        let app_back = app_restore.clone();
+                        let _ = app_restore.run_on_main_thread(move || {
+                            if let Some(win) = app_back.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                                let _ = win.set_position(tauri::Position::Physical(
+                                    tauri::PhysicalPosition::new(hx, hy),
+                                ));
+                            }
+                        });
+                        break;
+                    }
+                    LINUX_GUARD_RESTORE_RUNNING.store(false, Ordering::Release);
+                },
+            );
         }
     });
 }

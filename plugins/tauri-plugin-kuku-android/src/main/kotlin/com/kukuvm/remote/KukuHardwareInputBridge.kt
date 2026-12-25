@@ -54,6 +54,9 @@ object KukuHardwareInputBridge {
     @Volatile
     private var lastTvFlagWebViewRef: WeakReference<WebView>? = null
     private val lastTvFlagState = AtomicInteger(-1)
+    @Volatile
+    private var lastTrackpadFlagWebViewRef: WeakReference<WebView>? = null
+    private val lastTrackpadFlagState = AtomicInteger(-1)
 
     private val activityResumedAndFocused = AtomicBoolean(false)
     private val stageCaptureRequested = AtomicBoolean(false)
@@ -379,6 +382,12 @@ object KukuHardwareInputBridge {
 
     private fun pushTrackpadFlagToJs(active: Boolean, buttonState: Int) {
         val wv = webViewRef?.get() ?: return
+        val packed = (buttonState shl 1) or (if (active) 1 else 0)
+        if (lastTrackpadFlagWebViewRef?.get() === wv && lastTrackpadFlagState.get() == packed) {
+            return
+        }
+        lastTrackpadFlagWebViewRef = WeakReference(wv)
+        lastTrackpadFlagState.set(packed)
         val js =
             "window.__kukuIsAndroidTv=${if (isAndroidTv) "true" else "false"};" +
                 "window.__kukuExternalTrackpadTouchActive=${if (active) "true" else "false"};" +

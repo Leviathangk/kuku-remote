@@ -1593,8 +1593,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 type="button"
                 className="shrink-0 text-primary hover:underline cursor-pointer"
                 onClick={() => {
-                  setDevicePreferredEndpoint(routeDeviceId, null);
-                  setPreferredEndpoint(null);
                   if (selectedItem.kind === "connected" && onReconnectWithEndpoint) {
                     onReconnectWithEndpoint(routeDeviceId, {
                       addr: null,
@@ -1602,6 +1600,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       persist: true,
                     });
                   } else {
+                    setDevicePreferredEndpoint(routeDeviceId, null);
+                    setPreferredEndpoint(null);
                     onShowToast(t("endpointSwitch.resetAutoToast"));
                   }
                 }}
@@ -1769,14 +1769,14 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       className="h-6 px-2 text-xs"
                       aria-pressed={routeModeOverride === opt.mode}
                       onClick={() => {
-                        setDeviceRouteModeOverride(routeDeviceId, opt.mode);
-                        setRouteModeOverride(opt.mode);
-                        if (opt.mode === "force_relay") {
-                          setPreferredEndpoint(null);
-                        }
                         if (selectedItem.kind === "connected" && onReconnectWithRouteMode) {
                           onReconnectWithRouteMode(routeDeviceId, opt.mode);
                         } else {
+                          setDeviceRouteModeOverride(routeDeviceId, opt.mode);
+                          setRouteModeOverride(opt.mode);
+                          if (opt.mode === "force_relay") {
+                            setPreferredEndpoint(null);
+                          }
                           onShowToast(
                             selectedItem.kind === "connected"
                               ? t("bento.routeModeSavedReconnectToast")
@@ -1816,20 +1816,20 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       : undefined
                   }
                   onSelect={(payload) => {
-                    if (payload.forceRelay) {
-                      setDeviceRouteModeOverride(routeDeviceId, "force_relay");
-                      setRouteModeOverride("force_relay");
-                      setPreferredEndpoint(null);
-                    } else {
-                      setDevicePreferredEndpoint(routeDeviceId, payload.addr);
-                      setPreferredEndpoint(payload.addr);
-                      if (routeModeOverride === "force_relay") {
-                        setRouteModeOverride("inherit");
-                      }
-                    }
                     if (selectedItem.kind === "connected" && onReconnectWithEndpoint) {
                       onReconnectWithEndpoint(routeDeviceId, { ...payload, persist: true });
                     } else {
+                      if (payload.forceRelay) {
+                        setDeviceRouteModeOverride(routeDeviceId, "force_relay");
+                        setRouteModeOverride("force_relay");
+                        setPreferredEndpoint(null);
+                      } else {
+                        setDevicePreferredEndpoint(routeDeviceId, payload.addr);
+                        setPreferredEndpoint(payload.addr);
+                        if (routeModeOverride === "force_relay") {
+                          setRouteModeOverride("inherit");
+                        }
+                      }
                       onShowToast(
                         payload.forceRelay
                           ? t("bento.routeModeSavedToast")

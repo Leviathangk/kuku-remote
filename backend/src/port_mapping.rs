@@ -233,6 +233,45 @@ impl PortMappingCoordinator {
         }
     }
 
+    /// Evicts stale runtime failure entries, old rate samples, aged emit throttle entries,
+    /// and bounds `probe_cache` so 7×24h uptime never accumulates unbounded map growth.
+    pub fn sweep_stale_caches(&self) {
+        let now = Instant::now();
+        let active_rule_ids: Option<HashSet<String>> = self
+            .store
+            .read()
+            .ok()
+            .map(|g| g.rules.iter().map(|r| r.rule_id.clone()).collect());
+
+        if let Ok(mut failures) = self.runtime_failures.lock() {
+            if let Some(ref ids) = active_rule_ids {
+                failures.retain(|k, _| ids.contains(k));
+            }
+            if failures.len() > 512 {
+                failures.clear();
+            }
+        }
+
+        if let Ok(mut samples) = self.rate_samples.lock() {
+            samples.retain(|_, s| now.saturating_duration_since(s.last_at) < Duration::from_secs(300));
+            if samples.len() > 512 {
+                samples.clear();
+            }
+        }
+
+        if let Ok(mut probes) = self.probe_cache.lock()
+            && probes.len() > 256
+        {
+            probes.clear();
+        }
+
+        if let Ok(mut throttle) = self.emit_throttle.lock() {
+            throttle
+                .last_emit_at
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+        }
+    }
+
     pub fn upsert_rule(&self, input: PortMappingUpsertInput) -> Result<PortMappingRule, String> {
         let mut normalized = normalize_and_validate_input(input)?;
         let now_ms = now_epoch_ms();

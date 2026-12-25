@@ -1533,7 +1533,12 @@ describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 
     assert.deepEqual(normalizeDesktopWheel({ deltaMode: 0, deltaX: 0, deltaY: 100 }), {
       lineUnits: false,
       dx: 0,
-      dy: -115,
+      dy: -120,
+    });
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 0, deltaX: 100, deltaY: -100 }), {
+      lineUnits: false,
+      dx: -120,
+      dy: 120,
     });
     assert.deepEqual(normalizeDesktopWheel({ deltaMode: 1, deltaX: 0, deltaY: -3 }), {
       lineUnits: true,

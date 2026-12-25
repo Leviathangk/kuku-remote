@@ -93,6 +93,14 @@ int kuku_macos_wake_display(void);
     dispatch_semaphore_t _firstFrameSem;
     dispatch_queue_t _lifecycleQueue;
     dispatch_queue_t _sampleQueue;
+    dispatch_queue_t _encodeQueue;
+    os_unfair_lock _encodeSlotLock;
+    CVPixelBufferRef _pendingEncodePb;
+    BOOL _pendingEncodeForceKey;
+    BOOL _pendingEncodeWantHevc;
+    uint32_t _pendingEncodeTargetFps;
+    uint32_t _pendingEncodeDesiredBps;
+    BOOL _encodeWorkerScheduled;
     CVPixelBufferRef _lastPixelBuf;
 
     // Zero-copy SCStream CVImageBuffer -> VideoToolbox HEVC/H.264 hardware pipeline
@@ -111,6 +119,8 @@ int kuku_macos_wake_display(void);
     uint8_t _vtQpMin;
     uint8_t _vtQpMax;
     BOOL _vtQualityApplied;
+    BOOL _vtStrictCapActive;
+    uint64_t _vtAboveHighBpsSinceNs;
     uint8_t _desiredQpMin;
     uint8_t _desiredQpMax;
     int64_t _vtFrameIndex;
@@ -142,6 +152,7 @@ int kuku_macos_wake_display(void);
 - (void)copyPixelBufferToRgbaCache:(CVPixelBufferRef)imageBuf;
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
 - (BOOL)encodePixelBuffer:(CVPixelBufferRef)imageBuf forceKey:(BOOL)forceKey wantHevc:(BOOL)wantHevc targetFps:(uint32_t)targetFps desiredBps:(uint32_t)desiredBps;
+- (void)enqueueEncodePixelBuffer:(CVPixelBufferRef)imageBuf forceKey:(BOOL)forceKey wantHevc:(BOOL)wantHevc targetFps:(uint32_t)targetFps desiredBps:(uint32_t)desiredBps;
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream;
 - (void)ingestLegacyPixelBuffer:(CVPixelBufferRef)imageBuf;
 - (void)teardownVtSession;
@@ -912,6 +923,14 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         );
         _lifecycleQueue = dispatch_queue_create("com.kukuvm.remote.sclifecycle", serialAutoAttr);
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", hiAttr);
+        _encodeQueue = dispatch_queue_create("com.kukuvm.remote.vtencode", hiAttr);
+        _encodeSlotLock = OS_UNFAIR_LOCK_INIT;
+        _pendingEncodePb = NULL;
+        _pendingEncodeForceKey = NO;
+        _pendingEncodeWantHevc = NO;
+        _pendingEncodeTargetFps = 60;
+        _pendingEncodeDesiredBps = 24000000;
+        _encodeWorkerScheduled = NO;
         _vtSession = NULL;
         _vtBox = NULL;
         _invalidated = NO;
@@ -925,6 +944,8 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _vtQpMin = 14;
         _vtQpMax = 28;
         _vtQualityApplied = NO;
+        _vtStrictCapActive = YES;
+        _vtAboveHighBpsSinceNs = 0;
         _desiredQpMin = 14;
         _desiredQpMax = 28;
         _vtFrameIndex = 0;
@@ -1133,7 +1154,25 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     uint8_t wantQpMin = _desiredQpMin;
     uint8_t wantQpMax = _desiredQpMax;
 
-    BOOL wantStrictCap = (bps > 0u && bps <= 25000000u) || wantQpMax >= 40u;
+    // Hysteresis deadband prevents VT session destroy/recreate churn around 25 Mbps:
+    // enter strict cap at <= 23.5 Mbps (or qp_max >= 40), exit only after >= 30 Mbps sustained >= 5s.
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (wantQpMax >= 40u || (bps > 0u && bps <= 23500000u)) {
+        _vtStrictCapActive = YES;
+        _vtAboveHighBpsSinceNs = 0;
+    } else if (bps >= 30000000u) {
+        if (_vtStrictCapActive) {
+            if (_vtAboveHighBpsSinceNs == 0) {
+                _vtAboveHighBpsSinceNs = nowNs;
+            } else if ((nowNs - _vtAboveHighBpsSinceNs) >= 5000000000ULL) {
+                _vtStrictCapActive = NO;
+                _vtAboveHighBpsSinceNs = 0;
+            }
+        }
+    } else {
+        _vtAboveHighBpsSinceNs = 0;
+    }
+    BOOL wantStrictCap = _vtStrictCapActive;
     uint8_t effWantMin = wantQpMin < 1u ? 1u : (wantQpMin > 51u ? 51u : wantQpMin);
     uint8_t effWantMax = wantQpMax < effWantMin ? effWantMin : (wantQpMax > 51u ? 51u : wantQpMax);
     if (wantStrictCap && effWantMax < 44u) {
@@ -1438,6 +1477,73 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     return encoded;
 }
 
+- (void)enqueueEncodePixelBuffer:(CVPixelBufferRef)imageBuf
+                        forceKey:(BOOL)forceKey
+                        wantHevc:(BOOL)wantHevc
+                       targetFps:(uint32_t)targetFps
+                      desiredBps:(uint32_t)desiredBps {
+    if (!imageBuf || !_encodeQueue) {
+        return;
+    }
+    CVPixelBufferRetain(imageBuf);
+    CVPixelBufferRef replaced = NULL;
+    BOOL shouldSchedule = NO;
+    os_unfair_lock_lock(&_encodeSlotLock);
+    replaced = _pendingEncodePb;
+    _pendingEncodePb = imageBuf;
+    if (replaced != NULL) {
+        _pendingEncodeForceKey = _pendingEncodeForceKey || forceKey;
+    } else {
+        _pendingEncodeForceKey = forceKey;
+    }
+    _pendingEncodeWantHevc = wantHevc;
+    _pendingEncodeTargetFps = targetFps;
+    _pendingEncodeDesiredBps = desiredBps;
+    if (!_encodeWorkerScheduled) {
+        _encodeWorkerScheduled = YES;
+        shouldSchedule = YES;
+    }
+    os_unfair_lock_unlock(&_encodeSlotLock);
+    if (replaced) {
+        CVPixelBufferRelease(replaced);
+    }
+    if (!shouldSchedule) {
+        return;
+    }
+    dispatch_async(_encodeQueue, ^{
+        for (;;) {
+            os_unfair_lock_lock(&_encodeSlotLock);
+            CVPixelBufferRef pb = _pendingEncodePb;
+            if (!pb) {
+                _encodeWorkerScheduled = NO;
+                os_unfair_lock_unlock(&_encodeSlotLock);
+                break;
+            }
+            _pendingEncodePb = NULL;
+            BOOL fk = _pendingEncodeForceKey;
+            BOOL wh = _pendingEncodeWantHevc;
+            uint32_t tf = _pendingEncodeTargetFps;
+            uint32_t db = _pendingEncodeDesiredBps;
+            _pendingEncodeForceKey = NO;
+            os_unfair_lock_unlock(&_encodeSlotLock);
+
+            [self encodePixelBuffer:pb forceKey:fk wantHevc:wh targetFps:tf desiredBps:db];
+            CVPixelBufferRelease(pb);
+
+            dispatch_semaphore_t sigSem = nil;
+            os_unfair_lock_lock(&_lock);
+            if (_firstFrameSem != nil && (_h264Count > 0 || _seq > 0)) {
+                sigSem = _firstFrameSem;
+                _firstFrameSem = nil;
+            }
+            os_unfair_lock_unlock(&_lock);
+            if (sigSem) {
+                dispatch_semaphore_signal(sigSem);
+            }
+        }
+    });
+}
+
 - (void)copyPixelBufferToRgbaCache:(CVPixelBufferRef)imageBuf {
     if (!imageBuf) {
         return;
@@ -1514,6 +1620,13 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
 }
 
 - (void)dealloc {
+    os_unfair_lock_lock(&_encodeSlotLock);
+    CVPixelBufferRef pendingPb = _pendingEncodePb;
+    _pendingEncodePb = NULL;
+    os_unfair_lock_unlock(&_encodeSlotLock);
+    if (pendingPb) {
+        CVPixelBufferRelease(pendingPb);
+    }
     [self teardownVtSessionWithPermanentInvalidation:YES];
     os_unfair_lock_lock(&_lock);
     CVPixelBufferRef oldPb = _lastPixelBuf;
@@ -1778,7 +1891,8 @@ static inline BOOL kuku_extract_cgrect(id elem, CGRect *outRect) {
 
     BOOL h264Encoded = NO;
     if (wantH264) {
-        h264Encoded = [self encodePixelBuffer:imageBuf forceKey:forceKey wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
+        [self enqueueEncodePixelBuffer:imageBuf forceKey:forceKey wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
+        h264Encoded = YES;
     }
 
     // Zero-copy win: when hardware H.264/HEVC is active and no live RGBA subscriber (such as
@@ -1872,7 +1986,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     BOOL h264Encoded = NO;
     if (wantH264) {
-        h264Encoded = [self encodePixelBuffer:imageBuf forceKey:forceKey wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
+        [self enqueueEncodePixelBuffer:imageBuf forceKey:forceKey wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
+        h264Encoded = YES;
     }
 
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -3757,7 +3872,7 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
         os_unfair_lock_unlock(&cap->_lock);
 
         if (stillActive && !alreadyFresh) {
-            [cap encodePixelBuffer:cachedPb forceKey:YES wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
+            [cap enqueueEncodePixelBuffer:cachedPb forceKey:YES wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
         }
         CVPixelBufferRelease(cachedPb);
     });
@@ -4836,7 +4951,23 @@ void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
                 wantQual = cap->_desiredSpatialQuality;
                 wantQpMin = cap->_desiredQpMin;
                 wantQpMax = cap->_desiredQpMax;
-                BOOL strictCap = (bitrate_bps > 0u && bitrate_bps <= 25000000u) || wantQpMax >= 40u;
+                uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (wantQpMax >= 40u || (bitrate_bps > 0u && bitrate_bps <= 23500000u)) {
+                    cap->_vtStrictCapActive = YES;
+                    cap->_vtAboveHighBpsSinceNs = 0;
+                } else if (bitrate_bps >= 30000000u) {
+                    if (cap->_vtStrictCapActive) {
+                        if (cap->_vtAboveHighBpsSinceNs == 0) {
+                            cap->_vtAboveHighBpsSinceNs = nowNs;
+                        } else if ((nowNs - cap->_vtAboveHighBpsSinceNs) >= 5000000000ULL) {
+                            cap->_vtStrictCapActive = NO;
+                            cap->_vtAboveHighBpsSinceNs = 0;
+                        }
+                    }
+                } else {
+                    cap->_vtAboveHighBpsSinceNs = 0;
+                }
+                BOOL strictCap = cap->_vtStrictCapActive;
                 applyQp = crossedDown || crossedUp || strictCap;
                 if (applyQp) {
                     uint8_t effMin = wantQpMin < 1u ? 1u : (wantQpMin > 51u ? 51u : wantQpMin);
@@ -5856,6 +5987,164 @@ int kuku_macos_capture_take_audio_pcm24k(
         *out_seq = gAudioRingSeq[slotIdx];
         memcpy(out_pcm960, gAudioRing[slotIdx], sizeof(int16_t) * KUKU_AUDIO_PCM_LEN);
         os_unfair_lock_unlock(&gAudioRingLock);
+        return 1;
+    }
+}
+
+int kuku_macos_capture_take_video_into_for_display(
+    uint32_t display_id,
+    uint32_t after_seq,
+    uint8_t *dst_ptr,
+    size_t dst_cap,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_seq,
+    uint8_t *out_is_key,
+    uint8_t *out_is_hevc,
+    size_t *out_len,
+    uint8_t *out_dirty_cols,
+    uint8_t *out_dirty_mask,
+    size_t dirty_mask_cap,
+    size_t *out_dirty_mask_len
+) {
+    @autoreleasepool {
+        if (out_dirty_cols) {
+            *out_dirty_cols = 0;
+        }
+        if (out_dirty_mask_len) {
+            *out_dirty_mask_len = 0;
+        }
+        if (out_len) {
+            *out_len = 0;
+        }
+        KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+        if (!cap) {
+            return 0;
+        }
+        kuku_maybe_refresh_excluded_windows_for_cap(cap);
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_lastPollNs = nowNs;
+        if (cap->_h264Count == 0) {
+            BOOL needIdr = (after_seq == 0 && cap->_active && cap->_preferH264 && cap->_lastPixelBuf != NULL);
+            if (after_seq == 0) {
+                cap->_forceKeyframe = YES;
+            }
+            os_unfair_lock_unlock(&cap->_lock);
+            if (needIdr) {
+                kuku_schedule_cached_idr(cap, 30000000ULL);
+            }
+            return 0;
+        }
+
+        KukuH264Slot *chosen = NULL;
+        if (after_seq == 0) {
+            for (size_t i = cap->_h264Count; i > 0; i--) {
+                size_t idx = (cap->_h264Head + i - 1) % KUKU_H264_RING_CAP;
+                if (cap->_h264Ring[idx].isKey && cap->_h264Ring[idx].data && cap->_h264Ring[idx].len > 0) {
+                    chosen = &cap->_h264Ring[idx];
+                    break;
+                }
+            }
+            if (!chosen) {
+                BOOL canSchedule = (cap->_active && cap->_preferH264 && cap->_lastPixelBuf != NULL);
+                cap->_forceKeyframe = YES;
+                os_unfair_lock_unlock(&cap->_lock);
+                if (canSchedule) {
+                    kuku_schedule_cached_idr(cap, 0);
+                }
+                return 0;
+            }
+        } else {
+            KukuH264Slot *oldest = &cap->_h264Ring[cap->_h264Head];
+            bool gapDetected = ((int32_t)(oldest->seq - after_seq) > 1);
+            for (size_t i = cap->_h264Count; i > 0; i--) {
+                size_t idx = (cap->_h264Head + i - 1) % KUKU_H264_RING_CAP;
+                KukuH264Slot *s = &cap->_h264Ring[idx];
+                if ((int32_t)(s->seq - after_seq) > 0 && s->isKey && s->data && s->len > 0) {
+                    chosen = s;
+                    break;
+                }
+            }
+            if (!chosen) {
+                if (gapDetected) {
+                    BOOL canSchedule = (cap->_active
+                        && cap->_preferH264
+                        && cap->_lastPixelBuf != NULL
+                        && !cap->_awaitingKeyframe
+                        && !cap->_idrDispatchPending
+                        && (cap->_lastOverflowIdrNs == 0
+                            || (nowNs - cap->_lastOverflowIdrNs) >= 1500000000ULL));
+                    if (canSchedule) {
+                        cap->_lastOverflowIdrNs = nowNs;
+                        cap->_forceKeyframe = YES;
+                        cap->_awaitingKeyframe = YES;
+                    }
+                    os_unfair_lock_unlock(&cap->_lock);
+                    if (canSchedule) {
+                        kuku_schedule_cached_idr(cap, 30000000ULL);
+                    }
+                    return 0;
+                }
+                for (size_t i = 0; i < cap->_h264Count; i++) {
+                    size_t idx = (cap->_h264Head + i) % KUKU_H264_RING_CAP;
+                    KukuH264Slot *s = &cap->_h264Ring[idx];
+                    if ((int32_t)(s->seq - after_seq) > 0 && s->data && s->len > 0) {
+                        chosen = s;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!chosen) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 0;
+        }
+        if (out_len) {
+            *out_len = chosen->len;
+        }
+        if (!dst_ptr || dst_cap < chosen->len) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 2;
+        }
+        if (cap->_highestTakenSeq == 0 || (int32_t)(chosen->seq - cap->_highestTakenSeq) > 0) {
+            cap->_highestTakenSeq = chosen->seq;
+        }
+        memcpy(dst_ptr, chosen->data, chosen->len);
+        if (!chosen->isKey && out_dirty_cols && out_dirty_mask && out_dirty_mask_len
+            && chosen->dirtyMaskLen > 0 && chosen->dirtyGridCols > 0
+            && (size_t)chosen->dirtyMaskLen <= dirty_mask_cap) {
+            BOOL maskValid = YES;
+            size_t mLen = (size_t)chosen->dirtyMaskLen;
+            uint8_t cols = chosen->dirtyGridCols;
+            memset(out_dirty_mask, 0, mLen);
+            for (size_t i = 0; i < cap->_h264Count; i++) {
+                size_t idx = (cap->_h264Head + i) % KUKU_H264_RING_CAP;
+                KukuH264Slot *s = &cap->_h264Ring[idx];
+                if ((int32_t)(s->seq - after_seq) > 0 && (int32_t)(chosen->seq - s->seq) >= 0) {
+                    if (s->dirtyMaskLen == 0 || s->dirtyGridCols != cols || (size_t)s->dirtyMaskLen != mLen) {
+                        maskValid = NO;
+                        break;
+                    }
+                    for (size_t b = 0; b < mLen; b++) {
+                        out_dirty_mask[b] |= s->dirtyMask[b];
+                    }
+                }
+            }
+            if (maskValid) {
+                *out_dirty_cols = cols;
+                *out_dirty_mask_len = mLen;
+            }
+        }
+        *out_w = chosen->width;
+        *out_h = chosen->height;
+        *out_seq = chosen->seq;
+        *out_is_key = chosen->isKey;
+        if (out_is_hevc) {
+            *out_is_hevc = chosen->isHevc;
+        }
+        os_unfair_lock_unlock(&cap->_lock);
         return 1;
     }
 }
@@ -9128,7 +9417,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
                     rawText = [s copy];
                 } else {
                     NSData *png = [pb dataForType:NSPasteboardTypePNG];
-                    if (png && png.length >= 8 && png.length <= 4 * 1024 * 1024) {
+                    if (png && png.length >= 8 && png.length <= 16 * 1024 * 1024) {
                         rawPngData = [png copy];
                     } else {
                         NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
@@ -9187,7 +9476,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
                 if (text.length == 0) {
                     static const uint8_t kPngMagic[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
                     NSData *pngData = rawPngData;
-                    if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
+                    if (pngData && pngData.length >= 8 && pngData.length <= 16 * 1024 * 1024) {
                         const uint8_t *bytes = (const uint8_t *)pngData.bytes;
                         if (memcmp(bytes, kPngMagic, 8) != 0) {
                             pngData = nil;
@@ -9204,7 +9493,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
                             pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
                         }
                     }
-                    if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
+                    if (pngData && pngData.length >= 8 && pngData.length <= 16 * 1024 * 1024) {
                         const uint8_t *bytes = (const uint8_t *)pngData.bytes;
                         if (memcmp(bytes, kPngMagic, 8) == 0) {
                             imagePngBase64 = [pngData base64EncodedStringWithOptions:0] ?: @"";

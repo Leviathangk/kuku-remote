@@ -1311,6 +1311,7 @@
     "winEncoderSavedToast": "Настройка кодировщика сохранена. Применится со следующего кадра.",
     "hybridGfxLabsSectionTitle": "Эксперименты (Labs)",
     "hybridGfxFallbackToast": "KuKu-GFX переключён на обычное видео ({reason})",
+    "degradedP2pSwitchedRelayToast": "Обнаружена высокая задержка P2P — выполнено автопереключение на релей",
     "telemGfxMode": "Режим GFX",
     "telemSharpCoverage": "Чёткость",
     "telemTilePerf": "Плитки / дек.",
@@ -3714,7 +3715,18 @@
     "dismissOnlyBtn": "Понятно",
     "sendFeedbackBtn": "Отправить отзыв",
     "submittingBtn": "Отправка…",
-    "feedbackSubmittedToast": "Отзыв отправлен (тикет {id})"
+    "feedbackSubmittedToast": "Отзыв отправлен (тикет {id})",
+    "historyBtn": "Предыдущие версии",
+    "historyTitle": "Предыдущие версии и ручной откат",
+    "historyDesc": "Полные нативные обновления не сохраняют локальный снимок быстрого отката. Вы можете вручную скачать и переустановить более старую официальную версию ниже.",
+    "historyAndroidHint": "На Android перед установкой старого APK необходимо удалить текущую версию. Облачный аккаунт и привязанные устройства сохранятся, но локальные настройки и разрешения будут сброшены.",
+    "historySkipTip": "После отката нажмите «Пропустить эту версию» в уведомлении об обновлении, чтобы не обновиться обратно автоматически.",
+    "historyPlatformLabel": "Платформа: {platform}",
+    "historyLoading": "Загрузка предыдущих версий…",
+    "historyEmpty": "Более старые версии сейчас не найдены. Вы можете открыть все выпуски на GitHub Releases.",
+    "historyCdnBtn": "Скачать с CDN",
+    "historyGithubBtn": "GitHub Release",
+    "historyAllReleasesBtn": "Все выпуски GitHub"
   },
   "oauthBind": {
     "cardTitle": "Связанные аккаунты",

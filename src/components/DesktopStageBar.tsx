@@ -3352,14 +3352,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 className="h-7 px-2 text-xs"
                                 aria-pressed={active}
                                 onClick={() => {
-                                  setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
-                                  setDeviceRouteMode(opt.mode);
-                                  if (opt.mode === "force_relay") {
-                                    setPreferredEndpoint(null);
-                                  }
                                   if (onReconnectWithRouteMode) {
                                     onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                   } else {
+                                    setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
+                                    setDeviceRouteMode(opt.mode);
+                                    if (opt.mode === "force_relay") {
+                                      setPreferredEndpoint(null);
+                                    }
                                     onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                   }
                                 }}
@@ -3397,23 +3397,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                   : undefined
                               }
                               onSelect={(payload) => {
-                                if (payload.forceRelay) {
-                                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                                  setDeviceRouteMode("force_relay");
-                                  setPreferredEndpoint(null);
-                                } else {
-                                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                                  setPreferredEndpoint(payload.addr);
-                                  if (deviceRouteMode === "force_relay") {
-                                    setDeviceRouteMode("inherit");
-                                  }
-                                }
                                 if (onReconnectWithEndpoint) {
                                   onReconnectWithEndpoint(activeHost.host_id, {
                                     ...payload,
                                     persist: true,
                                   });
                                 } else {
+                                  if (payload.forceRelay) {
+                                    setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                    setDeviceRouteMode("force_relay");
+                                    setPreferredEndpoint(null);
+                                  } else {
+                                    setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                    setPreferredEndpoint(payload.addr);
+                                    if (deviceRouteMode === "force_relay") {
+                                      setDeviceRouteMode("inherit");
+                                    }
+                                  }
                                   onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                 }
                                 setOpenMenu("none");

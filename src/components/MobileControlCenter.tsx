@@ -694,14 +694,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const handleSelectRouteMode = (nextMode: DeviceRouteModeOverride) => {
     const hid = activeHost?.host_id;
     if (!hid) return;
-    setDeviceRouteModeOverride(hid, nextMode);
-    setRouteModeOverride(nextMode);
-    if (nextMode === "force_relay") {
-      setPreferredEndpoint(null);
-    }
     if (onReconnectWithRouteMode) {
       onReconnectWithRouteMode(hid, nextMode);
     } else {
+      setDeviceRouteModeOverride(hid, nextMode);
+      setRouteModeOverride(nextMode);
+      if (nextMode === "force_relay") {
+        setPreferredEndpoint(null);
+      }
       onShowToast?.(t("bento.routeModeSavedReconnectToast"));
     }
   };
@@ -1071,23 +1071,23 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   : undefined
               }
               onSelect={(payload) => {
-                if (payload.forceRelay) {
-                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                  setRouteModeOverride("force_relay");
-                  setPreferredEndpoint(null);
-                } else {
-                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                  setPreferredEndpoint(payload.addr);
-                  if (routeModeOverride === "force_relay") {
-                    setRouteModeOverride("inherit");
-                  }
-                }
                 if (onReconnectWithEndpoint) {
                   onReconnectWithEndpoint(activeHost.host_id, {
                     ...payload,
                     persist: true,
                   });
                 } else {
+                  if (payload.forceRelay) {
+                    setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                    setRouteModeOverride("force_relay");
+                    setPreferredEndpoint(null);
+                  } else {
+                    setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                    setPreferredEndpoint(payload.addr);
+                    if (routeModeOverride === "force_relay") {
+                      setRouteModeOverride("inherit");
+                    }
+                  }
                   onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                 }
               }}

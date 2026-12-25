@@ -13,6 +13,9 @@ FORBIDDEN_DIST_PATTERNS = [
     "kukuplugin.localhost",
     "get_hot_ui_boot_descriptor",
     "install_plugin_kpk_base64",
+    "/v1/plugins/",
+    "cloud_plugin_market_api",
+    "sync_plugin_revocations_json",
 ]
 
 FORBIDDEN_STORE_PLUGIN_IDS = {
@@ -20,6 +23,7 @@ FORBIDDEN_STORE_PLUGIN_IDS = {
     "kuku.port-mapping",
     "kuku.piv-security",
     "kuku.labs-gfx",
+    "kuku.gamepad-vigem",
 }
 
 
