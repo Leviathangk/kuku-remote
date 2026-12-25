@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
@@ -16,6 +20,7 @@ env:
 jobs:
   gate:
     name: CI Scope Gate
+    timeout-minutes: 5
     runs-on: ubuntu-24.04
     outputs:
       targets: ${{ steps.parse.outputs.targets }}
@@ -29,7 +34,7 @@ jobs:
         id: parse
         env:
           EVENT_NAME: ${{ github.event_name }}
-          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message || '' }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import os, re
@@ -59,18 +64,18 @@ jobs:
           print(f"targets={targets}")
           print("run_frontend=true")
           print(f"run_linux_android={linux_and_android_val}")
+          print(f"run_windows={has('windows', 'windows-lite', 'lite', 'core', 'core-windows')}")
           if is_release_push:
               print("run_linux_lite=false")
               print("run_macos=false")
-              print("run_windows=false")
           else:
               print(f"run_linux_lite={linux_and_android_val}")
               print(f"run_macos={has('macos', 'macos-arm64', 'macos-x64', 'macos-lite', 'macos-arm64-lite', 'macos-x64-lite', 'lite', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64')}")
-              print(f"run_windows={has('windows', 'windows-lite', 'lite', 'core', 'core-windows')}")
           PY
 
   frontend-gate:
     name: Frontend i18n + Vite Build Gate (Tauri + Web)
+    timeout-minutes: 15
     needs: gate
     if: needs.gate.outputs.run_frontend == 'true'
     runs-on: ubuntu-24.04
@@ -104,6 +109,7 @@ jobs:
 
   linux-and-android:
     name: Linux & Android 3-Flavor Clippy (-D warnings)
+    timeout-minutes: 35
     needs: gate
     if: needs.gate.outputs.run_linux_android == 'true'
     runs-on: ubuntu-24.04
@@ -178,6 +184,7 @@ jobs:
 
   macos-check:
     name: macOS Apple Silicon & Intel x64 Clippy (-D warnings)
+    timeout-minutes: 40
     needs: gate
     if: needs.gate.outputs.run_macos == 'true'
     runs-on: macos-latest
@@ -212,14 +219,16 @@ jobs:
       - name: macOS 11.0 Big Sur Compatibility Gate (kuku-remote-lite)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CARGO_TARGET_DIR: target-lite
         run: |
           cargo build -p kuku-remote-lite
-          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target/debug/kuku-remote-lite
+          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/debug/kuku-remote-lite
           cargo build --target x86_64-apple-darwin -p kuku-remote-lite
-          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target/x86_64-apple-darwin/debug/kuku-remote-lite
+          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/x86_64-apple-darwin/debug/kuku-remote-lite
 
   windows-check:
     name: Windows x64 MSVC Clippy (-D warnings)
+    timeout-minutes: 35
     needs: gate
     if: needs.gate.outputs.run_windows == 'true'
     runs-on: windows-latest
@@ -252,6 +261,7 @@ jobs:
 
   linux-lite-glibc228:
     name: Linux Lite glibc 2.28 Compatibility Gate (x64 & ARM64)
+    timeout-minutes: 35
     needs: gate
     if: needs.gate.outputs.run_linux_lite == 'true'
     strategy:

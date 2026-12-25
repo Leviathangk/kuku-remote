@@ -831,14 +831,14 @@ fn hash_x11_raw_raster_dirty(raw: &[u8], fmt: X11RasterFormat) -> u64 {
         if let Some(mask) = rgb_mask_opt {
             let mut rh: u64 = 0x517C_C1B7_2722_0A95 ^ (row.len() as u64);
             let (chunks, _) = row.as_chunks::<4>();
-            let mut pairs = chunks.chunks_exact(2);
-            for pair in pairs.by_ref() {
+            let (pairs, rem_chunks) = chunks.as_chunks::<2>();
+            for pair in pairs {
                 let p0 = u64::from(u32::from_ne_bytes(pair[0]) & mask);
                 let p1 = u64::from(u32::from_ne_bytes(pair[1]) & mask);
                 let combined = p0 | (p1 << 32);
                 rh = (rh ^ combined).wrapping_mul(0x94D0_49BB_1331_11EB);
             }
-            for rem in pairs.remainder() {
+            for rem in rem_chunks {
                 let p = u64::from(u32::from_ne_bytes(*rem) & mask);
                 rh = (rh ^ p).wrapping_mul(0x94D0_49BB_1331_11EB);
             }
