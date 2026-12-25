@@ -16122,11 +16122,8 @@ fn dispatch_input_inner(
                             }
                             maybe_log_win_hid_key_diag(true, true);
                         }
-                        KrpInputPacket::TextCommit(text) => {
-                            if !text.is_empty() {
-                                WIN_LAST_REMOTE_KEY_MS
-                                    .store(win_monotonic_ms(), Ordering::Relaxed);
-                            }
+                        KrpInputPacket::TextCommit(text) if !text.is_empty() => {
+                            WIN_LAST_REMOTE_KEY_MS.store(win_monotonic_ms(), Ordering::Relaxed);
                         }
                         _ => {}
                     }
