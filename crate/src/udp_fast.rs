@@ -4908,10 +4908,12 @@ mod tests {
 
         // Unmeasured `srtt_ms == 0` (Frame 0/1 IDR on EasyTier/LAN/Wi-Fi) must NOT be treated
         // as a verified low-RTT LAN peer and must engage smooth WAN pacing instead of bursting.
-        assert!(!is_verified_low_rtt_lan_peer(false, "192.168.1.20:48010", 0));
-        assert!(is_verified_low_rtt_lan_peer(false, "192.168.1.20:48010", 4));
-        assert!(!is_verified_low_rtt_lan_peer(false, "192.168.1.20:48010", 15));
-        assert!(!is_verified_low_rtt_lan_peer(true, "192.168.1.20:48010", 4));
+        assert!(!is_verified_low_rtt_lan_peer(false, "127.0.0.1:48010", 0));
+        assert!(is_verified_low_rtt_lan_peer(false, "127.0.0.1:48010", 4));
+        assert!(is_verified_low_rtt_lan_peer(false, "host.local:48010", 4));
+        assert!(!is_verified_low_rtt_lan_peer(false, "127.0.0.1:48010", 15));
+        assert!(!is_verified_low_rtt_lan_peer(true, "127.0.0.1:48010", 4));
+        assert!(!is_verified_low_rtt_lan_peer(false, "203.0.113.10:48010", 4));
         let (_, budget_unmeasured_srtt) =
             compute_udp_pacing_params_for_sndbuf_with_loss(true, 0, 12_000_000, 150, 180 * 1024, 212_992, false);
         assert!(
