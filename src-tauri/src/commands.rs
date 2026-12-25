@@ -5958,6 +5958,62 @@ pub async fn remove_remote_virtual_display(
     Ok(refreshed)
 }
 
+/// Only consider an identity already pinned by KuKu's normal pairing flow.
+#[tauri::command]
+pub fn desktop_unlock_identity(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Option<String> {
+    let client = get_client(&state, &host_id).ok()?;
+    unlock_identity(&client, &host_id)
+}
+
+fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
+    if !cfg!(target_os = "android")
+        || client.host_id != host_id
+        || !client.e2ee_active
+        || client.effective_encryption_mode != kuku_proto::DirectCipherMode::Full
+    {
+        return None;
+    }
+    let key = kuku_remote::get_global_pinned_host_key(host_id)?;
+    if key.trim().is_empty() {
+        return None;
+    }
+    client.verify_pinned_host_identity(&key).ok()?;
+    Some(key)
+}
+
+#[tauri::command]
+pub async fn desktop_unlock(
+    host_id: String,
+    target_id: String,
+    host_key: String,
+    password: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<bool, String> {
+    let client = get_client(&state, &host_id)?;
+    if unlock_identity(&client, &host_id).as_ref() != Some(&host_key) {
+        return Ok(false);
+    }
+    let expected = if password.is_some() { "submitted" } else { "ready" };
+    let payload = kuku_proto::KrpExtPayload::try_new(
+        password.map_or(serde_json::Value::Null, serde_json::Value::String),
+    )?;
+    let schema = kuku_remote::server::DESKTOP_UNLOCK_SCHEMA;
+    let response = client.call_rpc(
+        KrpRpcRequest::KrpExtension {
+            schema: schema.into(),
+            must_understand: true,
+            target_id: Some(target_id),
+            payload,
+        },
+        4,
+    ).await;
+    Ok(matches!(response, Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail })
+        if action == schema && detail == expected))
+}
+
 #[tauri::command]
 pub async fn send_remote_key_combo(
     host_id: String,

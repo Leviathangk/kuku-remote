@@ -7147,6 +7147,166 @@ pub fn query_session_lock_state() -> (bool, bool) {
     (true, false)
 }
 
+// Only the authenticated desktop worker calls this module. The existing desktop probe
+// cannot distinguish UAC from a locked Windows session.
+mod desktop_unlock {
+    use super::{
+        GetForegroundWindow, GetWindowThreadProcessId, bind_fresh_thread_to_active_input_desktop,
+        query_active_input_desktop_name, send_vk_tap,
+    };
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSActive, WTSFreeMemory, WTSINFOEXW,
+        WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
+        UIA_EditControlTypeId, UIA_ValuePatternId,
+    };
+    use windows::core::{BSTR, PWSTR};
+
+    fn locked() -> bool {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0;
+        // SAFETY: WTS owns the returned buffer until WTSFreeMemory. Check its size
+        // and info level before reading the level-1 union member.
+        unsafe {
+            if WTSQuerySessionInformationW(
+                None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buffer, &mut bytes,
+            ).is_err() || buffer.is_null() {
+                return false;
+            }
+            let ok = bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && {
+                let info = &*buffer.0.cast::<WTSINFOEXW>();
+                info.Level == 1 && {
+                    let state = info.Data.WTSInfoExLevel1;
+                    state.SessionState == WTSActive
+                        && state.UserName[0] != 0
+                        && state.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+                }
+            };
+            WTSFreeMemory(buffer.0.cast());
+            ok
+        }
+    }
+
+    fn logon_foreground(pid: u32) -> bool {
+        let mut foreground_pid = 0;
+        let mut image = [0u16; 1024];
+        let mut system = [0u16; 512];
+        let mut len = image.len() as u32;
+        unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
+            if pid == 0 || pid != foreground_pid {
+                return false;
+            }
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let query = QueryFullProcessImageNameW(
+                process, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut len,
+            );
+            let _ = CloseHandle(process);
+            let n = GetSystemDirectoryW(Some(&mut system)) as usize;
+            query.is_ok() && n > 0 && n < system.len()
+                && String::from_utf16_lossy(&image[..len as usize]).eq_ignore_ascii_case(
+                    &format!("{}\\LogonUI.exe", String::from_utf16_lossy(&system[..n])),
+                )
+        }
+    }
+
+    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+        if !locked() || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon") {
+            return None;
+        }
+        unsafe {
+            let field = ui.GetFocusedElement().ok()?;
+            if !logon_foreground(field.CurrentProcessId().ok()? as u32)
+                || field.CurrentControlType().ok()? != UIA_EditControlTypeId
+                || !field.CurrentIsPassword().ok()?.as_bool()
+                || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || !field.CurrentIsEnabled().ok()?.as_bool()
+                || field.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return None;
+            }
+            // PIN and password controls can both be masked. Unknown labels fail closed.
+            let name = field.CurrentName().ok()?.to_string();
+            matches!(name.trim(), "Password" | "密码" | "密碼").then_some(field)
+        }
+    }
+
+    fn run(password: Option<&str>) -> Option<()> {
+        let started = std::time::Instant::now();
+        let ui: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+        let mut field = password_box(&ui);
+        if field.is_none() && password.is_none() && locked() {
+            // Dismiss the lock curtain, then wait for a real password control, never a timer alone.
+            if started.elapsed() >= std::time::Duration::from_secs(2)
+                || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
+                || !send_vk_tap(0x10)
+            {
+                return None;
+            }
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                field = password_box(&ui);
+                if field.is_some() || !locked() {
+                    break;
+                }
+            }
+        }
+        let field = field?;
+        unsafe {
+            let value: IUIAutomationValuePattern = field.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            if value.CurrentIsReadOnly().ok()?.as_bool() {
+                return None;
+            }
+            if let Some(secret) = password {
+                let still_focused = || {
+                    let current = password_box(&ui)?;
+                    (ui.CompareElements(&field, &current).ok()?.as_bool()
+                        && started.elapsed() < std::time::Duration::from_secs(2))
+                        .then_some(())
+                };
+                still_focused()?;
+                // Address the element directly. Never put secrets on the clipboard or in SendInput.
+                value.SetValue(&BSTR::from(secret)).ok()?;
+                still_focused()?;
+                send_vk_tap(0x0d).then_some(())?;
+            }
+        }
+        Some(())
+    }
+
+    pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+        // Bind before COM can create any thread-owned windows.
+        if !locked() || !bind_fresh_thread_to_active_input_desktop()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+        {
+            return false;
+        }
+        unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return false;
+            }
+            let result = run(password).is_some();
+            CoUninitialize();
+            result
+        }
+    }
+}
+
+pub(crate) use desktop_unlock::unlock_password_field;
+
 struct WinUiWalkCtx {
     mon_x: i32,
     mon_y: i32,

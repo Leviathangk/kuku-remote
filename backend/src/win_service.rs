@@ -2242,6 +2242,8 @@ const UAC_OP_COMBO: u8 = 0x03;
 #[cfg(target_os = "windows")]
 const UAC_OP_VDD_PROVISION: u8 = 0x04;
 #[cfg(target_os = "windows")]
+const UAC_OP_DESKTOP_UNLOCK: u8 = 0x05;
+#[cfg(target_os = "windows")]
 const UAC_CTL_SET_ACTIVE_SESSION: u8 = 0x10;
 #[cfg(target_os = "windows")]
 const UAC_CTL_PING_WORKER: u8 = 0x11;
@@ -3077,6 +3079,7 @@ unsafe extern "system" {
     fn DisconnectNamedPipe(h_named_pipe: *mut std::ffi::c_void) -> i32;
     fn FlushFileBuffers(h_file: *mut std::ffi::c_void) -> i32;
     fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut std::ffi::c_void, pid: *mut u32) -> i32;
     fn GetNamedPipeClientProcessId(
         pipe: *mut std::ffi::c_void,
         client_process_id: *mut u32,
@@ -3246,15 +3249,19 @@ struct InspectedPipeClient {
 fn inspect_pipe_client_process_win32(
     pipe_handle: *mut std::ffi::c_void,
 ) -> Result<InspectedPipeClient, &'static str> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_ELEVATION_CLASS: u32 = 20;
-
     let mut client_pid: u32 = 0;
     if unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut client_pid) } == 0 || client_pid == 0 {
         return Err("pipe_client_pid_unavailable");
     }
+    inspect_pipe_process_win32(client_pid)
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_pipe_process_win32(client_pid: u32) -> Result<InspectedPipeClient, &'static str> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
 
     let mut caller_sid: u32 = 0;
     if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0 {
@@ -4718,6 +4725,7 @@ pub fn run_windows_uac_helper() {
 fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
     stream: &mut S,
     caller_elevated: bool,
+    verified_pipe: bool,
     cap_ref: &std::sync::Arc<std::sync::Mutex<UacDesktopCaptureManager>>,
     inp_ref: &std::sync::Arc<std::sync::Mutex<UacDesktopInputManager>>,
 ) {
@@ -4731,6 +4739,9 @@ fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
         }
         payload.resize(plen, 0);
         if plen > 0 && stream.read_exact(&mut payload).is_err() {
+            if op == UAC_OP_DESKTOP_UNLOCK {
+                kuku_remote::zeroize_bytes(&mut payload);
+            }
             break;
         }
         match op {
@@ -4811,6 +4822,18 @@ fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
                 if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
                     break;
                 }
+            }
+            UAC_OP_DESKTOP_UNLOCK if verified_pipe => {
+                let ok = plen <= 1024
+                    && std::str::from_utf8(&payload).is_ok_and(|s| {
+                        !s.chars().any(char::is_control)
+                            && crate::desktop_host::platform::unlock_password_field(
+                                (!s.is_empty()).then_some(s),
+                            )
+                    });
+                kuku_remote::zeroize_bytes(&mut payload);
+                let _ = stream.write_all(&[u8::from(ok)]);
+                break;
             }
             UAC_OP_VDD_PROVISION => {
                 let res = serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
@@ -4979,6 +5002,7 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
                         serve_uac_bridge_stream(
                             &mut pipe_stream,
                             verified.elevated,
+                            true,
                             &c_ref,
                             &i_ref,
                         );
@@ -5021,7 +5045,7 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
                 return;
             }
             // Reading `SystemHost\uac_bridge_endpoint.json` proves SYSTEM/Administrators ACL access.
-            serve_uac_bridge_stream(&mut stream, true, &cap_ref, &inp_ref);
+            serve_uac_bridge_stream(&mut stream, true, false, &cap_ref, &inp_ref);
         });
     }
 }
@@ -5406,6 +5430,43 @@ pub fn uac_bridge_dispatch_input(
         Ok(ack[0] == 0x01)
     })
     .unwrap_or(false)
+}
+
+/// Unlock is restricted to a fresh verified worker pipe. The ordinary input connection
+/// may reconnect and replay a request, which is never appropriate for a password.
+#[cfg(target_os = "windows")]
+pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+
+    let sid = current_process_session_id_win32()?;
+    let mut pipe = open_uac_client_named_pipe(&uac_worker_pipe_name(sid), 120).ok()?;
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
+        return None;
+    }
+    let worker = inspect_pipe_process_win32(pid).ok()?;
+    let exe = std::env::current_exe().ok()?;
+    let roots = win_protected_install_roots();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    if !is_uac_pipe_caller_authorized(
+        &worker.exe_path,
+        &exe.to_string_lossy(),
+        worker.sid,
+        sid,
+        worker.elevated,
+        &root_refs,
+    ) {
+        return None;
+    }
+    let data = password.unwrap_or_default().as_bytes();
+    let mut hdr = [UAC_OP_DESKTOP_UNLOCK, 0, 0, 0, 0];
+    hdr[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    pipe.write_all(&hdr).ok()?;
+    pipe.write_all(data).ok()?;
+    let mut result = [0];
+    pipe.read_exact(&mut result).ok()?;
+    Some(result[0] == 1)
 }
 
 #[cfg(target_os = "windows")]

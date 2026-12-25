@@ -3989,6 +3989,8 @@ fn run_gui_app() {
             commands::set_remote_display_resolution,
             commands::create_remote_virtual_display,
             commands::remove_remote_virtual_display,
+            commands::desktop_unlock_identity,
+            commands::desktop_unlock,
             commands::send_remote_key_combo,
             commands::submit_pending_connect_auth,
             commands::cancel_pending_connect_auth,

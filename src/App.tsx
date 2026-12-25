@@ -1,4 +1,5 @@
 import { DecisionDialog } from "./components/DecisionDialog";
+import { unlockOnFirstFrame, type DesktopUnlockPreference } from "./utils/desktopUnlock";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -1968,7 +1969,7 @@ export default function App() {
   const blackoutActiveByHostRef = useRef<Record<string, boolean>>({});
   const blackoutAutoAppliedKeyRef = useRef<Record<string, string>>({});
   const [autoUnlockMap, setAutoUnlockMap] = useState<
-    Record<string, { enabled: boolean; password: string }>
+    Record<string, DesktopUnlockPreference>
   >(() => {
     if (typeof window === "undefined") return {};
     try {
@@ -11721,6 +11722,51 @@ export default function App() {
     (windowView.kind === "vm" ||
       Boolean(standaloneReq) ||
       (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
+  const [unlockPair, setUnlockPair] = useState<{ host: string; key: string } | null>(null);
+  const androidWindowsStage = isAndroidMobile &&
+    activeTarget?.capabilities.node_kind === "windows_desktop";
+  useEffect(() => {
+    setUnlockPair(null);
+    if (!androidWindowsStage || !activeHostId || !activeHostConnected) return;
+    let cancelled = false;
+    void remoteApi.desktopUnlockIdentity(activeHostId).then((key) => {
+      if (key && !cancelled) setUnlockPair({ host: activeHostId, key });
+    }).catch(() => { /* Older native clients only support manual unlock. */ });
+    return () => { cancelled = true; };
+  }, [activeHostId, activeHostConnected, androidWindowsStage]);
+
+  const unlockChecked = useRef(new Set<string>());
+  const [unlockFrame, setUnlockFrame] = useState<{ host: string; target: string } | null>(null);
+  const unlockPreference = activeHostId ? autoUnlockMap[activeHostId] : undefined;
+  useEffect(() => {
+    if (!activeHostId || !activeTargetId || !activeHostConnected || !androidWindowsStage ||
+        !stageContextActive || unlockFrame?.host !== activeHostId || unlockFrame.target !== activeTargetId ||
+        unlockChecked.current.has(activeHostId)) return;
+    // Do not replay after screen switches, app resume, a dropped route or a settings edit.
+    unlockChecked.current.add(activeHostId);
+    if (viewOnlyMode || !windowDocVisible || streamStale || miniPipOpen || inSystemPip ||
+        stageReconnectStatus?.active || !unlockPreference?.enabled || !unlockPreference.hostKey) return;
+    let cancelled = false;
+    const cancel = () => { cancelled = true; };
+    const current = () => !cancelled && document.visibilityState === "visible" &&
+      activeHostIdRef.current === activeHostId && activeTargetIdRef.current === activeTargetId &&
+      !viewOnlyModeRef.current && !manualDisconnectIdsRef.current.has(activeHostId);
+    window.addEventListener("pointerdown", cancel, true);
+    window.addEventListener("keydown", cancel, true);
+    document.addEventListener("visibilitychange", cancel);
+    void unlockOnFirstFrame(
+      activeHostId, activeTargetId, unlockPreference, current, remoteApi.desktopUnlock
+    ).catch(() => { /* No retry, text fallback or logging of the credential. */ });
+    return () => {
+      cancel();
+      window.removeEventListener("pointerdown", cancel, true);
+      window.removeEventListener("keydown", cancel, true);
+      document.removeEventListener("visibilitychange", cancel);
+    };
+  }, [activeHostId, activeTargetId, activeHostConnected, androidWindowsStage, stageContextActive,
+    unlockFrame, viewOnlyMode, windowDocVisible, streamStale, miniPipOpen, inSystemPip,
+    stageReconnectStatus?.active, unlockPreference]);
+
   const streamShouldRunRef = useRef(false);
   streamShouldRunRef.current = streamShouldRun;
 
@@ -12545,6 +12591,12 @@ export default function App() {
       if (!firstFrameNotified) {
         firstFrameNotified = true;
         setHasFirstFrame(true);
+        // A cached tab snapshot can also set hasFirstFrame. Only live video arms unlock.
+        const target = activeTargetIdRef.current;
+        if (!cancelled && isAndroidMobile && activeHostIdRef.current === activeHostId && target &&
+            !unlockChecked.current.has(activeHostId)) {
+          setUnlockFrame({ host: activeHostId, target });
+        }
       }
       setStreamStale((prev) => (prev ? false : prev));
       if (handoffHoldRef.current && handoffHoldRef.current.hostId === activeHostId) {
@@ -19582,6 +19634,8 @@ export default function App() {
         Boolean(blackoutActiveByHostRef.current[hostId]) ||
         (hostId === selectedHostIdRef.current && blackoutEnabled);
       blackoutActiveByHostRef.current[hostId] = false;
+      unlockChecked.current.delete(hostId);
+      setUnlockFrame((frame) => frame?.host === hostId ? null : frame);
       delete blackoutAutoAppliedKeyRef.current[hostId];
       if (wasBlackoutActive) {
         void remoteApi.controlRemoteTarget(hostId, tid, "blackout_off").catch(() => {});
@@ -19836,6 +19890,8 @@ export default function App() {
           const wasBlackoutActive =
             Boolean(blackoutActiveByHostRef.current[entry.hostId]) || blackoutEnabled;
           blackoutActiveByHostRef.current[entry.hostId] = false;
+          unlockChecked.current.delete(entry.hostId);
+          setUnlockFrame((frame) => frame?.host === entry.hostId ? null : frame);
           delete blackoutAutoAppliedKeyRef.current[entry.hostId];
           if (wasBlackoutActive) {
             void remoteApi
@@ -22199,7 +22255,12 @@ export default function App() {
       onChangeAutoUnlock={(enabled, password) => {
         if (!activeHost) return;
         setAutoUnlockMap((prev) => {
-          const next = { ...prev, [activeHost.host_id]: { enabled, password } };
+          const host = activeHost.host_id;
+          const previous = prev[host];
+          const hostKey = enabled && password && unlockPair?.host === host
+            ? (password !== previous?.password ? unlockPair.key : previous?.hostKey)
+            : undefined;
+          const next = { ...prev, [host]: { enabled, password, hostKey } };
           try {
             window.localStorage.setItem("kuku-remote-auto-unlock-v1", JSON.stringify(next));
           } catch {

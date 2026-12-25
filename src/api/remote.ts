@@ -3052,6 +3052,14 @@ export const remoteApi = {
     });
   },
 
+  desktopUnlockIdentity(hostId: string): Promise<string | null> {
+    return invoke<string | null>("desktop_unlock_identity", { hostId });
+  },
+
+  desktopUnlock(hostId: string, targetId: string, hostKey: string, password: string | null) {
+    return invoke<boolean>("desktop_unlock", { hostId, targetId, hostKey, password });
+  },
+
   sendRemoteKeyCombo(hostId: string, targetId: string, combo: string): Promise<string> {
     return invoke<string>("send_remote_key_combo", {
       hostId,
