@@ -201,14 +201,14 @@ jobs:
             rm -rf dist .kuku-plugins-cache/staged public/bundled-plugins src/plugins/.generated-bundled-plugins.json
           fi
           node scripts/fetch-official-plugins.mjs --profile offline-full --strict
-          pnpm run build
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" -ge 17
           mkdir -p out
           if [[ "${{ steps.meta.outputs.want_ui }}" == "true" ]]; then
             COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
           fi
           if [[ "${{ steps.meta.outputs.want_web_remote }}" == "true" ]]; then
-            pnpm run build:web
+            KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
             test "$(ls -1 dist-web/bundled-plugins | wc -l | tr -d ' ')" -ge 17
             COPYFILE_DISABLE=1 tar -cf - -C dist-web . | gzip -n -6 > "out/web-remote-dist-${{ steps.meta.outputs.version }}.tar.gz"
           fi

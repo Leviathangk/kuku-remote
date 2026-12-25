@@ -104,8 +104,8 @@ jobs:
           pnpm run i18n:check
           node --experimental-strip-types --test src/plugins/*.test.ts src/utils/desktopUnlock.test.ts
           node scripts/fetch-official-plugins.mjs --profile offline-full
-          pnpm run build
-          pnpm run build:web
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
 
   linux-and-android:
     name: Linux & Android 3-Flavor Clippy (-D warnings)
@@ -166,8 +166,8 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run i18n:check
           node scripts/fetch-official-plugins.mjs --profile offline-full
-          pnpm run build
-          pnpm run build:web
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
 
       - name: Linux Rust Clippy (-D warnings) & unit tests
         run: |
@@ -213,7 +213,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           node scripts/fetch-official-plugins.mjs --profile offline-full
-          pnpm run build
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
       - name: macOS 11.0 Big Sur Compatibility Gate (kuku-remote-lite)
@@ -256,7 +256,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           node scripts/fetch-official-plugins.mjs --profile offline-full
-          pnpm run build
+          KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app -p kuku-remote-lite --all-targets -- -D warnings
 
   linux-lite-glibc228:
