@@ -8492,6 +8492,68 @@ int kuku_macos_query_session_lock_state(int *outLoggedIn, int *outScreenLocked) 
     return 0;
 }
 
+/// Read-only probe verifying whether macOS lockscreen / loginwindow owns the top display layer
+/// and ensuring no non-loginwindow application currently holds Accessibility focus.
+int kuku_macos_probe_lockscreen_owner(int *outIsLoginWindowTop, int *outHasNonLoginWindowAxFocus) {
+    if (outIsLoginWindowTop) *outIsLoginWindowTop = 0;
+    if (outHasNonLoginWindowAxFocus) *outHasNonLoginWindowAxFocus = 0;
+    @autoreleasepool {
+        CFArrayRef winList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (winList) {
+            CFIndex count = CFArrayGetCount(winList);
+            for (CFIndex i = 0; i < count; i++) {
+                CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(winList, i);
+                if (!info || CFGetTypeID(info) != CFDictionaryGetTypeID()) continue;
+                CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowLayer);
+                int layer = 0;
+                if (layerNum && CFGetTypeID(layerNum) == CFNumberGetTypeID()) {
+                    CFNumberGetValue(layerNum, kCFNumberIntType, &layer);
+                }
+                CFStringRef owner = (CFStringRef)CFDictionaryGetValue(info, kCGWindowOwnerName);
+                if (!owner || CFGetTypeID(owner) != CFStringGetTypeID()) continue;
+                NSString *ownerName = (__bridge NSString *)owner;
+                BOOL isLockOwner =
+                    [ownerName isEqualToString:@"loginwindow"] ||
+                    [ownerName isEqualToString:@"ScreenSaverEngine"] ||
+                    [ownerName isEqualToString:@"LockScreen"];
+                if (isLockOwner && layer >= 100) {
+                    if (outIsLoginWindowTop) *outIsLoginWindowTop = 1;
+                    break;
+                }
+            }
+            CFRelease(winList);
+        }
+
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (sys) {
+            AXUIElementSetMessagingTimeout(sys, 0.08f);
+            CFTypeRef focusedApp = NULL;
+            if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &focusedApp) == kAXErrorSuccess && focusedApp) {
+                if (CFGetTypeID(focusedApp) == AXUIElementGetTypeID()) {
+                    pid_t fpid = 0;
+                    if (AXUIElementGetPid((AXUIElementRef)focusedApp, &fpid) == kAXErrorSuccess && fpid > 0) {
+                        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:fpid];
+                        NSString *bid = app.bundleIdentifier ?: @"";
+                        BOOL isAllowed =
+                            [bid isEqualToString:@"com.apple.loginwindow"] ||
+                            [bid isEqualToString:@"com.apple.ScreenSaver.Engine"] ||
+                            [bid isEqualToString:@"com.apple.LockScreen"];
+                        if (bid.length > 0 && !isAllowed && outHasNonLoginWindowAxFocus) {
+                            *outHasNonLoginWindowAxFocus = 1;
+                        }
+                    }
+                }
+                CFRelease(focusedApp);
+            }
+            CFRelease(sys);
+        }
+    }
+    return 0;
+}
+
 static NSString *kuku_ax_copy_string(AXUIElementRef el, CFStringRef attr, NSUInteger maxChars) {
     CFTypeRef val = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {

@@ -5081,6 +5081,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleBlackout={onToggleBlackout}
           lockHostOnExit={lockHostOnExit}
           onToggleLockHostOnExit={onToggleLockHostOnExit}
+          autoUnlockEnabled={autoUnlockEnabled}
+          autoUnlockPassword={autoUnlockPassword}
+          onChangeAutoUnlock={onChangeAutoUnlock}
+          onTriggerAutoUnlockNow={onTriggerAutoUnlockNow}
           fitWindowResolution={fitWindowResolution}
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
           hiDpiOverride={activeHiDpiOverride}

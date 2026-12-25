@@ -59,6 +59,8 @@ pub const OP_PRIVACY_HEARTBEAT: u8 = 0x0B;
 #[cfg(target_os = "linux")]
 pub const OP_READ_PRELOGIN_DIAG_TAIL: u8 = 0x0C;
 #[cfg(target_os = "linux")]
+pub const OP_DESKTOP_UNLOCK: u8 = 0x0D;
+#[cfg(target_os = "linux")]
 pub const PRELOGIN_DIAG_TAIL_MAX_BYTES: usize = 32 * 1024;
 
 #[cfg(target_os = "linux")]
@@ -197,10 +199,13 @@ fn read_exact_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), String> {
         return Err("helper IPC frame exceeds 4 MiB limit".to_owned());
     }
     let mut payload = vec![0u8; len];
-    if len > 0 {
-        stream
-            .read_exact(&mut payload)
-            .map_err(|e| format!("helper IPC read payload failed: {e}"))?;
+    if len > 0
+        && let Err(e) = stream.read_exact(&mut payload)
+    {
+        if op == OP_DESKTOP_UNLOCK {
+            kuku_remote::zeroize_bytes(&mut payload);
+        }
+        return Err(format!("helper IPC read payload failed: {e}"));
     }
     Ok((op, payload))
 }
@@ -446,6 +451,9 @@ pub trait HelperServiceHandler: Send + Sync + 'static {
     fn on_read_prelogin_diag_tail(&self) -> Option<String> {
         None
     }
+    fn on_desktop_unlock(&self, _password: Option<&str>) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -506,10 +514,13 @@ fn read_server_idle_frame(
         return Err("helper IPC frame exceeds 4 MiB limit".to_owned());
     }
     let mut payload = vec![0u8; len];
-    if len > 0 {
-        stream
-            .read_exact(&mut payload)
-            .map_err(|e| format!("helper IPC read payload failed: {e}"))?;
+    if len > 0
+        && let Err(e) = stream.read_exact(&mut payload)
+    {
+        if op == OP_DESKTOP_UNLOCK {
+            kuku_remote::zeroize_bytes(&mut payload);
+        }
+        return Err(format!("helper IPC read payload failed: {e}"));
     }
     Ok((op, payload))
 }
@@ -790,6 +801,21 @@ fn handle_helper_client(
                 };
                 if let Ok(bytes) = serde_json::to_vec(&resp)
                     && write_exact_frame(&mut stream, OP_READ_PRELOGIN_DIAG_TAIL, &bytes).is_err()
+                {
+                    break;
+                }
+            }
+            OP_DESKTOP_UNLOCK => {
+                let mut payload = payload;
+                let ok = payload.len() <= 1024
+                    && std::str::from_utf8(&payload).is_ok_and(|s| {
+                        !s.chars().any(char::is_control)
+                            && handler.on_desktop_unlock((!s.is_empty()).then_some(s))
+                    });
+                kuku_remote::zeroize_bytes(&mut payload);
+                let resp = BoolResp { ok, message: None };
+                if let Ok(bytes) = serde_json::to_vec(&resp)
+                    && write_exact_frame(&mut stream, OP_DESKTOP_UNLOCK, &bytes).is_err()
                 {
                     break;
                 }
@@ -1457,6 +1483,45 @@ pub fn helper_read_prelogin_diag_tail() -> Option<String> {
         Ok(if resp.ok { resp.message } else { None })
     })
     .flatten()
+}
+
+/// Sends a lockscreen / pre-login desktop unlock probe (`None`) or password (`Some`) over a
+/// fresh, non-reused UNIX socket connection so credentials are never replayed on reconnect.
+#[cfg(target_os = "linux")]
+pub fn helper_desktop_unlock(password: Option<&str>) -> Option<bool> {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        return None;
+    }
+    if password.is_some_and(|p| p.len() > 1024) {
+        return Some(false);
+    }
+    let sock = Path::new(crate::linux_service::LINUX_HELPER_SOCK_PATH);
+    if !sock.exists() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(3_500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(HELPER_IPC_DEFAULT_TIMEOUT_MS)));
+    let hello = HelloReq {
+        protocol_ver: HELPER_IPC_PROTOCOL_VER,
+        pid: std::process::id(),
+    };
+    let hello_bytes = serde_json::to_vec(&hello).ok()?;
+    let (op, resp_bytes) = write_exact_frame(&mut stream, OP_HELLO, &hello_bytes)
+        .and_then(|_| read_exact_frame(&mut stream))
+        .ok()?;
+    let hello_resp = serde_json::from_slice::<HelloResp>(&resp_bytes).ok()?;
+    if op != OP_HELLO || !hello_resp.ok || hello_resp.protocol_ver != HELPER_IPC_PROTOCOL_VER {
+        return None;
+    }
+    let data = password.unwrap_or_default().as_bytes();
+    write_exact_frame(&mut stream, OP_DESKTOP_UNLOCK, data).ok()?;
+    let (resp_op, unlock_bytes) = read_exact_frame(&mut stream).ok()?;
+    if resp_op != OP_DESKTOP_UNLOCK {
+        return Some(false);
+    }
+    let resp = serde_json::from_slice::<BoolResp>(&unlock_bytes).ok()?;
+    Some(resp.ok)
 }
 
 #[cfg(target_os = "linux")]

@@ -13095,12 +13095,30 @@ fn check_file_rpc_mcp_and_lock_gate(
 
 pub const DESKTOP_UNLOCK_SCHEMA: &str = "org.kukuvm.desktop-unlock.v1";
 
+const DESKTOP_UNLOCK_MAX_ATTEMPTS: u8 = 3;
+const DESKTOP_UNLOCK_COOLDOWN: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
-enum DesktopUnlock {
-    #[default]
-    Fresh,
-    Ready(String, Instant),
-    Spent,
+struct DesktopUnlock {
+    ready: Option<(String, Instant)>,
+    attempts: u8,
+    last_submit_at: Option<Instant>,
+}
+
+impl DesktopUnlock {
+    fn can_probe(&self) -> bool {
+        self.attempts < DESKTOP_UNLOCK_MAX_ATTEMPTS
+            && self
+                .last_submit_at
+                .is_none_or(|at| at.elapsed() >= DESKTOP_UNLOCK_COOLDOWN)
+    }
+
+    fn take_ready_for(&mut self, target_id: &str) -> bool {
+        let Some((target, at)) = self.ready.take() else {
+            return false;
+        };
+        target == target_id && at.elapsed() < Duration::from_secs(4)
+    }
 }
 
 fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
@@ -18384,9 +18402,8 @@ async fn handle_rpc_text(
             target_id: Some(target_id),
             payload,
         } if schema == DESKTOP_UNLOCK_SCHEMA => {
-            // Consume the one-shot permit before doing any blocking work. Never authorize a
-            // terminal, queue keyboard text or echo the extension payload in an error.
-            let previous = std::mem::replace(desktop_unlock, DesktopUnlock::Spent);
+            // Consume any armed permit before blocking work. Never authorize a terminal,
+            // queue generic keyboard text, or echo the extension payload in an error.
             let trusted = authenticated_ctrl_pubkey
                 .as_deref()
                 .and_then(|pk| backend.verify_trusted_controller(pk))
@@ -18394,19 +18411,33 @@ async fn handle_rpc_text(
             let allowed = trusted
                 && frame_is_full_aead
                 && subscribed_target.as_deref() == Some(target_id.as_str());
-            let password = match (previous, payload.into_value()) {
-                (DesktopUnlock::Fresh, serde_json::Value::Null) if allowed => Some(None),
-                (DesktopUnlock::Ready(target, at), serde_json::Value::String(secret))
+            let password = match payload.into_value() {
+                serde_json::Value::Null => {
+                    desktop_unlock.ready = None;
+                    (allowed && desktop_unlock.can_probe()).then_some(None)
+                }
+                serde_json::Value::String(secret) => {
+                    let ready_ok = desktop_unlock.take_ready_for(&target_id);
                     if allowed
-                        && target == target_id
-                        && at.elapsed() < Duration::from_secs(4)
+                        && ready_ok
+                        && desktop_unlock.attempts < DESKTOP_UNLOCK_MAX_ATTEMPTS
                         && !secret.is_empty()
                         && secret.len() <= 1024
-                        && !secret.chars().any(char::is_control) =>
-                {
-                    Some(Some(zeroize::Zeroizing::new(secret)))
+                        && !secret.chars().any(char::is_control)
+                    {
+                        desktop_unlock.attempts = desktop_unlock.attempts.saturating_add(1);
+                        desktop_unlock.last_submit_at = Some(Instant::now());
+                        Some(Some(zeroize::Zeroizing::new(secret)))
+                    } else {
+                        let mut secret = secret;
+                        zeroize::Zeroize::zeroize(&mut secret);
+                        None
+                    }
                 }
-                _ => None,
+                _ => {
+                    desktop_unlock.ready = None;
+                    None
+                }
             };
             let mut detail = "skipped";
             if let Some(password) = password {
@@ -18422,7 +18453,7 @@ async fn handle_rpc_text(
                     Ok(Ok(true))
                 );
                 if done && probe {
-                    *desktop_unlock = DesktopUnlock::Ready(target_id, Instant::now());
+                    desktop_unlock.ready = Some((target_id, Instant::now()));
                     detail = "ready";
                 } else if done {
                     detail = "submitted";
@@ -35230,5 +35261,35 @@ mod tests {
         assert!(!looks_like_binary_png_text("hello world"));
         assert!(!looks_like_binary_png_text("Export image as PNG format"));
         assert!(!looks_like_binary_png_text(""));
+    }
+
+    #[test]
+    fn desktop_unlock_state_machine_enforces_target_ttl_cap_and_cooldown() {
+        let mut st = DesktopUnlock::default();
+        assert!(st.can_probe());
+        assert!(!st.take_ready_for("display-0"));
+
+        // Mismatched target consumes ready permit.
+        st.ready = Some(("display-0".into(), Instant::now()));
+        assert!(!st.take_ready_for("display-1"));
+        assert!(st.ready.is_none());
+
+        // Expired ready permit is rejected.
+        st.ready = Some(("display-0".into(), Instant::now() - Duration::from_secs(5)));
+        assert!(!st.take_ready_for("display-0"));
+
+        // Fresh permit succeeds once, then cooldown blocks immediate re-probe.
+        st.ready = Some(("display-0".into(), Instant::now()));
+        assert!(st.take_ready_for("display-0"));
+        assert!(!st.take_ready_for("display-0"));
+        st.attempts = 1;
+        st.last_submit_at = Some(Instant::now());
+        assert!(!st.can_probe());
+
+        // After cooldown expires, re-probe is allowed until attempt cap is reached.
+        st.last_submit_at = Some(Instant::now() - Duration::from_secs(4));
+        assert!(st.can_probe());
+        st.attempts = DESKTOP_UNLOCK_MAX_ATTEMPTS;
+        assert!(!st.can_probe());
     }
 }

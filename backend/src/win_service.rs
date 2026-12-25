@@ -5432,15 +5432,45 @@ pub fn uac_bridge_dispatch_input(
     .unwrap_or(false)
 }
 
-/// Unlock is restricted to a fresh verified worker pipe. The ordinary input connection
+/// Unlock is restricted to a fresh verified worker pipe (or in-process when running as the
+/// elevated `--loginwindow-agent` on `winsta0\Winlogon`). The ordinary input connection
 /// may reconnect and replay a request, which is never appropriate for a password.
 #[cfg(target_os = "windows")]
 pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<bool> {
     use std::io::{Read, Write};
     use std::os::windows::io::AsRawHandle;
 
+    if password.is_some_and(|p| p.len() > 1024) {
+        return Some(false);
+    }
+    if std::env::args().any(|a| a == "--loginwindow-agent") {
+        return Some(crate::desktop_host::platform::unlock_password_field(
+            password,
+        ));
+    }
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
     let sid = current_process_session_id_win32()?;
-    let mut pipe = open_uac_client_named_pipe(&uac_worker_pipe_name(sid), 120).ok()?;
+    let pipe_name = uac_worker_pipe_name(sid);
+    let mut pipe = match open_uac_client_named_pipe(&pipe_name, 120) {
+        Ok(p) => p,
+        Err(ERROR_FILE_NOT_FOUND)
+            if !kuku_remote::portable::is_portable_mode()
+                && is_uac_control_pipe_available_fast(sid) =>
+        {
+            notify_uac_helper_active_session(true);
+            let mut opened = None;
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if let Ok(p) = open_uac_client_named_pipe(&pipe_name, 80) {
+                    opened = Some(p);
+                    break;
+                }
+            }
+            opened?
+        }
+        Err(_) => return None,
+    };
     let mut pid = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
         return None;

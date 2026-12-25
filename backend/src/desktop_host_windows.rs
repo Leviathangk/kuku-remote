@@ -7159,8 +7159,8 @@ mod desktop_unlock {
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
     use windows::Win32::System::RemoteDesktop::{
-        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSActive, WTSFreeMemory, WTSINFOEXW,
-        WTSQuerySessionInformationW, WTSSessionInfoEx,
+        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSActive, WTSConnected, WTSFreeMemory,
+        WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
     };
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
@@ -7172,7 +7172,7 @@ mod desktop_unlock {
     };
     use windows::core::{BSTR, PWSTR};
 
-    fn locked() -> bool {
+    fn locked_or_prelogin() -> bool {
         let mut buffer = PWSTR::null();
         let mut bytes = 0;
         // SAFETY: WTS owns the returned buffer until WTSFreeMemory. Check its size
@@ -7187,9 +7187,15 @@ mod desktop_unlock {
                 let info = &*buffer.0.cast::<WTSINFOEXW>();
                 info.Level == 1 && {
                     let state = info.Data.WTSInfoExLevel1;
-                    state.SessionState == WTSActive
+                    let is_locked_user = state.SessionState == WTSActive
                         && state.UserName[0] != 0
-                        && state.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+                        && state.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+                    // Fresh-boot / signed-out Winlogon screen has no logged-in user yet.
+                    // UAC always runs inside a logged-in session with foreground consent.exe.
+                    let is_prelogin = (state.SessionState == WTSActive
+                        || state.SessionState == WTSConnected)
+                        && state.UserName[0] == 0;
+                    is_locked_user || is_prelogin
                 }
             };
             WTSFreeMemory(buffer.0.cast());
@@ -7223,7 +7229,9 @@ mod desktop_unlock {
     }
 
     fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
-        if !locked() || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon") {
+        if !locked_or_prelogin()
+            || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
+        {
             return None;
         }
         unsafe {
@@ -7239,7 +7247,20 @@ mod desktop_unlock {
             }
             // PIN and password controls can both be masked. Unknown labels fail closed.
             let name = field.CurrentName().ok()?.to_string();
-            matches!(name.trim(), "Password" | "密码" | "密碼").then_some(field)
+            matches!(
+                name.trim(),
+                "Password"
+                    | "密码"
+                    | "密碼"
+                    | "パスワード"
+                    | "암호"
+                    | "Kennwort"
+                    | "Mot de passe"
+                    | "Contraseña"
+                    | "Senha"
+                    | "Пароль"
+            )
+            .then_some(field)
         }
     }
 
@@ -7248,7 +7269,7 @@ mod desktop_unlock {
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
         let mut field = password_box(&ui);
-        if field.is_none() && password.is_none() && locked() {
+        if field.is_none() && password.is_none() && locked_or_prelogin() {
             // Dismiss the lock curtain, then wait for a real password control, never a timer alone.
             if started.elapsed() >= std::time::Duration::from_secs(2)
                 || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
@@ -7259,7 +7280,7 @@ mod desktop_unlock {
             for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 field = password_box(&ui);
-                if field.is_some() || !locked() {
+                if field.is_some() || !locked_or_prelogin() {
                     break;
                 }
             }
@@ -7289,8 +7310,9 @@ mod desktop_unlock {
 
     pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
         // Bind before COM can create any thread-owned windows.
-        if !locked() || !bind_fresh_thread_to_active_input_desktop()
-            .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+        if !locked_or_prelogin()
+            || !bind_fresh_thread_to_active_input_desktop()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
         {
             return false;
         }

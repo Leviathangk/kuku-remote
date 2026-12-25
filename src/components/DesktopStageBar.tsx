@@ -12,6 +12,7 @@ import {
 } from "../api/remote";
 import { KrSelect } from "./KrSelect";
 import { PluginSlotMount } from "../plugins/PluginSlotMount";
+import { isDesktopUnlockHostKind } from "../utils/desktopUnlock";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   AccountSessionView,
@@ -281,6 +282,10 @@ export interface DesktopStageBarProps {
   onToggleBlackout?: () => void;
   lockHostOnExit: boolean;
   onToggleLockHostOnExit?: () => void;
+  autoUnlockEnabled?: boolean;
+  autoUnlockPassword?: string;
+  onChangeAutoUnlock?: (enabled: boolean, password: string) => void;
+  onTriggerAutoUnlockNow?: () => void;
   fitWindowResolution?: boolean;
   onChangeFitWindowResolution?: (enabled: boolean, restoreHostResolution?: boolean) => void;
   hiDpiOverride?: boolean;
@@ -586,6 +591,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleBlackout,
     lockHostOnExit,
     onToggleLockHostOnExit,
+    autoUnlockEnabled = false,
+    autoUnlockPassword = "",
+    onChangeAutoUnlock,
+    onTriggerAutoUnlockNow,
     fitWindowResolution = false,
     onChangeFitWindowResolution,
     hiDpiOverride,
@@ -6120,6 +6129,50 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         )}
                       </div>
                     )}
+
+                    {!isWebRuntime &&
+                      isDesktopUnlockHostKind(activeTarget?.capabilities.node_kind) &&
+                      onChangeAutoUnlock && (
+                        <div className="mt-2 flex flex-col gap-1.5 rounded-lg border border-border/60 bg-background/40 p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-foreground">
+                              {t("kuku.secAutoUnlockTitle")}
+                            </span>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              type="button"
+                              className={`kr-pro-chip-btn${autoUnlockEnabled ? " active" : ""}`}
+                              onClick={() => onChangeAutoUnlock(!autoUnlockEnabled, autoUnlockPassword)}
+                            >
+                              {autoUnlockEnabled ? t("kuku.secAutoUnlockOn") : t("kuku.secAutoUnlockOff")}
+                            </Button>
+                          </div>
+                          {autoUnlockEnabled && (
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                type="password"
+                                className="h-7 flex-1 text-[11px]"
+                                value={autoUnlockPassword}
+                                onChange={(e) => onChangeAutoUnlock(true, e.target.value)}
+                                placeholder={t("kuku.secAutoUnlockPh")}
+                              />
+                              {onTriggerAutoUnlockNow && (
+                                <Button
+                                  variant="default"
+                                  size="xs"
+                                  type="button"
+                                  className="h-7 shrink-0 px-2 text-[11px]"
+                                  disabled={!autoUnlockPassword}
+                                  onClick={() => onTriggerAutoUnlockNow()}
+                                >
+                                  {t("kuku.secUnlockNowBtn")}
+                                </Button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                     {activeHost.supports_remote_ota && (() => {
                       const hostSt = remoteHostUpdateStatus;

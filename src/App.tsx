@@ -1,5 +1,10 @@
 import { DecisionDialog } from "./components/DecisionDialog";
-import { unlockOnFirstFrame, type DesktopUnlockPreference } from "./utils/desktopUnlock";
+import {
+  isDesktopUnlockHostKind,
+  unlockDesktopVerified,
+  unlockOnFirstFrame,
+  type DesktopUnlockPreference,
+} from "./utils/desktopUnlock";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -11723,23 +11728,23 @@ export default function App() {
       Boolean(standaloneReq) ||
       (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
   const [unlockPair, setUnlockPair] = useState<{ host: string; key: string } | null>(null);
-  const androidWindowsStage = isAndroidMobile &&
-    activeTarget?.capabilities.node_kind === "windows_desktop";
+  const desktopUnlockStage =
+    !isWebControllerRuntime() && isDesktopUnlockHostKind(activeTarget?.capabilities.node_kind);
   useEffect(() => {
     setUnlockPair(null);
-    if (!androidWindowsStage || !activeHostId || !activeHostConnected) return;
+    if (!desktopUnlockStage || !activeHostId || !activeHostConnected) return;
     let cancelled = false;
     void remoteApi.desktopUnlockIdentity(activeHostId).then((key) => {
       if (key && !cancelled) setUnlockPair({ host: activeHostId, key });
     }).catch(() => { /* Older native clients only support manual unlock. */ });
     return () => { cancelled = true; };
-  }, [activeHostId, activeHostConnected, androidWindowsStage]);
+  }, [activeHostId, activeHostConnected, desktopUnlockStage]);
 
   const unlockChecked = useRef(new Set<string>());
   const [unlockFrame, setUnlockFrame] = useState<{ host: string; target: string } | null>(null);
   const unlockPreference = activeHostId ? autoUnlockMap[activeHostId] : undefined;
   useEffect(() => {
-    if (!activeHostId || !activeTargetId || !activeHostConnected || !androidWindowsStage ||
+    if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
         !stageContextActive || unlockFrame?.host !== activeHostId || unlockFrame.target !== activeTargetId ||
         unlockChecked.current.has(activeHostId)) return;
     // Do not replay after screen switches, app resume, a dropped route or a settings edit.
@@ -11763,7 +11768,7 @@ export default function App() {
       window.removeEventListener("keydown", cancel, true);
       document.removeEventListener("visibilitychange", cancel);
     };
-  }, [activeHostId, activeTargetId, activeHostConnected, androidWindowsStage, stageContextActive,
+  }, [activeHostId, activeTargetId, activeHostConnected, desktopUnlockStage, stageContextActive,
     unlockFrame, viewOnlyMode, windowDocVisible, streamStale, miniPipOpen, inSystemPip,
     stageReconnectStatus?.active, unlockPreference]);
 
@@ -12593,7 +12598,7 @@ export default function App() {
         setHasFirstFrame(true);
         // A cached tab snapshot can also set hasFirstFrame. Only live video arms unlock.
         const target = activeTargetIdRef.current;
-        if (!cancelled && isAndroidMobile && activeHostIdRef.current === activeHostId && target &&
+        if (!cancelled && !isWebControllerRuntime() && activeHostIdRef.current === activeHostId && target &&
             !unlockChecked.current.has(activeHostId)) {
           setUnlockFrame({ host: activeHostId, target });
         }
@@ -22271,12 +22276,25 @@ export default function App() {
       }}
       onTriggerAutoUnlockNow={() => {
         if (!activeHost || !activeTarget) return;
-        const pwd = autoUnlockMap[activeHost.host_id]?.password;
-        if (!pwd) return;
-        void remoteApi
-          .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, "wake_screen")
-          .then(() => new Promise((r) => window.setTimeout(r, 180)))
-          .then(() => remoteApi.sendRemoteText(activeHost.host_id, `${pwd}\n`))
+        const hostId = activeHost.host_id;
+        const targetId = activeTarget.id;
+        const entry = autoUnlockMap[hostId];
+        if (!entry?.password) return;
+        if (isWebControllerRuntime() || !isDesktopUnlockHostKind(activeTarget.capabilities.node_kind)) {
+          showToast(t("kuku.secAutoUnlockNotReady"));
+          return;
+        }
+        const hostKey = entry.hostKey || (unlockPair?.host === hostId ? unlockPair.key : undefined);
+        void unlockDesktopVerified(hostId, targetId, hostKey, entry.password, remoteApi.desktopUnlock)
+          .then((outcome) => {
+            if (outcome === "submitted") {
+              showToast(t("kuku.secAutoUnlockSubmitted"));
+            } else if (outcome === "unpaired") {
+              showToast(t("kuku.secAutoUnlockNeedPair"));
+            } else {
+              showToast(t("kuku.secAutoUnlockNotReady"));
+            }
+          })
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       forceSafeRelay={activeHostForceRelay}

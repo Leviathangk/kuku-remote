@@ -3498,6 +3498,12 @@ pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
     }
 }
 
+/// Performs verified OS lockscreen / pre-login password-field probe (`None`) or submission
+/// (`Some(secret)`). Returns `false` when unlocked, unverified, or unsupported.
+pub fn desktop_unlock_password_field(password: Option<&str>) -> bool {
+    platform::unlock_password_field(password)
+}
+
 #[cfg(target_os = "macos")]
 pub use self::platform::{
     activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,

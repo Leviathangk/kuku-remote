@@ -10201,6 +10201,203 @@ pub fn query_session_lock_state() -> (bool, bool) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn can_inject_ascii_password_cleanly(secret: &str) -> bool {
+    !secret.is_empty()
+        && secret.len() <= 1024
+        && secret
+            .chars()
+            .all(|ch| (' '..='~').contains(&ch) && ascii_char_to_linux_evdev(ch).is_some())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_linux_lock_or_prelogin_fresh() -> bool {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        let Some(list_out) = run_command_stdout_bounded(
+            "loginctl",
+            &["list-sessions", "--no-legend"],
+            Duration::from_millis(700),
+            8192,
+        ) else {
+            return false;
+        };
+        let listing = String::from_utf8_lossy(&list_out);
+        let mut saw_greeter_or_locked = false;
+        for line in listing.lines() {
+            let Some(sid) = line.split_whitespace().next() else {
+                continue;
+            };
+            let Some(info_out) = run_command_stdout_bounded(
+                "loginctl",
+                &[
+                    "show-session",
+                    sid,
+                    "-p",
+                    "Seat",
+                    "-p",
+                    "Active",
+                    "-p",
+                    "Class",
+                    "-p",
+                    "Type",
+                    "-p",
+                    "LockedHint",
+                ],
+                Duration::from_millis(500),
+                4096,
+            ) else {
+                return false;
+            };
+            let info = String::from_utf8_lossy(&info_out);
+            let mut seat = "";
+            let mut active = false;
+            let mut class = "";
+            let mut stype = "";
+            let mut locked_hint = false;
+            for kv in info.lines() {
+                if let Some(v) = kv.strip_prefix("Seat=") {
+                    seat = v.trim();
+                } else if let Some(v) = kv.strip_prefix("Active=") {
+                    active = v.trim().eq_ignore_ascii_case("yes");
+                } else if let Some(v) = kv.strip_prefix("Class=") {
+                    class = v.trim();
+                } else if let Some(v) = kv.strip_prefix("Type=") {
+                    stype = v.trim();
+                } else if let Some(v) = kv.strip_prefix("LockedHint=") {
+                    locked_hint = v.trim().eq_ignore_ascii_case("yes");
+                }
+            }
+            if !seat.eq_ignore_ascii_case("seat0") || !active {
+                continue;
+            }
+            if class.eq_ignore_ascii_case("greeter") || locked_hint {
+                saw_greeter_or_locked = true;
+            } else if matches!(stype, "x11" | "wayland") && class.eq_ignore_ascii_case("user") {
+                return false;
+            }
+        }
+        return saw_greeter_or_locked;
+    }
+
+    if let Some(out) = run_command_stdout_bounded(
+        "loginctl",
+        &["show-session", "auto", "-p", "LockedHint", "--value"],
+        Duration::from_millis(700),
+        4096,
+    ) && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
+    {
+        return locked;
+    }
+    if let Some(sid) = non_empty_env("XDG_SESSION_ID")
+        && let Some(out) = run_command_stdout_bounded(
+            "loginctl",
+            &["show-session", &sid, "-p", "LockedHint"],
+            Duration::from_millis(700),
+            4096,
+        )
+        && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
+    {
+        return locked;
+    }
+    // Fail closed when lock state cannot be freshly confirmed via logind; never rely on stale cache.
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unlock_password_field_root_uinput(password: Option<&str>) -> bool {
+    if !verify_linux_lock_or_prelogin_fresh() {
+        return false;
+    }
+    let Some(secret) = password else {
+        let _ = send_key_combo_root_uinput("wake_screen");
+        std::thread::sleep(Duration::from_millis(250));
+        return verify_linux_lock_or_prelogin_fresh();
+    };
+    if !can_inject_ascii_password_cleanly(secret) || !verify_linux_lock_or_prelogin_fresh() {
+        return false;
+    }
+    // Inject strictly in-process through `/dev/uinput`: never clipboard, never CLI args (`wtype`/`xdotool`).
+    let typed = with_uinput_injector(|inj| {
+        if inj.inject_ascii_text(secret) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .is_some();
+    if !typed || !verify_linux_lock_or_prelogin_fresh() {
+        return false;
+    }
+    with_uinput_injector(|inj| {
+        if inj.inject_key(28, true) && inj.inject_key(28, false) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .is_some()
+}
+
+pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_service::is_linux_prelogin_service_mode() {
+            return unlock_password_field_root_uinput(password);
+        }
+        if crate::linux::helper_ipc::is_helper_connected_or_available() {
+            if !verify_linux_lock_or_prelogin_fresh() {
+                return false;
+            }
+            return crate::linux::helper_ipc::helper_desktop_unlock(password).unwrap_or(false);
+        }
+        // X11-only in-process XTest fallback (never spawns `xdotool` CLI with secret args).
+        if !has_x11_env() || is_wayland_session() || !verify_linux_lock_or_prelogin_fresh() {
+            return false;
+        }
+        let Some(secret) = password else {
+            let _ = send_key_combo("wake_screen");
+            std::thread::sleep(Duration::from_millis(250));
+            return verify_linux_lock_or_prelogin_fresh();
+        };
+        if !can_inject_ascii_password_cleanly(secret)
+            || !secret.chars().all(|c| ascii_char_to_x11_keysym(c).is_some())
+            || !verify_linux_lock_or_prelogin_fresh()
+        {
+            return false;
+        }
+        with_xtest_conn(|conn| {
+            let shift_kc = conn.resolve_keycode(0xFFE1);
+            let ret_kc = conn.resolve_keycode(0xFF0D).ok_or(())?;
+            let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                for ch in secret.chars() {
+                    if let Some((ks, need_shift)) = ascii_char_to_x11_keysym(ch)
+                        && let Some(kc) = conn.resolve_keycode(ks)
+                    {
+                        if need_shift && let Some(skc) = shift_kc {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, skc, 1, 0);
+                        }
+                        let _ = (conn.xtst.fake_key)(conn.dpy, kc, 1, 0);
+                        let _ = (conn.xtst.fake_key)(conn.dpy, kc, 0, 0);
+                        if need_shift && let Some(skc) = shift_kc {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, skc, 0, 0);
+                        }
+                    }
+                }
+                let _ = (conn.xtst.fake_key)(conn.dpy, ret_kc, 1, 0);
+                let _ = (conn.xtst.fake_key)(conn.dpy, ret_kc, 0, 0);
+                let _ = (conn.x11.flush)(conn.dpy);
+            });
+            if had_err { Err(()) } else { Ok(()) }
+        })
+        .is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = password;
+        false
+    }
+}
+
 pub fn inspect_ui_tree(
     _monitor: &DesktopMonitorInfo,
     _max_depth: u8,
@@ -11755,5 +11952,14 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert_eq!(compute_still_capture_backoff_fps(12, 2_500), 8);
         assert_eq!(compute_still_capture_backoff_fps(3, 10_000), 3);
         assert_eq!(compute_still_capture_backoff_fps(0, 0), 1);
+    }
+
+    #[test]
+    fn can_inject_ascii_password_cleanly_checks_printable_ascii() {
+        assert!(can_inject_ascii_password_cleanly("S3cur3! p@ss-Word_99"));
+        assert!(!can_inject_ascii_password_cleanly(""));
+        assert!(!can_inject_ascii_password_cleanly("pass\nword"));
+        assert!(!can_inject_ascii_password_cleanly("密码123"));
+        assert!(!can_inject_ascii_password_cleanly(&"a".repeat(1025)));
     }
 }

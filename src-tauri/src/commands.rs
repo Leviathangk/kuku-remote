@@ -5969,8 +5969,7 @@ pub fn desktop_unlock_identity(
 }
 
 fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
-    if !cfg!(target_os = "android")
-        || client.host_id != host_id
+    if client.host_id != host_id
         || !client.e2ee_active
         || client.effective_encryption_mode != kuku_proto::DirectCipherMode::Full
     {
@@ -5984,6 +5983,14 @@ fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
     Some(key)
 }
 
+struct ZeroizingString(String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        kuku_remote::zeroize_string(&mut self.0);
+    }
+}
+
 #[tauri::command]
 pub async fn desktop_unlock(
     host_id: String,
@@ -5993,25 +6000,38 @@ pub async fn desktop_unlock(
     state: State<'_, RemoteAppState>,
 ) -> Result<bool, String> {
     let client = get_client(&state, &host_id)?;
+    let password = password.map(ZeroizingString);
     if unlock_identity(&client, &host_id).as_ref() != Some(&host_key) {
         return Ok(false);
     }
-    let expected = if password.is_some() { "submitted" } else { "ready" };
+    let expected = if password.is_some() {
+        "submitted"
+    } else {
+        "ready"
+    };
     let payload = kuku_proto::KrpExtPayload::try_new(
-        password.map_or(serde_json::Value::Null, serde_json::Value::String),
+        password
+            .as_ref()
+            .map_or(serde_json::Value::Null, |s| serde_json::Value::String(s.0.clone())),
     )?;
+    drop(password);
     let schema = kuku_remote::server::DESKTOP_UNLOCK_SCHEMA;
-    let response = client.call_rpc(
-        KrpRpcRequest::KrpExtension {
-            schema: schema.into(),
-            must_understand: true,
-            target_id: Some(target_id),
-            payload,
-        },
-        4,
-    ).await;
-    Ok(matches!(response, Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail })
-        if action == schema && detail == expected))
+    let response = client
+        .call_rpc(
+            KrpRpcRequest::KrpExtension {
+                schema: schema.into(),
+                must_understand: true,
+                target_id: Some(target_id),
+                payload,
+            },
+            4,
+        )
+        .await;
+    Ok(matches!(
+        response,
+        Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail })
+            if action == schema && detail == expected
+    ))
 }
 
 #[tauri::command]

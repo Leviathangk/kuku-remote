@@ -5004,12 +5004,20 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn desktop_unlock(&self, password: Option<&str>) -> bool {
-        !self.is_shield_paused()
-            && self.is_desktop_host()
-            && self.active_controller_count() == 1
-            && crate::win_service::try_desktop_unlock(password).unwrap_or(false)
+        if self.is_shield_paused() || !self.is_desktop_host() || self.active_controller_count() != 1
+        {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            crate::win_service::try_desktop_unlock(password).unwrap_or(false)
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            desktop_host::desktop_unlock_password_field(password)
+        }
     }
 
     fn verify_terminal_lock_credential(

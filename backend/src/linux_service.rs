@@ -1085,6 +1085,10 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
             super::linux::helper_ipc::PRELOGIN_DIAG_TAIL_MAX_BYTES,
         )
     }
+
+    fn on_desktop_unlock(&self, password: Option<&str>) -> bool {
+        crate::desktop_host::platform::unlock_password_field_root_uinput(password)
+    }
 }
 
 /// Entry point for `--linux-prelogin-service` (runs headless under `kuku-remote.service` with zero

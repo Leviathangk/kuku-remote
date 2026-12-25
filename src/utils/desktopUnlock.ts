@@ -5,7 +5,22 @@ export interface DesktopUnlockPreference {
   hostKey?: string;
 }
 
-type Submit = (host: string, target: string, key: string, password: string | null) => Promise<boolean>;
+export type DesktopUnlockOutcome = "submitted" | "not_ready" | "unpaired";
+
+export function isDesktopUnlockHostKind(nodeKind: string | undefined | null): boolean {
+  return (
+    nodeKind === "windows_desktop" ||
+    nodeKind === "macos_desktop" ||
+    nodeKind === "linux_desktop"
+  );
+}
+
+type Submit = (
+  host: string,
+  target: string,
+  key: string,
+  password: string | null
+) => Promise<boolean>;
 
 export async function unlockOnFirstFrame(
   host: string,
@@ -20,4 +35,19 @@ export async function unlockOnFirstFrame(
   const ready = await submit(host, target, hostKey, null);
   if (!ready || performance.now() - started >= 4000 || !current()) return;
   await submit(host, target, hostKey, password);
+}
+
+export async function unlockDesktopVerified(
+  host: string,
+  target: string,
+  hostKey: string | undefined,
+  password: string | undefined,
+  submit: Submit
+): Promise<DesktopUnlockOutcome> {
+  if (!hostKey || !password) return "unpaired";
+  const started = performance.now();
+  const ready = await submit(host, target, hostKey, null);
+  if (!ready || performance.now() - started >= 4000) return "not_ready";
+  const submitted = await submit(host, target, hostKey, password);
+  return submitted ? "submitted" : "not_ready";
 }

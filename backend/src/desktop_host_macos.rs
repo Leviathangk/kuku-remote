@@ -326,6 +326,10 @@ unsafe extern "C" {
         out_logged_in: *mut i32,
         out_screen_locked: *mut i32,
     ) -> i32;
+    fn kuku_macos_probe_lockscreen_owner(
+        out_is_loginwindow_top: *mut i32,
+        out_has_non_loginwindow_ax_focus: *mut i32,
+    ) -> i32;
     fn kuku_macos_inspect_ui_tree_json(
         mon_origin_x: i32,
         mon_origin_y: i32,
@@ -1261,6 +1265,134 @@ pub fn query_session_lock_state() -> (bool, bool) {
         let _ = kuku_macos_query_session_lock_state(&mut logged_in, &mut locked);
     }
     (logged_in != 0, locked != 0)
+}
+
+fn is_macos_lock_or_loginwindow_ready() -> (bool, bool) {
+    let (logged_in, locked) = query_session_lock_state();
+    let is_loginwindow_agent = std::env::args().any(|a| a == "--loginwindow-agent");
+    let eligible = (logged_in && locked) || (!logged_in && is_loginwindow_agent);
+    if !eligible {
+        return (false, logged_in);
+    }
+    let mut lw_top = 0i32;
+    let mut non_lw_ax = 0i32;
+    unsafe {
+        let _ = kuku_macos_probe_lockscreen_owner(&mut lw_top, &mut non_lw_ax);
+    }
+    if non_lw_ax != 0 {
+        return (false, logged_in);
+    }
+    if logged_in && lw_top == 0 {
+        return (false, logged_in);
+    }
+    (true, logged_in)
+}
+
+pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+    let (_, input_granted) = core_capture_input_permissions();
+    if !input_granted {
+        return false;
+    }
+    let (ready, logged_in) = is_macos_lock_or_loginwindow_ready();
+    if !ready {
+        return false;
+    }
+    let Some(secret) = password else {
+        if !cfg!(test) {
+            let mut cmd = Command::new("caffeinate");
+            cmd.args(["-u", "-t", "5"]);
+            spawn_reaped_macos_child(cmd);
+        }
+        if !is_macos_lock_or_loginwindow_ready().0 {
+            return false;
+        }
+        // Harmless Shift tap wakes the lockscreen password field from screensaver/display sleep.
+        unsafe {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
+            let down = CGEventCreateKeyboardEvent(src, 0x38, true);
+            if !down.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down.cast());
+            }
+            let up = CGEventCreateKeyboardEvent(src, 0x38, false);
+            if !up.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up.cast());
+            }
+            if !src.is_null() {
+                CFRelease(src);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        return is_macos_lock_or_loginwindow_ready().0;
+    };
+
+    if secret.is_empty() || secret.len() > 1024 || secret.chars().any(char::is_control) {
+        return false;
+    }
+    // Defense-in-depth: pre-verify password via `dscl -authonly` when a user session is locked
+    // so an incorrect password never posts keystrokes or triggers lockouts.
+    if logged_in && !kuku_remote::verify_host_os_password_non_unlocking(None, secret) {
+        return false;
+    }
+    if !is_macos_lock_or_loginwindow_ready().0 {
+        return false;
+    }
+
+    let mut utf16: Vec<u16> = secret.encode_utf16().collect();
+    let ok = unsafe {
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
+        for chunk in utf16.chunks(16) {
+            let down = CGEventCreateKeyboardEvent(src, 0, true);
+            if !down.is_null() {
+                CGEventSetFlags(down, 0);
+                CGEventSetIntegerValueField(
+                    down,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KUKU_SYNTHETIC_EVENT_MAGIC,
+                );
+                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down.cast());
+            }
+            let up = CGEventCreateKeyboardEvent(src, 0, false);
+            if !up.is_null() {
+                CGEventSetFlags(up, 0);
+                CGEventSetIntegerValueField(
+                    up,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KUKU_SYNTHETIC_EVENT_MAGIC,
+                );
+                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up.cast());
+            }
+        }
+        let still_ready = is_macos_lock_or_loginwindow_ready().0;
+        if still_ready {
+            let ret_down = CGEventCreateKeyboardEvent(src, 0x24, true);
+            if !ret_down.is_null() {
+                apply_cg_keyboard_flags(ret_down, 0, false);
+                CGEventPost(K_CG_HID_EVENT_TAP, ret_down);
+                CFRelease(ret_down.cast());
+            }
+            let ret_up = CGEventCreateKeyboardEvent(src, 0x24, false);
+            if !ret_up.is_null() {
+                apply_cg_keyboard_flags(ret_up, 0, false);
+                CGEventPost(K_CG_HID_EVENT_TAP, ret_up);
+                CFRelease(ret_up.cast());
+            }
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+        still_ready
+    };
+    for unit in &mut utf16 {
+        unsafe { std::ptr::write_volatile(unit, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    ok
 }
 
 #[derive(serde::Deserialize)]
