@@ -1790,6 +1790,19 @@ async fn smart_connect_mesh_node_inner(
     }
     let mut route_ov = state.device_route_override(&node.device_id);
     if route_ov.is_none()
+        && !is_auto
+        && clear_lan_direct_p2p_media_blackholed(&effective_node.device_id)
+    {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.connect",
+            &format!(
+                "smart_connect cleared LAN media-blackhole cooldown on manual reconnect target={}",
+                effective_node.device_id
+            ),
+        );
+    }
+    if route_ov.is_none()
         && is_direct_p2p_media_blackholed(&effective_node.device_id)
         && (is_signed_in || chosen_sh.is_some())
         && !state.is_lan_only_mode()
@@ -3131,11 +3144,27 @@ pub async fn disconnect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    kuku_proto::record_diag(
-        kuku_proto::DiagLevel::Info,
-        "net.connect",
-        &format!("disconnect_remote_host host={host_id}"),
-    );
+    let live_client = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&host_id).cloned());
+    if let Some(ref c) = live_client {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.connect",
+            &format!(
+                "disconnect_remote_host host={host_id} {}",
+                c.session_media_diag_summary()
+            ),
+        );
+    } else {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.connect",
+            &format!("disconnect_remote_host host={host_id}"),
+        );
+    }
     state.record_recently_kicked_host(&host_id, "本地用户已主动断开本次远程连接");
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
@@ -3537,6 +3566,8 @@ pub async fn reconnect_host_via_relay(
 
 const DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(180);
+const DIRECT_P2P_LAN_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(20);
 const SILENT_UPGRADE_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(60);
 const SILENT_UPGRADE_BLACKHOLE_STRIKE_WINDOW: std::time::Duration =
@@ -3551,6 +3582,7 @@ struct DirectP2pBlackholeEntry {
     marked_at: std::time::Instant,
     until: std::time::Instant,
     silent_upgrade_only: bool,
+    is_lan: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3621,10 +3653,11 @@ fn clear_silent_upgrade_frame_strikes(host_id: &str) {
     }
 }
 
-fn record_silent_upgrade_initial_frame_timeout_in(
+fn record_silent_upgrade_initial_frame_timeout_for_locality_in(
     strikes: &mut std::collections::HashMap<String, SilentUpgradeFrameStrike>,
     blackholes: &mut std::collections::HashMap<String, DirectP2pBlackholeEntry>,
     host_id: &str,
+    is_lan: bool,
     now: std::time::Instant,
 ) -> bool {
     let clean = host_id.trim();
@@ -3656,6 +3689,7 @@ fn record_silent_upgrade_initial_frame_timeout_in(
                     marked_at: now,
                     until: new_until,
                     silent_upgrade_only: true,
+                    is_lan,
                 },
             );
         }
@@ -3672,7 +3706,23 @@ fn record_silent_upgrade_initial_frame_timeout_in(
     }
 }
 
-fn record_silent_upgrade_initial_frame_timeout(host_id: &str) -> bool {
+#[cfg(test)]
+fn record_silent_upgrade_initial_frame_timeout_in(
+    strikes: &mut std::collections::HashMap<String, SilentUpgradeFrameStrike>,
+    blackholes: &mut std::collections::HashMap<String, DirectP2pBlackholeEntry>,
+    host_id: &str,
+    now: std::time::Instant,
+) -> bool {
+    record_silent_upgrade_initial_frame_timeout_for_locality_in(
+        strikes,
+        blackholes,
+        host_id,
+        false,
+        now,
+    )
+}
+
+fn record_silent_upgrade_initial_frame_timeout_for_locality(host_id: &str, is_lan: bool) -> bool {
     let now = std::time::Instant::now();
     let (Ok(mut strikes), Ok(mut blackholes)) = (
         silent_upgrade_frame_strikes_map().lock(),
@@ -3680,7 +3730,13 @@ fn record_silent_upgrade_initial_frame_timeout(host_id: &str) -> bool {
     ) else {
         return false;
     };
-    record_silent_upgrade_initial_frame_timeout_in(&mut strikes, &mut blackholes, host_id, now)
+    record_silent_upgrade_initial_frame_timeout_for_locality_in(
+        &mut strikes,
+        &mut blackholes,
+        host_id,
+        is_lan,
+        now,
+    )
 }
 
 fn clear_direct_p2p_blackhole_if_older_than_in(
@@ -3720,22 +3776,72 @@ fn clear_direct_p2p_blackhole_if_older_than(
     clear_direct_p2p_blackhole_if_older_than_in(&mut blackholes, &mut strikes, host_id, min_age, now)
 }
 
-fn mark_direct_p2p_media_blackholed(host_id: &str) {
+fn mark_direct_p2p_media_blackholed_for_locality_in(
+    blackholes: &mut std::collections::HashMap<String, DirectP2pBlackholeEntry>,
+    host_id: &str,
+    is_lan: bool,
+    now: std::time::Instant,
+) {
     let clean = host_id.trim();
     if clean.is_empty() {
         return;
     }
+    let cooldown = if is_lan {
+        DIRECT_P2P_LAN_MEDIA_BLACKHOLE_COOLDOWN
+    } else {
+        DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN
+    };
+    blackholes.insert(
+        clean.to_owned(),
+        DirectP2pBlackholeEntry {
+            marked_at: now,
+            until: now + cooldown,
+            silent_upgrade_only: false,
+            is_lan,
+        },
+    );
+}
+
+fn mark_direct_p2p_media_blackholed_for_locality(host_id: &str, is_lan: bool) {
     let now = std::time::Instant::now();
     if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
-        g.insert(
-            clean.to_owned(),
-            DirectP2pBlackholeEntry {
-                marked_at: now,
-                until: now + DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN,
-                silent_upgrade_only: false,
-            },
-        );
+        mark_direct_p2p_media_blackholed_for_locality_in(&mut g, host_id, is_lan, now);
     }
+}
+
+#[cfg(test)]
+fn mark_direct_p2p_media_blackholed(host_id: &str) {
+    mark_direct_p2p_media_blackholed_for_locality(host_id, false);
+}
+
+fn clear_lan_direct_p2p_media_blackholed_in(
+    blackholes: &mut std::collections::HashMap<String, DirectP2pBlackholeEntry>,
+    strikes: &mut std::collections::HashMap<String, SilentUpgradeFrameStrike>,
+    host_id: &str,
+    now: std::time::Instant,
+) -> bool {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    blackholes.retain(|_, entry| now < entry.until);
+    if blackholes.get(clean).is_some_and(|entry| entry.is_lan) {
+        blackholes.remove(clean);
+        strikes.remove(clean);
+        return true;
+    }
+    false
+}
+
+fn clear_lan_direct_p2p_media_blackholed(host_id: &str) -> bool {
+    let now = std::time::Instant::now();
+    let (Ok(mut strikes), Ok(mut blackholes)) = (
+        silent_upgrade_frame_strikes_map().lock(),
+        blackholed_direct_hosts_map().lock(),
+    ) else {
+        return false;
+    };
+    clear_lan_direct_p2p_media_blackholed_in(&mut blackholes, &mut strikes, host_id, now)
 }
 
 fn clear_direct_p2p_media_blackholed(host_id: &str) {
@@ -3924,6 +4030,7 @@ async fn reconnect_host_via_relay_inner(
     // Relay MUST proceed!
     let mut is_healthy_direct_p2p = false;
     let mut is_zero_frame_direct_blackhole = false;
+    let mut is_zero_frame_direct_lan = false;
     if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.get(&clean_hid)
         && existing.is_connected()
@@ -3941,10 +4048,13 @@ async fn reconnect_host_via_relay_inner(
             }
         } else {
             is_zero_frame_direct_blackhole = true;
+            is_zero_frame_direct_lan = existing
+                .direct_network()
+                .map_or_else(|| existing.is_lan_direct(), kuku_remote::DirectNetwork::is_lan);
         }
     }
     if is_zero_frame_direct_blackhole {
-        mark_direct_p2p_media_blackholed(&clean_hid);
+        mark_direct_p2p_media_blackholed_for_locality(&clean_hid, is_zero_frame_direct_lan);
     }
     let prev_client_ptr: Option<usize> = state
         .clients
@@ -5008,11 +5118,10 @@ async fn try_silent_upgrade_connection_inner(
 
     let require_initial_frame =
         existing.is_stream_subscribed() || existing.frames.has_decodable_initial_frame();
-    let initial_frame_timeout = silent_upgrade_initial_frame_timeout(
-        direct_client
-            .direct_network()
-            .is_some_and(kuku_remote::DirectNetwork::is_lan),
-    );
+    let direct_is_lan = direct_client
+        .direct_network()
+        .is_some_and(kuku_remote::DirectNetwork::is_lan);
+    let initial_frame_timeout = silent_upgrade_initial_frame_timeout(direct_is_lan);
     // Pre-subscribe stream & verify a real decodable initial IDR/video frame arrives BEFORE cutting
     // over so media-blackholed Direct-P2P paths never kill a working Relay stream!
     direct_client.clone_stream_state_from(&existing).await;
@@ -5021,7 +5130,8 @@ async fn try_silent_upgrade_connection_inner(
             .wait_for_initial_video_frame(initial_frame_timeout)
             .await
     {
-        let blackholed = record_silent_upgrade_initial_frame_timeout(clean_hid);
+        let blackholed =
+            record_silent_upgrade_initial_frame_timeout_for_locality(clean_hid, direct_is_lan);
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "net.p2p",
@@ -15826,6 +15936,53 @@ mod tests {
     }
 
     #[test]
+    fn lan_direct_p2p_blackhole_uses_20s_cooldown_and_clears_on_manual_reconnect() {
+        assert_eq!(
+            DIRECT_P2P_LAN_MEDIA_BLACKHOLE_COOLDOWN,
+            std::time::Duration::from_secs(20)
+        );
+        let mut blackholes = std::collections::HashMap::new();
+        let mut strikes = std::collections::HashMap::new();
+        let t0 = std::time::Instant::now();
+        let lan_hid = "host-lan-blackhole-unit-test";
+        let wan_hid = "host-wan-blackhole-unit-test";
+
+        mark_direct_p2p_media_blackholed_for_locality_in(&mut blackholes, lan_hid, true, t0);
+        let lan_entry = blackholes.get(lan_hid).copied().expect("lan entry must exist");
+        assert!(lan_entry.is_lan);
+        assert_eq!(
+            lan_entry.until.duration_since(lan_entry.marked_at),
+            std::time::Duration::from_secs(20)
+        );
+
+        mark_direct_p2p_media_blackholed_for_locality_in(&mut blackholes, wan_hid, false, t0);
+        let wan_entry = blackholes.get(wan_hid).copied().expect("wan entry must exist");
+        assert!(!wan_entry.is_lan);
+        assert_eq!(
+            wan_entry.until.duration_since(wan_entry.marked_at),
+            std::time::Duration::from_secs(180)
+        );
+
+        // Manual reconnect helper clears LAN blackhole immediately, even at +1s.
+        assert!(clear_lan_direct_p2p_media_blackholed_in(
+            &mut blackholes,
+            &mut strikes,
+            lan_hid,
+            t0 + std::time::Duration::from_secs(1),
+        ));
+        assert!(!blackholes.contains_key(lan_hid));
+
+        // Normal manual reconnect does NOT clear WAN (non-LAN) 180s blackhole.
+        assert!(!clear_lan_direct_p2p_media_blackholed_in(
+            &mut blackholes,
+            &mut strikes,
+            wan_hid,
+            t0 + std::time::Duration::from_secs(1),
+        ));
+        assert!(blackholes.contains_key(wan_hid));
+    }
+
+    #[test]
     fn silent_upgrade_blackhole_requires_two_strikes_60s_ttl_and_15s_force_clear() {
         let mut strikes = std::collections::HashMap::new();
         let mut blackholes = std::collections::HashMap::new();
@@ -15884,6 +16041,7 @@ mod tests {
                 marked_at: t0,
                 until: live_until,
                 silent_upgrade_only: false,
+                is_lan: false,
             },
         );
         assert!(!record_silent_upgrade_initial_frame_timeout_in(

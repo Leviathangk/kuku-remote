@@ -1766,6 +1766,145 @@ pub(crate) fn is_local_tun_owned_172_19_ipv4(v4: std::net::Ipv4Addr) -> bool {
     state.tun_ips.contains(&v4) && !state.phys_ifaces.iter().any(|iface| iface.ip == v4)
 }
 
+#[derive(Debug, Clone, Default)]
+struct LocalTunInterfaceState {
+    tun_active: bool,
+    tun_ips: Vec<std::net::IpAddr>,
+    phys_v4_ips: Vec<std::net::Ipv4Addr>,
+}
+
+static LOCAL_TUN_INTERFACE_STATE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(Instant, LocalTunInterfaceState)>>,
+> = std::sync::OnceLock::new();
+
+fn compute_local_tun_interface_state() -> LocalTunInterfaceState {
+    #[cfg(unix)]
+    {
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+        let mut tun_ips = Vec::new();
+        let mut phys_v4_ips = Vec::new();
+        for e in entries {
+            let is_phys_lan = !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name);
+            if is_phys_lan {
+                if !phys_v4_ips.contains(&e.ip) {
+                    phys_v4_ips.push(e.ip);
+                }
+            } else {
+                let o = e.ip.octets();
+                let is_tun_range = (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || is_clash_or_singbox_tun_ipv4(e.ip);
+                if is_tun_proxy_unix_iface_name(&e.name)
+                    || (e.is_p2p && is_virtual_unix_iface_name(&e.name))
+                    || (tun_detected && is_tun_range)
+                {
+                    let ip = std::net::IpAddr::V4(e.ip);
+                    if !tun_ips.contains(&ip) {
+                        tun_ips.push(ip);
+                    }
+                }
+            }
+        }
+        LocalTunInterfaceState {
+            tun_active: tun_detected,
+            tun_ips,
+            phys_v4_ips,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (adapters, _, tun_flag) = collect_windows_adapters();
+        let tun_active = tun_flag || adapters.iter().any(|a| a.is_tun_proxy);
+        let mut tun_ips = Vec::new();
+        let mut phys_v4_ips = Vec::new();
+        for ad in adapters {
+            if !ad.is_virtual && !ad.is_tun_proxy {
+                if !phys_v4_ips.contains(&ad.ip) {
+                    phys_v4_ips.push(ad.ip);
+                }
+            } else {
+                let o = ad.ip.octets();
+                let is_tun_range = (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || is_clash_or_singbox_tun_ipv4(ad.ip);
+                if ad.is_tun_proxy || (tun_active && ad.is_virtual && is_tun_range) {
+                    let ip = std::net::IpAddr::V4(ad.ip);
+                    if !tun_ips.contains(&ip) {
+                        tun_ips.push(ip);
+                    }
+                }
+            }
+        }
+        LocalTunInterfaceState {
+            tun_active,
+            tun_ips,
+            phys_v4_ips,
+        }
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    {
+        LocalTunInterfaceState::default()
+    }
+}
+
+fn cached_local_tun_interface_state() -> LocalTunInterfaceState {
+    let cache = LOCAL_TUN_INTERFACE_STATE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < TUN_PHYS_EGRESS_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let state = compute_local_tun_interface_state();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), state.clone()));
+    }
+    state
+}
+
+/// Pure, OS-independent helper checking whether `ip` belongs to a local TUN/proxy interface
+/// (either explicitly listed in `local_tun_ips`, or sitting inside active Clash/Sing-box/Fake-IP
+/// TUN ranges when `tun_active == true` and not owned by a physical LAN interface).
+pub(crate) fn is_local_tun_interface_ip_with(
+    ip: std::net::IpAddr,
+    tun_active: bool,
+    local_tun_ips: &[std::net::IpAddr],
+    local_phys_v4_ips: &[std::net::Ipv4Addr],
+) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return false;
+    }
+    if let std::net::IpAddr::V4(v4) = ip
+        && local_phys_v4_ips.contains(&v4)
+    {
+        return false;
+    }
+    if local_tun_ips.contains(&ip) {
+        return true;
+    }
+    if !tun_active {
+        return false;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            (o[0] == 198 && (o[1] == 18 || o[1] == 19)) || is_clash_or_singbox_tun_ipv4(v4)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba)
+        }
+    }
+}
+
+/// Returns `true` when `ip` matches a local VPN/proxy TUN interface address (e.g. Android `tun0`
+/// `10.x.x.x`/`172.19.x.x`/`198.18.x.x`, Clash/Sing-box/Wintun, or active Fake-IP TUN ranges).
+pub(crate) fn is_local_tun_interface_ip(ip: std::net::IpAddr) -> bool {
+    let state = cached_local_tun_interface_state();
+    is_local_tun_interface_ip_with(ip, state.tun_active, &state.tun_ips, &state.phys_v4_ips)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn prefix_len_to_ipv4_mask(prefix_len: u8) -> std::net::Ipv4Addr {
     if prefix_len == 0 {
@@ -5967,6 +6106,59 @@ mod tests {
                 false
             ));
         }
+    }
+
+    #[test]
+    fn is_local_tun_interface_ip_with_detects_active_tun_and_protects_physical_lan() {
+        let phys = [Ipv4Addr::new(192, 168, 1, 50), Ipv4Addr::new(172, 19, 10, 5)];
+        let tun_ips = [std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))];
+
+        // Explicit local TUN adapter IP (e.g. Android `tun0` 10.0.0.2) matches even outside 172.19/198.18.
+        assert!(is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            true,
+            &tun_ips,
+            &phys,
+        ));
+        // Active TUN recognizes Clash/Sing-box (`172.19.x.x`) and Fake-IP (`198.18/19.x.x`) ranges.
+        assert!(is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
+            true,
+            &[],
+            &phys,
+        ));
+        assert!(is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            true,
+            &[],
+            &phys,
+        ));
+        // Inactive TUN does NOT flag 172.19 or 198.18 unless explicitly on a TUN adapter.
+        assert!(!is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
+            false,
+            &[],
+            &phys,
+        ));
+        // Physical LAN IP is never misclassified as TUN even if it sits in 172.19.0.0/16.
+        assert!(!is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            true,
+            &tun_ips,
+            &phys,
+        ));
+        assert!(!is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::new(172, 19, 10, 5)),
+            true,
+            &tun_ips,
+            &phys,
+        ));
+        assert!(!is_local_tun_interface_ip_with(
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            true,
+            &tun_ips,
+            &phys,
+        ));
     }
 
     #[test]

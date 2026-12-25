@@ -2370,15 +2370,12 @@ impl HostUdpSessionHandle {
                 actual_sndbuf,
                 lan_loss_active,
             );
-            let pace_stride = if lan_loss_active {
-                8
-            } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half {
-                32
-            } else if !is_lan_peer {
-                6
-            } else {
-                16
-            };
+            let pace_stride = compute_udp_pacing_stride(
+                is_lan_peer,
+                srtt_ms,
+                exceeds_sndbuf_half,
+                lan_loss_active,
+            );
             let pace_started = Instant::now();
             let mut target_elapsed = Duration::ZERO;
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
@@ -2490,6 +2487,28 @@ fn is_verified_low_rtt_lan_peer(has_relay: bool, peer_addr: &str, srtt_ms: u32) 
 }
 
 #[inline]
+fn compute_udp_pacing_stride(
+    is_lan_peer: bool,
+    srtt_ms: u32,
+    exceeds_sndbuf_half: bool,
+    lan_loss_active: bool,
+) -> usize {
+    if is_lan_peer && lan_loss_active && srtt_ms > 0 {
+        8
+    } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half {
+        32
+    } else if !is_lan_peer {
+        6
+    } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 10 {
+        16
+    } else {
+        // Elevated/high/unmeasured-RTT LAN (`srtt_ms == 0 || srtt_ms >= 10`) paces in 8-dgram
+        // micro-bursts so userspace TUN / Wi-Fi queues drain cleanly without IDR burst drops.
+        8
+    }
+}
+
+#[inline]
 fn compute_udp_pacing_params_for_sndbuf_with_loss(
     is_lan_peer: bool,
     srtt_ms: u32,
@@ -2510,12 +2529,16 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
     let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
     let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half;
+    let elevated_rtt_lan = is_lan_peer && (10..30).contains(&srtt_ms);
     let pace_bps = if lan_sndbuf_fast {
         400_000_000u64
     } else if low_rtt_lan {
         96_000_000u64
-    } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 30 {
-        (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
+    } else if elevated_rtt_lan {
+        // Elevated-RTT LAN (`10..30ms`, e.g. Wi-Fi jitter or Android/userspace TUN forwarding):
+        // pace at 1.5x target clamped to 24..64 Mbps so large 2K/4K HEVC IDR bursts spread
+        // smoothly across ~10-25ms instead of overflowing userspace TUN UDP ring buffers.
+        (u64::from(cur_bps) * 3 / 2).clamp(24_000_000, 64_000_000)
     } else {
         let base_bps = u64::from(cur_bps.max(1_200_000));
         let paced = if cur_bps <= 16_000_000 {
@@ -2525,20 +2548,21 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
         };
         paced.clamp(1_500_000, 96_000_000)
     };
-    let stride = if lan_sndbuf_fast {
-        32u64
-    } else if !is_lan_peer {
-        6u64
-    } else {
-        16u64
-    };
+    let stride = compute_udp_pacing_stride(
+        is_lan_peer,
+        srtt_ms,
+        exceeds_sndbuf_half,
+        lan_loss_active,
+    ) as u64;
     let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
     let max_pace_us = if !is_lan_peer {
         8_000
     } else if lan_sndbuf_fast {
         1_200
-    } else {
+    } else if low_rtt_lan {
         900
+    } else {
+        2_800
     };
     let raw_pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
     // Avoid skipping the first `>= 1ms` sleep when a burst already exceeds half of `SO_SNDBUF`.
@@ -5365,6 +5389,40 @@ mod tests {
             budget_unmeasured_srtt >= Duration::from_millis(25),
             "srtt_ms == 0 must use smooth WAN-style pacing (>= 25ms), got {budget_unmeasured_srtt:?}"
         );
+    }
+
+    #[test]
+    fn rtt_aware_lan_pacing_smooths_elevated_rtt_tun_bursts() {
+        // Elevated-RTT SameLan (`srtt_ms = 16` / `23`, typical of Android/userspace TUN forwarding
+        // or jittery Wi-Fi) must pace 8-dgram bursts cleanly at 24..=64 Mbps (>= 1ms per stride)
+        // instead of clamping at 900us and blasting 32+ datagrams back-to-back into a TUN queue.
+        let stride_16 = compute_udp_pacing_stride(true, 16, false, false);
+        assert_eq!(stride_16, 8);
+        let (pace_16_12m, budget_16_12m) = compute_udp_pacing_params(true, 16, 12_000_000, 80);
+        assert!(
+            (2_500..=2_800).contains(&pace_16_12m),
+            "16ms LAN at 12 Mbps should pace ~2688us/8dgrams (~24 Mbps), got {pace_16_12m}us"
+        );
+        assert!(budget_16_12m >= Duration::from_millis(25));
+
+        let (pace_23_24m, budget_23_24m) = compute_udp_pacing_params(true, 23, 24_000_000, 120);
+        assert!(
+            (1_650..=1_950).contains(&pace_23_24m),
+            "23ms LAN at 24 Mbps should pace ~1792us/8dgrams (~36 Mbps), got {pace_23_24m}us"
+        );
+        assert!(budget_23_24m >= Duration::from_millis(25));
+
+        // Even at high target bitrate (48 Mbps), elevated-RTT LAN stays capped at 64 Mbps (>= 1ms/stride)
+        // so every 8-datagram burst actually yields/sleeps.
+        let (pace_23_48m, _) = compute_udp_pacing_params(true, 23, 48_000_000, 120);
+        assert!(
+            (1_000..=1_100).contains(&pace_23_48m),
+            "23ms LAN at 48 Mbps should stay bounded near 1008us/8dgrams (64 Mbps), got {pace_23_48m}us"
+        );
+
+        // Clean low-RTT LAN (`srtt_ms < 10`) stays 100% unchanged on the fast 16-dgram / 5ms path.
+        assert_eq!(compute_udp_pacing_stride(true, 4, false, false), 16);
+        assert_eq!(compute_udp_pacing_stride(true, 4, true, false), 32);
     }
 
     #[test]

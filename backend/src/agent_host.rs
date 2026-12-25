@@ -7851,6 +7851,28 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Some((w, h, seq, rot, gpu_tex))
     }
 
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::type_complexity)]
+    fn thumbnail_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+        if !self.is_desktop_host() {
+            return self.latest_rgba_frame(target_id);
+        }
+        if self.is_shield_paused() {
+            return None;
+        }
+        let mon = self.resolve_desktop_monitor(target_id)?;
+        let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(8, 144);
+        desktop_host::platform::thumbnail_rgba_arc(&mon, fps)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn wake_thumbnail_capture(&self, target_id: &str) {
+        // Desktop previews wake their own slot. A live wake also changes stream FPS.
+        if !self.is_desktop_host() {
+            self.wake_capture(target_id, 15);
+        }
+    }
+
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;

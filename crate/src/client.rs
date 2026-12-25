@@ -518,6 +518,55 @@ impl KrpProbeStage {
         }
     }
 
+    pub(crate) fn set_peer_different_wan(&self, different_wan: bool) {
+        match self {
+            KrpProbeStage::Ready(c) => c.set_peer_different_wan(different_wan),
+            KrpProbeStage::AuthPending(p) => {
+                p.peer
+                    .peer_different_wan
+                    .store(different_wan, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn set_peer_same_wan(&self, same_wan: bool) {
+        match self {
+            KrpProbeStage::Ready(c) => c.set_peer_same_wan(same_wan),
+            KrpProbeStage::AuthPending(p) => {
+                p.peer.peer_same_wan.store(same_wan, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn direct_network(&self) -> Option<DirectNetwork> {
+        match self {
+            KrpProbeStage::Ready(c) => c.direct_network(),
+            KrpProbeStage::AuthPending(p) => p
+                .peer
+                .classify_direct_network(p.via_relay, p.transport_kind),
+        }
+    }
+
+    pub(crate) fn peer_ip_family(&self) -> &'static str {
+        let addr = match self {
+            KrpProbeStage::Ready(c) => c.peer.addr,
+            KrpProbeStage::AuthPending(p) => p.peer.addr,
+        };
+        match addr.map(|sa| sa.ip().to_canonical()) {
+            Some(IpAddr::V4(_)) => "v4",
+            Some(IpAddr::V6(_)) => "v6",
+            None => "unknown",
+        }
+    }
+
+    pub(crate) fn is_via_local_tun(&self) -> bool {
+        let local_ip = match self {
+            KrpProbeStage::Ready(c) => c.peer.local_ip,
+            KrpProbeStage::AuthPending(p) => p.peer.local_ip,
+        };
+        local_ip.is_some_and(crate::discovery::is_local_tun_interface_ip)
+    }
+
     pub(crate) fn abort(self) {
         match self {
             KrpProbeStage::Ready(c) => c.disconnect(),
@@ -538,6 +587,7 @@ struct ConnectedPeer {
     local_ip: Option<IpAddr>,
     via_proxy: bool,
     peer_different_wan: AtomicBool,
+    peer_same_wan: AtomicBool,
 }
 
 impl ConnectedPeer {
@@ -546,6 +596,25 @@ impl ConnectedPeer {
         via_relay: bool,
         transport_kind: TransportPathKind,
     ) -> Option<DirectNetwork> {
+        self.classify_direct_network_with(
+            via_relay,
+            transport_kind,
+            crate::discovery::is_local_socket_peer,
+            crate::discovery::is_local_tun_interface_ip,
+        )
+    }
+
+    fn classify_direct_network_with<FLocal, FTun>(
+        &self,
+        via_relay: bool,
+        transport_kind: TransportPathKind,
+        is_local_socket_peer: FLocal,
+        is_local_tun_interface_ip: FTun,
+    ) -> Option<DirectNetwork>
+    where
+        FLocal: Fn(IpAddr, Option<IpAddr>) -> bool,
+        FTun: Fn(IpAddr) -> bool,
+    {
         if via_relay || transport_kind != TransportPathKind::DirectP2p || self.via_proxy {
             return None;
         }
@@ -594,7 +663,19 @@ impl ConnectedPeer {
         if peer_different_wan && !is_public {
             return Some(DirectNetwork::Other);
         }
-        if !peer_different_wan && crate::discovery::is_local_socket_peer(ip, self.local_ip) {
+        if !peer_different_wan && is_local_socket_peer(ip, self.local_ip) {
+            return Some(DirectNetwork::Lan);
+        }
+        // When an Android/desktop VPN TUN intercepts the socket (`local_ip` is the local TUN
+        // address instead of `wlan0`/`en0`) while `smart_connect` verified `SameLan` locality and
+        // `ip` genuinely sits on our local physical LAN subnet, classify as `DirectNetwork::Lan`
+        // rather than false `"跨子网"` (`RoutedLan`). Overlapping remote corporate VPNs keep
+        // `peer_same_wan == false` and remain `RoutedLan`/`Other`.
+        if !peer_different_wan
+            && self.peer_same_wan.load(Ordering::Relaxed)
+            && self.local_ip.is_some_and(is_local_tun_interface_ip)
+            && is_local_socket_peer(ip, None)
+        {
             return Some(DirectNetwork::Lan);
         }
         if is_public {
@@ -2858,6 +2939,26 @@ struct ActiveHybridGfxConfig {
 const CLIENT_UDP_ROUND1_COOLDOWN_MS: u64 = 30_000;
 const CLIENT_UDP_HEALTHY_RESET_MS: u64 = 60_000;
 
+#[allow(clippy::too_many_arguments)]
+fn format_session_media_diag_summary(
+    net: &str,
+    udp_active: bool,
+    udp_demote_round: u32,
+    live_rtt_ms: u32,
+    loss: u64,
+    nack: u64,
+    pli: u64,
+    fec_rec: u64,
+    orphan: u64,
+    no_prog: u64,
+    tcp_frames: u64,
+    via_tun: bool,
+) -> String {
+    format!(
+        "net={net} udp_active={udp_active} udp_demote_round={udp_demote_round} live_rtt_ms={live_rtt_ms} loss={loss} nack={nack} pli={pli} fec_rec={fec_rec} orphan={orphan} no_prog={no_prog} tcp_frames={tcp_frames} via_tun={via_tun}"
+    )
+}
+
 #[inline]
 fn is_reliable_stream_video_active(now_ms: u64, last_v_ms: u64, last_tcp_v_ms: u64) -> bool {
     last_tcp_v_ms > last_v_ms && now_ms.saturating_sub(last_tcp_v_ms) <= 3_500
@@ -3858,6 +3959,7 @@ impl KrpRemoteClient {
                 .filter(|ip| !ip.is_unspecified()),
             via_proxy,
             peer_different_wan: AtomicBool::new(false),
+            peer_same_wan: AtomicBool::new(false),
         };
         let shared_udp_transport = stream.shared_client_udp();
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -7050,6 +7152,39 @@ impl KrpRemoteClient {
         self.peer
             .peer_different_wan
             .store(different_wan, Ordering::Relaxed);
+    }
+
+    /// Marks whether `smart_connect` verified `PeerLanLocality::SameLan` (same public WAN IP /
+    /// verified LAN locality) so local VPN TUN interception of a physical-LAN peer does not
+    /// downgrade the HUD classification to `"跨子网"` (`DirectNetwork::RoutedLan`).
+    pub(crate) fn set_peer_same_wan(&self, same: bool) {
+        self.peer.peer_same_wan.store(same, Ordering::Relaxed);
+    }
+
+    /// Returns a concise, PII-free single-line diagnostic summary of the session's transport
+    /// and UDP media health (suitable for disconnect / feedback telemetry logs).
+    pub fn session_media_diag_summary(&self) -> String {
+        let net = if self.via_relay || self.transport_kind != TransportPathKind::DirectP2p {
+            "relay"
+        } else {
+            self.direct_network().map_or("other", DirectNetwork::as_str)
+        };
+        format_session_media_diag_summary(
+            net,
+            self.udp_active.load(Ordering::Relaxed),
+            self.udp_demote_round.load(Ordering::Relaxed),
+            self.live_rtt_ms(),
+            self.udp_loss_events_count.load(Ordering::Relaxed),
+            self.udp_nack_sent_count.load(Ordering::Relaxed),
+            self.udp_loss_pli_count.load(Ordering::Relaxed),
+            self.fec_recovered_count.load(Ordering::Relaxed),
+            self.udp_orphan_pkts_count.load(Ordering::Relaxed),
+            self.udp_no_progress_frames_count.load(Ordering::Relaxed),
+            self.tcp_video_frames_rx.load(Ordering::Relaxed),
+            self.peer
+                .local_ip
+                .is_some_and(crate::discovery::is_local_tun_interface_ip),
+        )
     }
 
     /// Returns candidate LAN & overlay addresses advertised by the host in `Welcome`.
@@ -14383,6 +14518,7 @@ mod tests {
             local_ip: local_ip.map(|s| s.parse().expect("valid IpAddr")),
             via_proxy: false,
             peer_different_wan: AtomicBool::new(different_wan),
+            peer_same_wan: AtomicBool::new(false),
         };
 
         // NAT1 / VPN peer on a different WAN with private IP 192.168.20.240 must be Other (non-LAN),
@@ -14438,6 +14574,103 @@ mod tests {
         assert_eq!(
             loopback.classify_direct_network(true, TransportPathKind::OfficialRelay),
             None
+        );
+    }
+
+    #[test]
+    fn classify_direct_network_allows_verified_same_lan_via_local_tun_only_when_peer_same_wan() {
+        let wlan_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let fake_is_local_socket_peer = |peer: IpAddr, local: Option<IpAddr>| {
+            let on_wlan_subnet = matches!(
+                peer,
+                IpAddr::V4(v4) if v4.octets()[0] == 192 && v4.octets()[1] == 168 && v4.octets()[2] == 1
+            );
+            on_wlan_subnet && local.is_none_or(|src| src == wlan_ip)
+        };
+        let fake_is_tun_ip = |ip: IpAddr| {
+            crate::discovery::is_local_tun_interface_ip_with(
+                ip,
+                true,
+                &["10.0.0.2".parse().unwrap()],
+                &[std::net::Ipv4Addr::new(192, 168, 1, 50)],
+            )
+        };
+
+        // Verified SameLan peer (`peer_same_wan = true`) forwarded through Android/desktop TUN
+        // (`172.19.0.1`, `198.18.0.1`, or explicit `10.0.0.2` tun0) classifies as DirectNetwork::Lan.
+        for tun_local in ["172.19.0.1", "198.18.0.1", "10.0.0.2"] {
+            let peer = ConnectedPeer {
+                addr: Some("192.168.1.100:17582".parse().unwrap()),
+                local_ip: Some(tun_local.parse().unwrap()),
+                via_proxy: false,
+                peer_different_wan: AtomicBool::new(false),
+                peer_same_wan: AtomicBool::new(true),
+            };
+            assert_eq!(
+                peer.classify_direct_network_with(
+                    false,
+                    TransportPathKind::DirectP2p,
+                    fake_is_local_socket_peer,
+                    fake_is_tun_ip,
+                ),
+                Some(DirectNetwork::Lan),
+                "verified SameLan peer via local TUN {tun_local} must classify as DirectNetwork::Lan"
+            );
+        }
+
+        // Unverified / overlapping corporate VPN peer (`peer_same_wan = false`) through TUN MUST NOT
+        // inherit DirectNetwork::Lan and stays DirectNetwork::RoutedLan.
+        let unverified_vpn = ConnectedPeer {
+            addr: Some("192.168.1.100:17582".parse().unwrap()),
+            local_ip: Some("172.19.0.1".parse().unwrap()),
+            via_proxy: false,
+            peer_different_wan: AtomicBool::new(false),
+            peer_same_wan: AtomicBool::new(false),
+        };
+        assert_eq!(
+            unverified_vpn.classify_direct_network_with(
+                false,
+                TransportPathKind::DirectP2p,
+                fake_is_local_socket_peer,
+                fake_is_tun_ip,
+            ),
+            Some(DirectNetwork::RoutedLan)
+        );
+
+        // Verified SameLan flag with a peer on a genuinely different subnet still classifies as RoutedLan.
+        let diff_subnet = ConnectedPeer {
+            addr: Some("192.168.99.20:17582".parse().unwrap()),
+            local_ip: Some("172.19.0.1".parse().unwrap()),
+            via_proxy: false,
+            peer_different_wan: AtomicBool::new(false),
+            peer_same_wan: AtomicBool::new(true),
+        };
+        assert_eq!(
+            diff_subnet.classify_direct_network_with(
+                false,
+                TransportPathKind::DirectP2p,
+                fake_is_local_socket_peer,
+                fake_is_tun_ip,
+            ),
+            Some(DirectNetwork::RoutedLan)
+        );
+    }
+
+    #[test]
+    fn session_media_diag_summary_formats_exact_pii_free_fields() {
+        let line = format_session_media_diag_summary(
+            "lan", true, 1, 18, 42, 12, 3, 7, 229, 28, 14, true,
+        );
+        assert_eq!(
+            line,
+            "net=lan udp_active=true udp_demote_round=1 live_rtt_ms=18 loss=42 nack=12 pli=3 fec_rec=7 orphan=229 no_prog=28 tcp_frames=14 via_tun=true"
+        );
+        let relay_line = format_session_media_diag_summary(
+            "relay", false, 0, 45, 0, 0, 0, 0, 0, 0, 600, false,
+        );
+        assert_eq!(
+            relay_line,
+            "net=relay udp_active=false udp_demote_round=0 live_rtt_ms=45 loss=0 nack=0 pli=0 fec_rec=0 orphan=0 no_prog=0 tcp_frames=600 via_tun=false"
         );
     }
 

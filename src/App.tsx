@@ -436,6 +436,7 @@ import {
   nextSectionAfterHostCleared,
   resolveReconnectCompletionAction,
   shouldAutoExitOrphanStage,
+  shouldEscalateZeroFrameReconnectToRelay,
 } from "./utils/stageReconnectGuard";
 import {
   AppLockSetupModal,
@@ -2276,6 +2277,7 @@ export default function App() {
     | null
   >(null);
   const renderedFramesInSessionRef = useRef<number>(0);
+  const streamSessionStartedAtRef = useRef<{ hostId: string; startedAtMs: number } | null>(null);
   // Bounded 6-entry LRU cache of detached snapshot canvases for instant multi-tab host switching.
   const tabFrameSnapshotCacheRef = useRef<
     Map<string, { canvas: HTMLCanvasElement; w: number; h: number; capturedAt: number }>
@@ -12307,6 +12309,7 @@ export default function App() {
       setHybridSharpCoveragePct(0);
       setHybridTileDecodeMs(0);
       renderedFramesInSessionRef.current = 0;
+      streamSessionStartedAtRef.current = null;
       streamDimsRef.current = { w: 0, h: 0 };
       lastAndroidFrameOrientationRef.current = null;
       viewportRef.current = DEFAULT_VIEWPORT;
@@ -12393,9 +12396,11 @@ export default function App() {
       }
     } else if (!activeHostConnected) {
       lastAppliedStreamQualityRef.current = null;
+      streamSessionStartedAtRef.current = null;
       setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
     }
     if (!streamShouldRun || !activeHostId || !hasActiveTarget) {
+      streamSessionStartedAtRef.current = null;
       const prevSubHost = subscribedHostInWindowRef.current;
       const prevSubTarget = activeStreamTargetIdInSessionRef.current;
       if (prevSubHost) {
@@ -12467,6 +12472,16 @@ export default function App() {
     let windowStart = performance.now();
     let lastFrameAt = performance.now();
     const startedAt = performance.now();
+    if (
+      switchedHost ||
+      !streamSessionStartedAtRef.current ||
+      streamSessionStartedAtRef.current.hostId !== activeHostId
+    ) {
+      streamSessionStartedAtRef.current = {
+        hostId: activeHostId,
+        startedAtMs: startedAt,
+      };
+    }
     let renderer: CrispFrameRenderer | null = null;
     let h264Decoder: HardwareH264StreamDecoder | null = null;
     const pendingTileBatches: ParsedTilePatchBatch[] = [];
@@ -22965,11 +22980,19 @@ export default function App() {
             .then(() => setStreamReconnectNonce((n) => n + 1))
             .catch((err) => showToast(localizeRemoteError(err, t)));
         };
+        const sessionStart = streamSessionStartedAtRef.current;
+        const zeroFrameElapsedMs =
+          sessionStart && sessionStart.hostId === targetHostId
+            ? Math.max(0, performance.now() - sessionStart.startedAtMs)
+            : 0;
         if (
-          activeHost.transport_kind === "direct_p2p" &&
-          !hasFirstFrame &&
-          renderedFramesInSessionRef.current === 0 &&
-          lastSeqRef.current === 0
+          shouldEscalateZeroFrameReconnectToRelay({
+            transportKind: activeHost.transport_kind,
+            hasFirstFrame,
+            renderedFrames: renderedFramesInSessionRef.current,
+            lastSeq: lastSeqRef.current,
+            elapsedMs: zeroFrameElapsedMs,
+          })
         ) {
           void triggerZeroFrameRelayFailover(targetHostId, targetId).then((switched) => {
             if (!switched) {

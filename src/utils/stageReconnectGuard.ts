@@ -64,3 +64,34 @@ export function shouldAutoExitOrphanStage(params: OrphanStageParams): boolean {
     !params.hasHandoffHold
   );
 }
+
+export const ZERO_FRAME_RECONNECT_RELAY_FAILOVER_MIN_ELAPSED_MS = 5000;
+
+export interface ZeroFrameReconnectRelayFailoverParams {
+  transportKind: string | null | undefined;
+  hasFirstFrame: boolean;
+  renderedFrames: number;
+  lastSeq: number;
+  elapsedMs: number;
+  minElapsedMs?: number;
+}
+
+/**
+ * Guards `onReconnect` against prematurely escalating a newly connected `direct_p2p`
+ * session to Relay (and tripping the media-blackhole cooldown) before the client's
+ * 3.6s pre-first-frame UDP->TCP demote and Frame-0 IDR arrival have had time to succeed.
+ */
+export function shouldEscalateZeroFrameReconnectToRelay(
+  params: ZeroFrameReconnectRelayFailoverParams
+): boolean {
+  const threshold =
+    params.minElapsedMs ?? ZERO_FRAME_RECONNECT_RELAY_FAILOVER_MIN_ELAPSED_MS;
+  return (
+    params.transportKind === "direct_p2p" &&
+    !params.hasFirstFrame &&
+    params.renderedFrames === 0 &&
+    params.lastSeq === 0 &&
+    Number.isFinite(params.elapsedMs) &&
+    params.elapsedMs >= threshold
+  );
+}

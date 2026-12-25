@@ -972,6 +972,14 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
     #[allow(clippy::type_complexity)]
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)>;
+    /// One-shot dashboard or screenshot read, independent of stream subscriptions.
+    #[allow(clippy::type_complexity)]
+    fn thumbnail_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+        self.latest_rgba_frame(target_id)
+    }
+    fn wake_thumbnail_capture(&self, target_id: &str) {
+        self.wake_capture(target_id, 15);
+    }
     /// One-shot lazy RGBA peek for KuKu-GFX idle sharpening without forcing continuous motion readbacks.
     #[allow(clippy::type_complexity)]
     fn lazy_idle_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
@@ -16497,12 +16505,12 @@ async fn handle_rpc_text(
             let tid = target_id.clone();
             let cap_w = max_width.clamp(120, 2560);
             match tokio::task::spawn_blocking(move || {
-                let mut frame_opt = b.latest_rgba_frame(&tid);
+                let mut frame_opt = b.thumbnail_rgba_frame(&tid);
                 if frame_opt.is_none() {
-                    b.wake_capture(&tid, 15);
+                    b.wake_thumbnail_capture(&tid);
                     for _ in 0..12 {
                         std::thread::sleep(Duration::from_millis(25));
-                        frame_opt = b.latest_rgba_frame(&tid);
+                        frame_opt = b.thumbnail_rgba_frame(&tid);
                         if frame_opt.is_some() {
                             break;
                         }
@@ -17223,28 +17231,34 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::ListDisplayModes { target_id } => {
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.list_display_modes(&tid)).await {
-                Ok(Ok(snap)) => vec![KrpRpcMessage::DisplayModes {
-                    target_id,
-                    current: snap.current,
-                    original: snap.original,
-                    modes: snap.modes,
-                    current_hi_dpi: snap.current_hi_dpi,
-                    supports_hi_dpi: snap.supports_hi_dpi,
-                    current_scale_percent: snap.current_scale_percent,
-                    recommended_scale_percent: snap.recommended_scale_percent,
-                    scale_options: snap.scale_options,
-                }],
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "display_modes_failed".into(),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+            let tx = async_display_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id.clone();
+                let res = tokio::task::spawn_blocking(move || b.list_display_modes(&tid)).await;
+                let replies = match res {
+                    Ok(Ok(snap)) => vec![KrpRpcMessage::DisplayModes {
+                        target_id,
+                        current: snap.current,
+                        original: snap.original,
+                        modes: snap.modes,
+                        current_hi_dpi: snap.current_hi_dpi,
+                        supports_hi_dpi: snap.supports_hi_dpi,
+                        current_scale_percent: snap.current_scale_percent,
+                        recommended_scale_percent: snap.recommended_scale_percent,
+                        scale_options: snap.scale_options,
+                    }],
+                    Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                        code: "display_modes_failed".into(),
+                        message,
+                    }],
+                    Err(e) => vec![KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    }],
+                };
+                let _ = tx.send((req_id, replies, None));
+            });
+            Vec::new()
         }
         KrpRpcRequest::SetDisplayResolution {
             target_id,
@@ -30264,6 +30278,210 @@ mod tests {
             "expected vdd-display-1 in targets, got {targets:?}"
         );
         assert!(client.is_connected());
+
+        client.disconnect();
+        let _ = stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn slow_list_display_modes_does_not_block_subscribe_or_other_rpcs() {
+        struct SlowListDisplayModesHost {
+            entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            rgba: Arc<Vec<u8>>,
+        }
+        impl RemoteHostBackend for SlowListDisplayModesHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (
+                    "slow-modes-host".into(),
+                    "SlowModesHost".into(),
+                    "macos".into(),
+                )
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Primary Display".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, target_id: &str) -> Option<u32> {
+                (target_id == "display-0").then_some(1)
+            }
+            fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                (target_id == "display-0").then(|| (64, 64, 1, 0, Arc::clone(&self.rgba)))
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+            fn list_display_modes(
+                &self,
+                target_id: &str,
+            ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
+                if target_id == "missing-display" {
+                    return Err("display_not_found".into());
+                }
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*self.release_gate;
+                let mut released = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, tr) = cv.wait_timeout(released, rem).unwrap();
+                    released = g;
+                    if tr.timed_out() {
+                        break;
+                    }
+                }
+                Ok(kuku_proto::DisplayModesSnapshot {
+                    current: (1920, 1080),
+                    original: (2560, 1440),
+                    modes: vec![kuku_proto::DisplayResolutionOption {
+                        width: 1920,
+                        height: 1080,
+                        is_native: false,
+                        has_hi_dpi: true,
+                        has_lo_dpi: true,
+                    }],
+                    current_hi_dpi: true,
+                    supports_hi_dpi: true,
+                    current_scale_percent: Some(150),
+                    recommended_scale_percent: Some(150),
+                    scale_options: vec![100, 125, 150, 200],
+                })
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let backend = Arc::new(SlowListDisplayModesHost {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_gate: Arc::clone(&release_gate),
+            rgba: Arc::new(vec![0x7fu8; 64 * 64 * 4]),
+        });
+        let port = spawn_krp_host_server("127.0.0.1:0", backend, stop_rx)
+            .expect("spawn_krp_host_server");
+
+        let client = Arc::new(
+            crate::client::KrpRemoteClient::connect(
+                &format!("127.0.0.1:{port}"),
+                "SlowModesProbe",
+                "macos",
+                Some("654321".into()),
+                None,
+            )
+            .await
+            .expect("connect to SlowListDisplayModesHost"),
+        );
+
+        let cli_modes = Arc::clone(&client);
+        let modes_task = tokio::spawn(async move { cli_modes.list_display_modes("display-0").await });
+
+        // Wait until `list_display_modes` is actively blocked inside `spawn_blocking`.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("list_display_modes should enter backend")
+            .expect("entered_tx should fire");
+
+        // While `list_display_modes` is stalled, SubscribeStream and SetAutoClipboard MUST NOT be
+        // head-of-line blocked on the same KRP session.
+        tokio::time::timeout(
+            Duration::from_millis(1500),
+            client.subscribe_stream("display-0", 60),
+        )
+        .await
+        .expect("SubscribeStream must not be blocked by stalled ListDisplayModes")
+        .expect("SubscribeStream should succeed");
+
+        tokio::time::timeout(Duration::from_millis(1500), client.set_auto_clipboard(true))
+            .await
+            .expect("SetAutoClipboard must not be blocked by stalled ListDisplayModes")
+            .expect("SetAutoClipboard should succeed");
+
+        assert!(
+            !modes_task.is_finished(),
+            "list_display_modes must still be blocked while other RPCs completed"
+        );
+
+        // Unblock `list_display_modes` and verify the deferred reply arrives with exact payload.
+        {
+            let (lock, cv) = &*release_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let snap = tokio::time::timeout(Duration::from_secs(2), modes_task)
+            .await
+            .expect("list_display_modes should finish after release")
+            .expect("modes_task join")
+            .expect("list_display_modes should succeed");
+        assert_eq!(snap.current, (1920, 1080));
+        assert_eq!(snap.original, (2560, 1440));
+        assert_eq!(snap.current_scale_percent, Some(150));
+
+        // Verify error propagation also routes cleanly through `async_display_tx`.
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.list_display_modes("missing-display"),
+        )
+        .await
+        .expect("error list_display_modes should not time out")
+        .expect_err("missing display must return error");
+        assert!(
+            err.contains("display_not_found"),
+            "unexpected error payload: {err}"
+        );
 
         client.disconnect();
         let _ = stop_tx.send(true);

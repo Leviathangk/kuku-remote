@@ -10460,6 +10460,28 @@ impl ProbeStageAbortGuard {
         }
     }
 
+    fn set_peer_locality(&self, locality: PeerLanLocality) {
+        if let Some(stage) = self.0.as_ref() {
+            match locality {
+                PeerLanLocality::DifferentWan => stage.set_peer_different_wan(true),
+                PeerLanLocality::SameLan => stage.set_peer_same_wan(true),
+                PeerLanLocality::OverlayMesh | PeerLanLocality::RemoteWan => {}
+            }
+        }
+    }
+
+    fn direct_network(&self) -> Option<crate::client::DirectNetwork> {
+        self.0.as_ref().and_then(|s| s.direct_network())
+    }
+
+    fn peer_ip_family(&self) -> &'static str {
+        self.0.as_ref().map_or("unknown", |s| s.peer_ip_family())
+    }
+
+    fn is_via_local_tun(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.is_via_local_tun())
+    }
+
     fn take(mut self) -> crate::client::KrpProbeStage {
         self.0.take().expect("probe stage guard already taken")
     }
@@ -13910,6 +13932,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 if matches!(locality, PeerLanLocality::DifferentWan) {
                     client.set_peer_different_wan(true);
+                } else if matches!(locality, PeerLanLocality::SameLan) {
+                    client.set_peer_same_wan(true);
                 }
                 return Ok((client, kind));
             }
@@ -13975,12 +13999,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
         }
         if let Some(winner) = head_winner {
+            winner.0.set_peer_locality(locality);
+            let net = winner
+                .0
+                .direct_network()
+                .map_or("none", crate::client::DirectNetwork::as_str);
+            let family = winner.0.peer_ip_family();
+            let via_tun = winner.0.is_via_local_tun();
             p2p_diag_guard.emit("direct_p2p_head", None);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "net.connect",
                 &format!(
-                    "smart_connect head_winner={:?} proto={} target={} rtt={}ms",
+                    "smart_connect head_winner={:?} proto={} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                     winner.1,
                     winner.0.transport_proto(),
                     node.device_id,
@@ -14057,12 +14088,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 res = &mut direct_p2p_fut => {
                     match res {
                         Ok(ok) => {
+                            ok.0.set_peer_locality(locality);
+                            let net = ok
+                                .0
+                                .direct_network()
+                                .map_or("none", crate::client::DirectNetwork::as_str);
+                            let family = ok.0.peer_ip_family();
+                            let via_tun = ok.0.is_via_local_tun();
                             p2p_diag_guard.emit("direct_p2p", None);
                             kuku_proto::record_diag(
                                 kuku_proto::DiagLevel::Info,
                                 "net.connect",
                                 &format!(
-                                    "smart_connect winner={:?} proto={} target={} rtt={}ms",
+                                    "smart_connect winner={:?} proto={} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                                     ok.1,
                                     ok.0.transport_proto(),
                                     node.device_id,
@@ -14136,12 +14174,18 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
                             {
                                 drop(relay_stage);
+                                p2p_stage.set_peer_locality(locality);
+                                let net = p2p_stage
+                                    .direct_network()
+                                    .map_or("none", crate::client::DirectNetwork::as_str);
+                                let family = p2p_stage.peer_ip_family();
+                                let via_tun = p2p_stage.is_via_local_tun();
                                 p2p_diag_guard.emit("direct_p2p_tiebreak", None);
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Info,
                                     "net.connect",
                                     &format!(
-                                        "smart_connect tiebreak_winner={:?} proto={} target={} rtt={}ms",
+                                        "smart_connect tiebreak_winner={:?} proto={} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                                         p2p_kind,
                                         p2p_stage.transport_proto(),
                                         node.device_id,
@@ -14153,6 +14197,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 drop(direct_p2p_fut);
                                 record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
                                 p2p_diag_guard.emit("relay_timeout", Some("p2p_not_won_before_relay"));
+                                let net = relay_stage
+                                    .direct_network()
+                                    .map_or("none", crate::client::DirectNetwork::as_str);
+                                let family = relay_stage.peer_ip_family();
+                                let via_tun = relay_stage.is_via_local_tun();
                                 if same_lan_subnet {
                                     let probe_errs = p2p_diag_stats.format_probe_errs();
                                     let lan_beacon = p2p_diag_stats.lan_beacon_label();
@@ -14160,7 +14209,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.connect",
                                         &format!(
-                                            "smart_connect used {:?} instead of LAN for target={} rtt={}ms lan_beacon={lan_beacon} probe_errs={probe_errs}",
+                                            "smart_connect used {:?} instead of LAN for target={} rtt={}ms net={net} family={family} via_tun={via_tun} lan_beacon={lan_beacon} probe_errs={probe_errs}",
                                             relay_kind,
                                             node.device_id,
                                             relay_stage.handshake_rtt_ms()
@@ -14171,7 +14220,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                         kuku_proto::DiagLevel::Info,
                                         "net.connect",
                                         &format!(
-                                            "smart_connect winner={:?} target={} rtt={}ms",
+                                            "smart_connect winner={:?} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
                                             relay_kind,
                                             node.device_id,
                                             relay_stage.handshake_rtt_ms()
@@ -14226,6 +14275,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
     }
     if matches!(locality, PeerLanLocality::DifferentWan) {
         client.set_peer_different_wan(true);
+    } else if matches!(locality, PeerLanLocality::SameLan) {
+        client.set_peer_same_wan(true);
     }
     Ok((client, kind))
 }

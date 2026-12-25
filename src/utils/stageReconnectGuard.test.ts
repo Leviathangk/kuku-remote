@@ -2,6 +2,8 @@ import {
   nextSectionAfterHostCleared,
   resolveReconnectCompletionAction,
   shouldAutoExitOrphanStage,
+  shouldEscalateZeroFrameReconnectToRelay,
+  ZERO_FRAME_RECONNECT_RELAY_FAILOVER_MIN_ELAPSED_MS,
 } from "./stageReconnectGuard.ts";
 
 const NODE_TEST_SPEC: string = "node:test";
@@ -157,6 +159,113 @@ describe("stageReconnectGuard", () => {
         hasActiveTarget: false,
         hasPendingStageConnect: false,
         hasHandoffHold: false,
+      }),
+      false
+    );
+  });
+
+  it("blocks zero-frame direct_p2p relay failover in onReconnect before 5000ms elapsed", () => {
+    assert.equal(ZERO_FRAME_RECONNECT_RELAY_FAILOVER_MIN_ELAPSED_MS, 5000);
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 0,
+      }),
+      false
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 3540,
+      }),
+      false
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 4999,
+      }),
+      false
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: Number.NaN,
+      }),
+      false
+    );
+  });
+
+  it("allows zero-frame direct_p2p relay failover at >= 5000ms only when still zero-frame", () => {
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 5000,
+      }),
+      true
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 8200,
+      }),
+      true
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "official_relay",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 6000,
+      }),
+      false
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: true,
+        renderedFrames: 0,
+        lastSeq: 0,
+        elapsedMs: 6000,
+      }),
+      false
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 1,
+        lastSeq: 0,
+        elapsedMs: 6000,
+      }),
+      false
+    );
+    assert.equal(
+      shouldEscalateZeroFrameReconnectToRelay({
+        transportKind: "direct_p2p",
+        hasFirstFrame: false,
+        renderedFrames: 0,
+        lastSeq: 1,
+        elapsedMs: 6000,
       }),
       false
     );

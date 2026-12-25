@@ -2,6 +2,16 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.044] - 2026-12-26
+
+> **Fix SameLan blackhole lockout, ListDisplayModes HOL, Android TUN LAN classification & Windows multi-monitor capture stall (PR #109)** · 修复局域网黑洞冷却/列表队头阻塞/Android TUN 误判与 Windows 多屏采集阻塞 (PR #109)
+
+### 🐛 Bug Fixes
+- **`p2p-media-capture`**: Fix premature zero-frame reconnect relay failover before 3.6s UDP-to-TCP demote and 180s SameLan blackhole lockout (5s guard, 20s LAN cooldown cleared on manual reconnect); dispatch ListDisplayModes asynchronously on the host so slow OS display enumeration never head-of-line blocks SubscribeStream; fix verified SameLan connections forwarded through local Android VPN TUN being mislabeled as RoutedLan, smooth elevated-RTT LAN UDP burst pacing, and enrich winner/disconnect media diagnostics; port community PR #109 (thanks @ArtichoKaleyard) preventing idle/rotated/HDR secondary Windows displays from stalling shared NVENC capture.
+
+### 📋 中文更新说明
+- **[修复 · `p2p-media-capture`]** 修复 0 帧重连在 3.6 秒 UDP 降级前提前触发中继并将同局域网锁入 180 秒黑洞冷却的问题（新增 5 秒门禁、同局域网冷却缩短至 20 秒且手动重连即时清除）；将服务端 ListDisplayModes 改为异步派发消除 macOS 枚举显示器阻塞 SubscribeStream 队头问题；修复 Android VPN TUN 转发同局域网直连被误标为「跨子网」并平滑高 RTT 局域网 UDP 突发发送与补齐断连媒体摘要日志；合入社区 PR #109（感谢 @ArtichoKaleyard），修复 Windows 多屏缩略图唤醒空闲副屏及旋转/HDR 副屏占用共享 NVENC 设备导致的降帧阻塞。
+
 ## [v0.1.9.043] - 2026-12-26
 
 > **Fix Android 2K stutter & mid-session UDP hijack, TUN source bind, add historical versions rollback UI, Fix evening cross-ISP IPv6 UDP hole-punching & TCP bufferbloat latency, harden KuKu-GFX history resync & frame_ws stall watchdog, Next-Gen P2P Traversal Overhaul: Full Dual-Stack IPv6, Ephemeral Port Mapping, Symmetric NAT Prediction & Cross-Edition Instant Relay-to-P2P Hot Upgrade & 5 More Updates** · 修复 Android 2K 卡顿与空闲期 UDP 劫持、TUN 源地址绑定，新增历史版本下载回退入口、修复晚高峰跨网 IPv6 UDP 打洞与 TCP 缓冲膨胀高延迟，增强 KuKu-GFX 历史缓存自愈与 frame_ws 防误判、P2P 穿透引擎全面升级：全网双栈 IPv6、无感端口映射、对称 NAT 预测打洞与全端中继秒级热升直连等 8 项更新

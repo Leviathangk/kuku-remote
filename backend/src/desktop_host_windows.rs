@@ -2374,6 +2374,14 @@ impl Drop for WinDxgiDuplicator {
     }
 }
 
+// The texture handoff below accepts only unrotated SDR. On other
+// outputs AcquireNextFrame can stall NVENC on the same immediate context
+// without ever handing it a texture. Keep the existing private-device
+// fallback for those outputs, even when a pooled device is available.
+fn dxgi_can_handoff_texture(hdr: bool, rotation: i32) -> bool {
+    !hdr && rotation <= 1
+}
+
 impl WinDxgiDuplicator {
     fn try_create(
         monitor: &DesktopMonitorInfo,
@@ -2499,6 +2507,7 @@ impl WinDxgiDuplicator {
                 let mut context_opt: Option<ID3D11DeviceContext> = None;
                 let mut uses_shared_device = false;
                 if driver_type == D3D_DRIVER_TYPE_UNKNOWN
+                    && dxgi_can_handoff_texture(hdr_params.is_hdr, output_rotation)
                     && let Some(ad) = opt_adapter
                     && let Ok(ad_desc) = ad.GetDesc()
                 {
@@ -3035,8 +3044,7 @@ impl WinDxgiDuplicator {
             let allow_gpu_only = !need_cpu_rgba
                 && gpu_direct_dev_ptr != 0
                 && self.device.as_raw() as usize == gpu_direct_dev_ptr
-                && !self.hdr_params.is_hdr
-                && self.rotation <= 1
+                && dxgi_can_handoff_texture(self.hdr_params.is_hdr, self.rotation)
                 && !needs_sw_cursor_draw;
             if allow_gpu_only
                 && let Some(res) = res_opt.as_ref()
@@ -12481,6 +12489,54 @@ fn materialize_gpu_frame_rgba(
     }
 }
 
+// Thumbnail reads must never shorten a concurrent stream's lifetime or
+// promote a one-shot desktop-all request to a long-running stream.
+#[derive(Default)]
+struct CapturePolls {
+    stream: std::sync::atomic::AtomicU64,
+    preview: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureUse {
+    Stream,
+    Preview,
+}
+
+impl CapturePolls {
+    // Longer than the first-frame wait (320 ms) plus a retry interval.
+    // Every retry renews this independently of the live stream.
+    const PREVIEW_MS: u64 = 750;
+
+    fn active(&self, now: u64) -> Option<CaptureUse> {
+        let stream = self.stream.load(Ordering::Acquire);
+        if stream != 0 && now.saturating_sub(stream) <= win_capture_idle_timeout_ms() {
+            return Some(CaptureUse::Stream);
+        }
+        let preview = self.preview.load(Ordering::Acquire);
+        (preview != 0 && now.saturating_sub(preview) <= Self::PREVIEW_MS)
+            .then_some(CaptureUse::Preview)
+    }
+
+    fn touch(&self, now: u64, usage: CaptureUse) {
+        let counter = match usage {
+            CaptureUse::Stream => &self.stream,
+            CaptureUse::Preview => &self.preview,
+        };
+        counter.fetch_max(now, Ordering::AcqRel);
+    }
+
+    // Global keyframes and input on a different screen are not reader polls.
+    fn stream_active(&self, now: u64) -> bool {
+        self.active(now) == Some(CaptureUse::Stream)
+    }
+
+    fn clear(&self) {
+        self.preview.store(0, Ordering::Release);
+        self.stream.store(0, Ordering::Release);
+    }
+}
+
 struct WinMonitorVblankSlot {
     monitor: std::sync::RwLock<DesktopMonitorInfo>,
     latest: std::sync::Mutex<Option<WinCapturedFrame>>,
@@ -12488,7 +12544,7 @@ struct WinMonitorVblankSlot {
     latest_seq: AtomicU32,
     last_gpu_move_hint: std::sync::atomic::AtomicU64,
     last_capture_tenths_ms: std::sync::atomic::AtomicU16,
-    last_poll_ms: std::sync::atomic::AtomicU64,
+    polls: CapturePolls,
     last_cpu_rgba_poll_ms: std::sync::atomic::AtomicU64,
     gpu_direct_dev_ptr: std::sync::atomic::AtomicUsize,
     wake_pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -12532,10 +12588,7 @@ fn any_win_vblank_slot_active(now_ms: u64) -> bool {
     if let Some(map_lk) = WIN_VBLANK_SLOTS.get()
         && let Ok(map) = map_lk.lock()
     {
-        return map.values().any(|s| {
-            let p = s.last_poll_ms.load(Ordering::Relaxed);
-            p > 0 && now_ms.saturating_sub(p) <= win_capture_idle_timeout_ms()
-        });
+        return map.values().any(|s| s.polls.active(now_ms).is_some());
     }
     false
 }
@@ -13566,20 +13619,14 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             eng.release_all();
             break;
         }
-        // 1. Auto-idle (> 3,000 ms unpolled): release DXGI/D3D11/WGC/GDI handles so Optimus
+        // 1. Auto-idle after the last reader expires: release DXGI/D3D11/WGC/GDI handles so Optimus
         //    dGPUs enter D3cold sleep, recycle the held depth-1 buffer, and park at 0.00% CPU!
         let now_ms = win_monotonic_ms();
-        let last_poll = slot.last_poll_ms.load(Ordering::Acquire);
-        let idle_timeout_ms = win_capture_idle_timeout_ms();
-        if last_poll == 0 || now_ms.saturating_sub(last_poll) > idle_timeout_ms {
+        if slot.polls.active(now_ms).is_none() {
             eng.release_all();
             let evicted = {
                 let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
-                let recheck_poll = slot.last_poll_ms.load(Ordering::Acquire);
-                let now2 = win_monotonic_ms();
-                if recheck_poll == 0
-                    || now2.saturating_sub(recheck_poll) > win_capture_idle_timeout_ms()
-                {
+                if slot.polls.active(win_monotonic_ms()).is_none() {
                     slot.latest_seq.store(0, Ordering::Release);
                     g.take()
                 } else {
@@ -13598,12 +13645,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
 
             let mut guard = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
             while !WIN_PROCESS_SHUTTING_DOWN.load(Ordering::Acquire)
-                && {
-                    let poll_now = slot.last_poll_ms.load(Ordering::Acquire);
-                    poll_now == 0
-                        || win_monotonic_ms().saturating_sub(poll_now)
-                            > win_capture_idle_timeout_ms()
-                }
+                && slot.polls.active(win_monotonic_ms()).is_none()
             {
                 guard = slot.wake_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
@@ -13894,18 +13936,13 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
             break;
         }
         let now_ms = win_monotonic_ms();
-        let last_poll = slot.last_poll_ms.load(Ordering::Acquire);
-        if last_poll == 0 || now_ms.saturating_sub(last_poll) > win_capture_idle_timeout_ms() {
+        let Some(usage) = slot.polls.active(now_ms) else {
             last_child_seqs.clear();
             last_topo_sig = 0;
             last_canvas_dims = (0, 0);
             let evicted = {
                 let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
-                let recheck_poll = slot.last_poll_ms.load(Ordering::Acquire);
-                let now2 = win_monotonic_ms();
-                if recheck_poll == 0
-                    || now2.saturating_sub(recheck_poll) > win_capture_idle_timeout_ms()
-                {
+                if slot.polls.active(win_monotonic_ms()).is_none() {
                     slot.latest_seq.store(0, Ordering::Release);
                     g.take()
                 } else {
@@ -13924,12 +13961,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
 
             let mut guard = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
             while !WIN_PROCESS_SHUTTING_DOWN.load(Ordering::Acquire)
-                && {
-                    let poll_now = slot.last_poll_ms.load(Ordering::Acquire);
-                    poll_now == 0
-                        || win_monotonic_ms().saturating_sub(poll_now)
-                            > win_capture_idle_timeout_ms()
-                }
+                && slot.polls.active(win_monotonic_ms()).is_none()
             {
                 guard = slot.wake_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
@@ -13941,7 +13973,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
             set_win_high_res_timer_active(true);
             last_emit_us = 0;
             continue;
-        }
+        };
 
         let cur_reset = WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire);
         if cur_reset != observed_reset_epoch {
@@ -14082,7 +14114,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
         if mons.len() == 1 {
             let single = &mons[0];
             if let Some((sw, sh, cseq, _rot, arc_rgba)) =
-                latest_captured_rgba_arc(single, target_fps)
+                read_captured_rgba(single, target_fps, usage)
             {
                 let prev_cseq = last_child_seqs.get(&single.id).copied().unwrap_or(0);
                 if cseq != prev_cseq || !has_live_frame || force_recomposite {
@@ -14153,10 +14185,9 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
 
         for (idx, m) in mons.iter().enumerate() {
             let child_slot = get_or_spawn_win_vblank_slot(m);
-            let prev_child_poll = child_slot.last_poll_ms.swap(child_poll_now, Ordering::AcqRel);
-            if (prev_child_poll == 0
-                || child_poll_now.saturating_sub(prev_child_poll) > win_capture_idle_timeout_ms()
-                || child_slot.latest_seq.load(Ordering::Acquire) == 0)
+            let asleep = child_slot.polls.active(child_poll_now).is_none();
+            child_slot.polls.touch(child_poll_now, usage);
+            if (asleep || child_slot.latest_seq.load(Ordering::Acquire) == 0)
                 && let Ok(mut ready) = child_slot.wake_pair.0.lock()
             {
                 *ready = true;
@@ -14279,7 +14310,7 @@ fn get_or_spawn_win_vblank_slot(
                     latest_seq: AtomicU32::new(0),
                     last_gpu_move_hint: std::sync::atomic::AtomicU64::new(0),
                     last_capture_tenths_ms: std::sync::atomic::AtomicU16::new(0),
-                    last_poll_ms: std::sync::atomic::AtomicU64::new(0),
+                    polls: CapturePolls::default(),
                     last_cpu_rgba_poll_ms: std::sync::atomic::AtomicU64::new(0),
                     gpu_direct_dev_ptr: std::sync::atomic::AtomicUsize::new(0),
                     wake_pair: std::sync::Arc::new((
@@ -14320,15 +14351,22 @@ fn get_or_spawn_win_vblank_slot(
 }
 
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+    ensure_capture_for(monitor, fps, CaptureUse::Stream)
+}
+
+fn ensure_capture_for(monitor: &DesktopMonitorInfo, fps: u32, usage: CaptureUse) -> bool {
     if cfg!(test) {
         return true;
     }
     set_win_high_res_timer_active(true);
     ensure_win_display_topology_watcher();
-    WIN_TARGET_CAPTURE_FPS.store(fps.clamp(8, 144), Ordering::Relaxed);
+    if usage == CaptureUse::Stream {
+        WIN_TARGET_CAPTURE_FPS.store(fps.clamp(8, 144), Ordering::Relaxed);
+    }
     let slot = get_or_spawn_win_vblank_slot(monitor);
     let now_ms = win_monotonic_ms().max(1);
-    let prev_poll = slot.last_poll_ms.swap(now_ms, Ordering::AcqRel);
+    let asleep = slot.polls.active(now_ms).is_none();
+    slot.polls.touch(now_ms, usage);
     let needs_monitor_update = slot
         .monitor
         .read()
@@ -14374,9 +14412,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(false);
-    let need_wake = !has_live_frame
-        || prev_poll == 0
-        || now_ms.saturating_sub(prev_poll) > win_capture_idle_timeout_ms();
+    let need_wake = !has_live_frame || asleep;
     if need_wake
         && let Ok(mut ready) = slot.wake_pair.0.lock()
     {
@@ -14397,7 +14433,7 @@ pub fn stop_capture() {
         && let Ok(map) = map_lk.lock()
     {
         for slot in map.values() {
-            slot.last_poll_ms.store(0, Ordering::Release);
+            slot.polls.clear();
             if let Ok(mut g) = slot.latest.lock() {
                 slot.latest_seq.store(0, Ordering::Release);
                 if let Some(old) = g.take()
@@ -14499,13 +14535,17 @@ pub fn set_capture_fps(fps: u32) {
 }
 pub fn request_h264_keyframe() {
     WIN_FORCE_KEYFRAME_EPOCH.fetch_add(1, Ordering::AcqRel);
+    wake_active_streams();
+}
+
+fn wake_active_streams() {
     let now_ms = win_monotonic_ms().max(1);
     if let Some(map_lk) = WIN_VBLANK_SLOTS.get()
         && let Ok(map) = map_lk.lock()
     {
         for slot in map.values() {
-            if slot.last_poll_ms.load(Ordering::Acquire) != 0 {
-                slot.last_poll_ms.store(now_ms, Ordering::Release);
+            if !slot.polls.stream_active(now_ms) {
+                continue;
             }
             if let Ok(mut ready) = slot.wake_pair.0.lock() {
                 *ready = true;
@@ -14518,13 +14558,14 @@ pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
     let Some(slot) = lookup_win_vblank_slot(target_id) else {
         return false;
     };
-    let last_poll_ms = slot.last_poll_ms.load(Ordering::Acquire);
     let now_ms = win_monotonic_ms().max(1);
-    if last_poll_ms == 0 || now_ms.saturating_sub(last_poll_ms) > win_capture_idle_timeout_ms() {
+    let Some(usage) = slot.polls.active(now_ms) else {
         return false;
+    };
+    if usage == CaptureUse::Stream {
+        WIN_TARGET_CAPTURE_FPS.store(wake_fps.clamp(15, 144), Ordering::Relaxed);
     }
-    WIN_TARGET_CAPTURE_FPS.store(wake_fps.clamp(15, 144), Ordering::Relaxed);
-    slot.last_poll_ms.store(now_ms, Ordering::Release);
+    slot.polls.touch(now_ms, usage);
     if let Ok(mut ready) = slot.wake_pair.0.lock() {
         *ready = true;
         slot.wake_pair.1.notify_all();
@@ -14533,29 +14574,7 @@ pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
 }
 pub fn wake_capture(wake_fps: u32) {
     WIN_TARGET_CAPTURE_FPS.store(wake_fps.clamp(15, 144), Ordering::Relaxed);
-    let now_ms = win_monotonic_ms().max(1);
-    if let Some(map_lk) = WIN_VBLANK_SLOTS.get()
-        && let Ok(map) = map_lk.lock()
-    {
-        for slot in map.values() {
-            let missing_frame = slot.latest_seq.load(Ordering::Acquire) == 0
-                || slot
-                    .latest
-                    .lock()
-                    .map(|g| g.is_none())
-                    .unwrap_or(true);
-            let prev_poll = slot.last_poll_ms.load(Ordering::Acquire);
-            if prev_poll != 0 {
-                slot.last_poll_ms.store(now_ms, Ordering::Release);
-            }
-            if (missing_frame || prev_poll != 0)
-                && let Ok(mut ready) = slot.wake_pair.0.lock()
-            {
-                *ready = true;
-                slot.wake_pair.1.notify_all();
-            }
-        }
-    }
+    wake_active_streams();
 }
 pub fn take_captured_video(_after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
     None
@@ -14606,8 +14625,7 @@ pub fn latest_captured_d3d11_bgra(
 ) -> Option<(u32, u32, u32, u16, kuku_remote::win_enc::SharedD3d11BgraTexture)> {
     ensure_capture_started(monitor, fps);
     let slot = get_or_spawn_win_vblank_slot(monitor);
-    slot.last_poll_ms
-        .store(win_monotonic_ms().max(1), Ordering::Release);
+    slot.polls.touch(win_monotonic_ms().max(1), CaptureUse::Stream);
     let guard = slot.latest.lock().ok()?;
     let f = guard.as_ref()?;
     let gtex = f.gpu_tex.as_ref()?;
@@ -14619,11 +14637,30 @@ pub fn latest_captured_rgba_arc(
     monitor: &DesktopMonitorInfo,
     fps: u32,
 ) -> Option<(u32, u32, u32, u16, std::sync::Arc<Vec<u8>>)> {
-    ensure_capture_started(monitor, fps);
+    read_captured_rgba(monitor, fps, CaptureUse::Stream)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn thumbnail_rgba_arc(
+    monitor: &DesktopMonitorInfo,
+    fps: u32,
+) -> Option<(u32, u32, u32, u16, std::sync::Arc<Vec<u8>>)> {
+    read_captured_rgba(monitor, fps, CaptureUse::Preview)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_captured_rgba(
+    monitor: &DesktopMonitorInfo,
+    fps: u32,
+    usage: CaptureUse,
+) -> Option<(u32, u32, u32, u16, std::sync::Arc<Vec<u8>>)> {
+    ensure_capture_for(monitor, fps, usage);
     let slot = get_or_spawn_win_vblank_slot(monitor);
     let now_ms = win_monotonic_ms().max(1);
-    slot.last_poll_ms.store(now_ms, Ordering::Release);
-    slot.last_cpu_rgba_poll_ms.store(now_ms, Ordering::Release);
+    slot.polls.touch(now_ms, usage);
+    if usage == CaptureUse::Stream {
+        slot.last_cpu_rgba_poll_ms.store(now_ms, Ordering::Release);
+    }
     let mut guard = slot.latest.lock().ok()?;
     if guard.is_none() && !cfg!(test) {
         if let Ok(mut ready) = slot.wake_pair.0.lock() {
@@ -14659,6 +14696,10 @@ pub fn latest_captured_rgba_arc(
         && let Some(ref gtex) = f.gpu_tex
     {
         f.rgba = materialize_gpu_frame_rgba(gtex);
+    }
+    // A successful one-shot GPU readback need not force CPU frames for two seconds.
+    if f.rgba.is_none() && usage == CaptureUse::Preview {
+        slot.last_cpu_rgba_poll_ms.store(now_ms, Ordering::Release);
     }
     let arc = f.rgba.as_ref()?;
     Some((f.width, f.height, f.seq, 0, std::sync::Arc::clone(arc)))
@@ -22652,6 +22693,73 @@ pub(super) fn enable_window_uipi_file_drop_impl(
 #[cfg(test)]
 mod win_unit_tests {
     use super::*;
+
+    #[test]
+    fn preview_expires_even_under_global_wakes_and_can_restart() {
+        let polls = CapturePolls::default();
+        assert!(polls.active(0).is_none());
+        polls.touch(100, CaptureUse::Preview);
+        assert!(!polls.stream_active(200));
+        assert!(polls.active(100 + CapturePolls::PREVIEW_MS).is_some());
+        assert!(polls.active(101 + CapturePolls::PREVIEW_MS).is_none());
+        assert!(!polls.stream_active(2000));
+        polls.touch(3000, CaptureUse::Preview);
+        assert!(polls.active(3100) == Some(CaptureUse::Preview));
+    }
+
+    #[test]
+    fn preview_and_stream_are_independent_in_either_order() {
+        for (first, second) in [
+            (CaptureUse::Stream, CaptureUse::Preview),
+            (CaptureUse::Preview, CaptureUse::Stream),
+        ] {
+            let polls = CapturePolls::default();
+            polls.touch(100, first);
+            polls.touch(200, second);
+            assert!(polls.stream_active(1400));
+            assert!(polls.active(1401) == Some(CaptureUse::Stream));
+            polls.clear();
+            assert!(polls.active(1402).is_none());
+        }
+    }
+
+    #[test]
+    fn global_wakes_do_not_keep_an_abandoned_stream_alive() {
+        let polls = CapturePolls::default();
+        polls.touch(1, CaptureUse::Stream);
+        let end = 1 + win_capture_idle_timeout_ms();
+        assert!(polls.stream_active(end));
+        assert!(polls.active(end + 1).is_none());
+    }
+
+    #[test]
+    fn desktop_preview_does_not_extend_a_child_stream() {
+        let parent = CapturePolls::default();
+        let child = CapturePolls::default();
+        child.touch(1, CaptureUse::Stream);
+        let end = 1 + win_capture_idle_timeout_ms();
+        parent.touch(end - 10, CaptureUse::Preview);
+        child.touch(end, parent.active(end).unwrap());
+        assert!(child.active(end + 1) == Some(CaptureUse::Preview));
+        assert!(!child.stream_active(end + 1));
+        assert!(child.active(end + 1 + CapturePolls::PREVIEW_MS).is_none());
+        parent.touch(end + 2000, CaptureUse::Stream);
+        child.touch(end + 2100, parent.active(end + 2100).unwrap());
+        assert!(child.active(end + 4000) == Some(CaptureUse::Stream));
+    }
+
+    #[test]
+    fn dxgi_keeps_zero_copy_candidates_on_the_shared_device() {
+        // DXGI_MODE_ROTATION_UNSPECIFIED and IDENTITY.
+        for rotation in [0, 1] {
+            assert!(dxgi_can_handoff_texture(false, rotation));
+            assert!(!dxgi_can_handoff_texture(true, rotation));
+        }
+        for rotation in [2, 3, 4] {
+            assert!(!dxgi_can_handoff_texture(false, rotation));
+            assert!(!dxgi_can_handoff_texture(true, rotation));
+        }
+    }
 
     #[test]
     fn scaled_cursor_draw_handles_negative_origin_monitors_and_4k_downscale_hotspot() {
