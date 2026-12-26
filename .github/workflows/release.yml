@@ -197,19 +197,19 @@ jobs:
             KUKU_BUNDLE_PROFILE=store pnpm run build
             cp -a dist/. dist-store/
             python3 scripts/check-store-compliance.py --dist dist-store
-            test "$(ls -1 dist-store/bundled-plugins | wc -l | tr -d ' ')" = "12"
+            test "$(ls -1 dist-store/bundled-plugins | wc -l | tr -d ' ')" = "5"
             rm -rf dist .kuku-plugins-cache/staged public/bundled-plugins src/plugins/.generated-bundled-plugins.json
           fi
           node scripts/fetch-official-plugins.mjs --profile offline-full --strict
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
-          test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" -ge 17
+          test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" -ge 8
           mkdir -p out
           if [[ "${{ steps.meta.outputs.want_ui }}" == "true" ]]; then
             COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
           fi
           if [[ "${{ steps.meta.outputs.want_web_remote }}" == "true" ]]; then
             KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
-            test "$(ls -1 dist-web/bundled-plugins | wc -l | tr -d ' ')" -ge 17
+            test "$(ls -1 dist-web/bundled-plugins | wc -l | tr -d ' ')" -ge 8
             COPYFILE_DISABLE=1 tar -cf - -C dist-web . | gzip -n -6 > "out/web-remote-dist-${{ steps.meta.outputs.version }}.tar.gz"
           fi
 

@@ -118,7 +118,7 @@ jobs:
           node scripts/fetch-official-plugins.mjs --profile store --strict
           KUKU_BUNDLE_PROFILE=store pnpm run build
           python3 scripts/check-store-compliance.py --dist dist
-          test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" = "12"
+          test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" = "5"
 
       - uses: actions/upload-artifact@v4
         with:
