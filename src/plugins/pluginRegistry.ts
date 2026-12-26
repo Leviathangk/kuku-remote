@@ -1,8 +1,11 @@
 import { useSyncExternalStore } from "react";
+import { migrateRetiredOfficialPluginConfigs } from "../utils/corePeripheralPreferences.ts";
 import {
   getOfficialPluginDescriptor,
   OFFICIAL_PLUGIN_CATALOG,
 } from "./officialCatalog.ts";
+
+export { migrateRetiredOfficialPluginConfigs };
 import {
   PLUGIN_ICON_WHITELIST,
   sanitizeLocalizedTextMap,
@@ -34,6 +37,15 @@ const RETIRED_OFFICIAL_PLUGIN_IDS = new Set<string>([
   "kuku.expert-tuning",
   "kuku.unattended-host",
   "kuku.virtual-display",
+  "kuku.file-tools",
+  "kuku.touch-keymap",
+  "kuku.hotkeys",
+  "kuku.codec-qos",
+  "kuku.host-totp",
+  "kuku.gamepad-vigem",
+  "kuku.mic-uplink",
+  "kuku.power-control",
+  "kuku.labs-gfx",
 ]);
 
 export function isRetiredOfficialPluginId(id: string): boolean {
@@ -258,18 +270,9 @@ export function detectLegacyPluginMigrations(
 
   pushIfNeeded("kuku.port-mapping", signals.hasPortMappingRules);
   pushIfNeeded("kuku.mcp-gateway", signals.hasMcpGatewayEnabled);
+  pushIfNeeded("kuku.piv-security", signals.hasPivBinding);
   pushIfNeeded("kuku.screen-wall", signals.hasScreenWallPins);
-  pushIfNeeded("kuku.power-control", signals.hasPowerWolOrWebhook);
-  pushIfNeeded("kuku.touch-keymap", signals.hasCustomTouchKeymapPlans);
-  pushIfNeeded("kuku.file-tools", signals.hasClipboardFileSyncOrFsScope);
-  pushIfNeeded("kuku.labs-gfx", signals.hasHybridGfxActive);
   pushIfNeeded("kuku.vm-kukuvm", signals.hasKuKuVmHosts);
-  pushIfNeeded(
-    "kuku.host-totp",
-    Boolean(signals.hasHostTotp || signals.hasHostTotpOrExpertPrefs)
-  );
-  pushIfNeeded("kuku.hotkeys", signals.hasCustomShortcutsOrBossKey);
-  pushIfNeeded("kuku.codec-qos", signals.hasCodecQosPrefs);
   return candidates;
 }
 
@@ -712,6 +715,7 @@ export function createPluginRegistryStore(
     }
   };
 
+  migrateRetiredOfficialPluginConfigs(storage);
   let snapshot: PluginsStateDocument = loadState();
   let installedPackageVersions: Record<string, string> = {};
   const memorySecrets = new Map<string, Record<string, string>>();
@@ -1496,12 +1500,11 @@ export type PluginGatedWorkspaceSection =
 export function resolveActiveSectionForPlugins(
   section: PluginGatedWorkspaceSection,
   enabled: {
-    fileTools: boolean;
+    fileTools?: boolean;
     appLauncher: boolean;
     screenWall: boolean;
   }
 ): PluginGatedWorkspaceSection {
-  if (section === "transfer" && !enabled.fileTools) return "devices";
   if (section === "apps" && !enabled.appLauncher) return "devices";
   if (section === "wall" && !enabled.screenWall) return "devices";
   return section;

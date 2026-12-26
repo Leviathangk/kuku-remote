@@ -859,4 +859,63 @@ mod tests {
         assert!(vault.verify_raw_code_or_recovery(None, Some(&new_rc[0]), ts + 60));
         assert!(!vault.verify_raw_code_or_recovery(None, Some(&new_rc[0]), ts + 60));
     }
+
+    #[test]
+    fn vault_disk_format_hides_plaintext_secrets_and_rejects_corruption_and_bad_base32() {
+        assert!(base32_decode_nopad("GEZD-GNBV ===").is_ok());
+        assert!(base32_decode_nopad("INVALID89!").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-host-totp-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let vault = HostTotpVault::load_or_create(&dir, "host-seal").unwrap();
+        let setup = vault.begin_setup("SealedHost").unwrap();
+        let secret = base32_decode_nopad(&setup.secret_base32).unwrap();
+        let ts = 1_700_002_000u64;
+        let recovery = vault
+            .confirm_setup(&compute_totp_for_step(&secret, ts / 30), ts)
+            .unwrap();
+
+        let vault_path = dir.join(HOST_TOTP_FILE_NAME);
+        let raw_blob = fs::read(&vault_path).unwrap();
+        assert_eq!(&raw_blob[..4], b"KHTP");
+        assert_eq!(raw_blob[4], 1);
+        let lossy = String::from_utf8_lossy(&raw_blob);
+        assert!(
+            !lossy.contains(&setup.secret_base32),
+            "host_totp.enc must never expose plaintext secret_base32"
+        );
+        for rc in &recovery {
+            assert!(
+                !lossy.contains(rc),
+                "host_totp.enc must never expose plaintext recovery code"
+            );
+        }
+
+        // Bit-flipped AEAD tag/ciphertext must fail authentication.
+        let mut flipped = raw_blob.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x5A;
+        fs::write(&vault_path, &flipped).unwrap();
+        assert!(HostTotpVault::load_or_create(&dir, "host-seal").is_err());
+
+        // Unsupported version header must fail.
+        let mut bad_ver = raw_blob.clone();
+        bad_ver[4] = 99;
+        fs::write(&vault_path, &bad_ver).unwrap();
+        assert!(HostTotpVault::load_or_create(&dir, "host-seal").is_err());
+
+        // Bad magic header and truncated file must fail.
+        let mut bad_magic = raw_blob;
+        bad_magic[..4].copy_from_slice(b"XXXX");
+        fs::write(&vault_path, &bad_magic).unwrap();
+        assert!(HostTotpVault::load_or_create(&dir, "host-seal").is_err());
+
+        fs::write(&vault_path, b"KHTP\x01short").unwrap();
+        assert!(HostTotpVault::load_or_create(&dir, "host-seal").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

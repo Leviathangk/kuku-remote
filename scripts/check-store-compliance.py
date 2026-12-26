@@ -22,8 +22,6 @@ FORBIDDEN_STORE_PLUGIN_IDS = {
     "kuku.mcp-gateway",
     "kuku.port-mapping",
     "kuku.piv-security",
-    "kuku.labs-gfx",
-    "kuku.gamepad-vigem",
 }
 
 

@@ -108,19 +108,10 @@ export type OfficialPluginId =
   | "kuku.port-mapping"
   | "kuku.mcp-gateway"
   | "kuku.screen-wall"
-  | "kuku.file-tools"
   | "kuku.folder-mapping"
   | "kuku.app-launcher"
   | "kuku.vm-kukuvm"
-  | "kuku.touch-keymap"
-  | "kuku.gamepad-vigem"
-  | "kuku.mic-uplink"
-  | "kuku.power-control"
-  | "kuku.piv-security"
-  | "kuku.labs-gfx"
-  | "kuku.codec-qos"
-  | "kuku.host-totp"
-  | "kuku.hotkeys";
+  | "kuku.piv-security";
 
 export interface OfficialPluginDescriptor {
   id: OfficialPluginId;
@@ -226,6 +217,7 @@ export interface LegacyMigrationSignals {
   hasCustomShortcutsOrBossKey?: boolean;
   hasPortMappingRules?: boolean;
   hasMcpGatewayEnabled?: boolean;
+  hasPivBinding?: boolean;
   hasScreenWallPins?: boolean;
   hasPowerWolOrWebhook?: boolean;
   hasCustomTouchKeymapPlans?: boolean;

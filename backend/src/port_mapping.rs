@@ -2328,4 +2328,54 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&host_dir);
     }
+
+    #[test]
+    fn port_mapping_rules_json_persists_tcp_and_socks5_and_recovers_from_corruption() {
+        let dir = temp_dir("persist-roundtrip");
+        let rules_path = dir.join(RULES_FILE_NAME);
+        fs::write(&rules_path, b"{broken-json").unwrap();
+
+        // Corrupt port_mapping_rules.json falls back cleanly to an empty store.
+        let coord = PortMappingCoordinator::load(&dir);
+        assert!(coord.list_device_ids_with_rules().is_empty());
+
+        let tcp_rule = coord
+            .upsert_rule(tcp_input("dev-alpha", "SSH Tunnel", 22022))
+            .unwrap();
+        let socks_rule = coord
+            .upsert_rule(PortMappingUpsertInput {
+                rule_id: None,
+                device_id: "dev-alpha".to_owned(),
+                name: "SOCKS5 Proxy".to_owned(),
+                mode: PortMappingMode::Socks5,
+                bind_ip: "127.0.0.1".to_owned(),
+                local_port: 10808,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 1080,
+                enabled: true,
+                auto_start: true,
+                max_streams: Some(32),
+                preset_tag: Some("socks5".to_owned()),
+            })
+            .unwrap();
+
+        assert!(rules_path.is_file());
+        let raw = fs::read_to_string(&rules_path).unwrap();
+        assert!(raw.contains(r#""mode": "tcp""#));
+        assert!(raw.contains(r#""mode": "socks5""#));
+
+        // Reloading from disk preserves both rules and tombstones on deletion.
+        let reloaded = PortMappingCoordinator::load(&dir);
+        assert_eq!(reloaded.list_device_ids_with_rules(), vec!["dev-alpha".to_owned()]);
+        reloaded.delete_rule(&tcp_rule.rule_id).unwrap();
+
+        let reloaded2 = PortMappingCoordinator::load(&dir);
+        let snap = reloaded2.export_sync_snapshot();
+        assert_eq!(snap.rules.len(), 1);
+        assert_eq!(snap.rules[0].rule_id, socks_rule.rule_id);
+        assert_eq!(snap.rules[0].mode, PortMappingMode::Socks5);
+        assert!(snap.deleted_ids.contains_key(&tcp_rule.rule_id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

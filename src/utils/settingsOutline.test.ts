@@ -54,7 +54,7 @@ const desktopNativeFlags: SettingsOutlineFlags = {
 };
 
 void describe("Clean Core 4-tab settings outline", () => {
-  void it("exposes exactly 4 core tabs and at most 9 cards when 0 plugins are enabled", () => {
+  void it("exposes all 4 core tabs and consolidated core outline sections when 0 plugins are enabled", () => {
     assert.deepEqual(CLEAN_CORE_SETTINGS_MENUS, [
       "general",
       "display",
@@ -69,23 +69,41 @@ void describe("Clean Core 4-tab settings outline", () => {
 
     assert.deepEqual(
       general.map((i) => i.id),
-      ["sec-general-appearance", "sec-host-startup"]
+      [
+        "sec-general-appearance",
+        "sec-host-startup",
+        "sec-shortcuts-custom",
+        "sec-general-shortcuts",
+        "sec-general-bosskey",
+      ]
     );
     assert.deepEqual(
       display.map((i) => i.id),
-      ["sec-display-stage", "sec-net-connection"]
+      [
+        "sec-display-virtual",
+        "sec-display-stage",
+        "sec-display-clipboard-audio",
+        "sec-display-codec",
+        "sec-general-network-profile",
+        "sec-general-labs",
+        "sec-net-connection",
+      ]
     );
     assert.deepEqual(
       security.map((i) => i.id),
-      ["sec-perm-system", "sec-sec-host-access", "sec-sec-app-lock"]
+      [
+        "sec-perm-system",
+        "sec-sec-host-access",
+        "sec-sec-host-totp",
+        "sec-sec-file-scope",
+        "sec-sec-remote-power",
+        "sec-sec-app-lock",
+      ]
     );
     assert.deepEqual(
       account.map((i) => i.id),
       ["sec-account-profile", "sec-about-app"]
     );
-
-    const total = general.length + display.length + security.length + account.length;
-    assert.ok(total <= 9, `expected <= 9 clean-core cards, got ${total}`);
   });
 
   void it("adapts general tab for web and mobile runtimes", () => {
@@ -95,7 +113,12 @@ void describe("Clean Core 4-tab settings outline", () => {
     });
     assert.deepEqual(
       webGeneral.map((i) => i.id),
-      ["sec-general-appearance", "sec-general-web-state"]
+      [
+        "sec-general-appearance",
+        "sec-general-web-state",
+        "sec-shortcuts-custom",
+        "sec-general-shortcuts",
+      ]
     );
 
     const mobileGeneral = buildDesktopSettingsOutline("general", {
@@ -139,7 +162,7 @@ void describe("Clean Core 4-tab settings outline", () => {
     assert.equal(normalizeCleanSettingsMenu("permissions", false), "security");
     assert.equal(normalizeCleanSettingsMenu("about", false), "account");
     assert.equal(normalizeCleanSettingsMenu("shortcuts", false), "general");
-    assert.equal(normalizeCleanSettingsMenu("shortcuts", true), "extensions");
+    assert.equal(normalizeCleanSettingsMenu("shortcuts", true), "general");
     assert.equal(normalizeCleanSettingsMenu("extensions", false), "general");
     assert.equal(normalizeCleanSettingsMenu("extensions", true), "extensions");
   });
@@ -270,9 +293,20 @@ void describe("Clean Core 4-tab settings outline", () => {
       source.includes("{renderWindowsServiceBridgeRow(true)}"),
       "expected security tab to render KuKuRemoteService row"
     );
-    assert.ok(
-      source.includes("{renderWindowsServiceBridgeRow(false)}"),
-      "expected permissions tab to render KuKuRemoteService row"
+    assert.equal(
+      source.includes('activeMenu === "permissions"'),
+      false,
+      "expected unreachable orphan permissions branch to be removed"
+    );
+    assert.equal(
+      source.includes('activeMenu === "shortcuts"'),
+      false,
+      "expected separate shortcuts branch to be consolidated into general"
+    );
+    assert.equal(
+      source.includes('id="sec-general-data-saver"'),
+      false,
+      "expected duplicate data-saver card to be removed"
     );
   });
 });
@@ -326,6 +360,33 @@ void describe("searchSettingsCatalog", () => {
 
     const netHits = searchSettingsCatalog("relay", desktopNativeFlags, t);
     assert.ok(netHits.some((r) => r.id === "sec-net-connection"));
+
+    const totpHits = searchSettingsCatalog("TOTP", desktopNativeFlags, t);
+    assert.ok(totpHits.some((r) => r.id === "sec-sec-host-totp"));
+
+    const vddHits = searchSettingsCatalog("\u865a\u62df\u663e\u793a\u5668", desktopNativeFlags, t);
+    assert.ok(vddHits.some((r) => r.id === "sec-display-virtual"));
+
+    const nvencHits = searchSettingsCatalog("NVENC", desktopNativeFlags, t);
+    assert.ok(nvencHits.some((r) => r.id === "sec-display-codec"));
+
+    const bossHits = searchSettingsCatalog("\u8001\u677f\u952e", desktopNativeFlags, t);
+    assert.ok(bossHits.some((r) => r.id === "sec-general-bosskey" && r.menu === "general"));
+
+    const keymapHits = searchSettingsCatalog("macWinKeymapMode", desktopNativeFlags, t);
+    assert.ok(keymapHits.some((r) => r.id === "sec-general-shortcuts" && r.menu === "general"));
+
+    const stageHotkeyHits = searchSettingsCatalog("\u821e\u53f0\u70ed\u952e", desktopNativeFlags, t);
+    assert.ok(stageHotkeyHits.some((r) => r.id === "sec-shortcuts-custom" && r.menu === "general"));
+
+    const clipFileHits = searchSettingsCatalog("\u526a\u8d34\u677f\u6587\u4ef6", desktopNativeFlags, t);
+    assert.ok(clipFileHits.some((r) => r.id === "sec-display-clipboard-audio"));
+
+    const scopeHits = searchSettingsCatalog("\u76ee\u5f55\u8303\u56f4", desktopNativeFlags, t);
+    assert.ok(scopeHits.some((r) => r.id === "sec-sec-file-scope"));
+
+    const wolHits = searchSettingsCatalog("WoL", desktopNativeFlags, t);
+    assert.ok(wolHits.some((r) => r.id === "sec-sec-remote-power"));
   });
 
   void it("includes enabled plugins in search results under extensions", () => {

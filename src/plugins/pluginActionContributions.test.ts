@@ -118,80 +118,46 @@ void describe("PluginActionContributions slot injection", () => {
     }
   });
 
-  void it("dynamically injects and removes file-tools actions across every surface without host-side flags", () => {
+  void it("dynamically injects and removes app-launcher and folder-mapping actions while keeping core transfer native", () => {
     const store = createPluginRegistryStore(makeMemoryStorage(), { profile: "offline-full" });
     const ctx = makeRichHostContext();
 
     assert.equal(
-      resolvePluginActionContributions("device.mobile_sheet.quick", ctx, store.getState()).length,
+      resolvePluginActionContributions("device.toolbar", ctx, store.getState()).length,
       0
     );
 
-    store.enablePlugin("kuku.file-tools");
-    assert.deepEqual(
-      resolvePluginActionContributions("device.mobile_sheet.quick", ctx, store.getState()).map(
-        (a) => a.id
-      ),
-      ["kuku.file-tools:mobile-sheet-transfer"]
-    );
-    assert.deepEqual(
-      resolvePluginActionContributions("device.row.desktop", ctx, store.getState()).map(
-        (a) => a.id
-      ),
-      ["kuku.file-tools:row-desktop-transfer"]
-    );
-    assert.deepEqual(
-      resolvePluginActionContributions("device.row.mobile", ctx, store.getState()).map(
-        (a) => a.id
-      ),
-      ["kuku.file-tools:row-mobile-transfer"]
-    );
+    store.enablePlugin("kuku.app-launcher");
     assert.deepEqual(
       resolvePluginActionContributions("device.toolbar", ctx, store.getState()).map((a) => a.id),
-      ["kuku.file-tools:toolbar-transfer", "kuku.app-launcher:toolbar-apk"]
+      ["kuku.app-launcher:toolbar-apk"]
     );
     assert.deepEqual(
       resolvePluginActionContributions("device.action", ctx, store.getState()).map((a) => a.id),
-      ["kuku.file-tools:bento-action-transfer", "kuku.app-launcher:bento-action-apk"]
-    );
-    assert.deepEqual(
-      resolvePluginActionContributions("device.tools_tab", ctx, store.getState()).map((a) => a.id),
-      ["kuku.file-tools:bento-tools-send", "kuku.file-tools:bento-tools-receive"]
-    );
-    assert.deepEqual(
-      resolvePluginActionContributions("device.row.menu", ctx, store.getState()).map((a) => a.id),
-      ["kuku.file-tools:bento-row-menu-transfer"]
-    );
-    assert.deepEqual(
-      resolvePluginActionContributions("wall.tile.action", ctx, store.getState()).map((a) => a.id),
-      ["kuku.file-tools:wall-tile-transfer"]
+      ["kuku.app-launcher:bento-action-apk"]
     );
     assert.deepEqual(
       resolvePluginActionContributions("nav.workspace.rail", ctx, store.getState()).map(
         (a) => a.dataKey
       ),
-      ["transfer"]
+      ["apps"]
     );
     assert.deepEqual(
       resolvePluginActionContributions("nav.workspace.mobile_tab", ctx, store.getState(), {
-        group: "after_assist",
+        group: "before_assist",
       }).map((a) => a.dataKey),
-      ["transfer"]
+      ["apps"]
     );
     assert.deepEqual(
       resolvePluginActionContributions("nav.workspace.toolbox", ctx, store.getState()).map(
         (a) => a.dataKey
       ),
-      ["transfer", "apk"]
+      ["apk"]
     );
 
-    store.disablePlugin("kuku.file-tools");
+    store.disablePlugin("kuku.app-launcher");
     assert.equal(
-      resolvePluginActionContributions("device.mobile_sheet.quick", ctx, store.getState()).length,
-      0
-    );
-    assert.equal(
-      resolvePluginActionContributions("wall.tile.action", ctx, store.getState()).length,
+      resolvePluginActionContributions("device.toolbar", ctx, store.getState()).length,
       0
     );
     assert.equal(

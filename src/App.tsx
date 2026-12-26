@@ -24,7 +24,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ArrowLeft, Copy, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
+import { ArrowLeft, Copy, FolderOpen, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -106,6 +106,7 @@ import {
 } from "./utils/remoteHostOta";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import { MicUplinkCaptureSession, type MicUplinkMode } from "./utils/micUplinkCapture";
+import { loadCorePeripheralPreferences } from "./utils/corePeripheralPreferences";
 import { MfaLoginChallengeDialog } from "./components/TotpTwoFactorPanel";
 import {
   type ActiveVideoCodecKind,
@@ -192,8 +193,6 @@ import {
   type WirelessSecondDisplayLaunchParams,
 } from "./utils/secondDisplayEligibility";
 import { WirelessSecondDisplayModal } from "./components/WirelessSecondDisplayModal";
-import { HostConnectionTotpPanel } from "./components/HostConnectionTotpPanel";
-import { RemotePowerWebhookSettings } from "./components/RemotePowerWebhookSettings";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
@@ -238,8 +237,8 @@ import {
   SettingsCenterView,
   type SettingsMenuSection,
 } from "./components/SettingsCenterView";
+import { TransferToolsView } from "./components/TransferToolsView";
 import type {
-  HostTotpStatusView,
   PortMappingDeviceOption,
   PortMappingPrefillRequest,
   PortMappingUpsertInput,
@@ -1308,7 +1307,6 @@ export default function App() {
   >("devices");
   const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
   const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
-  const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
   const folderMappingPluginEnabled = usePluginEnabled("kuku.folder-mapping");
   const appLauncherPluginEnabled = usePluginEnabled("kuku.app-launcher");
   const screenWallPluginEnabled = usePluginEnabled("kuku.screen-wall");
@@ -1337,14 +1335,13 @@ export default function App() {
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
   useEffect(() => {
     const safeSection = resolveActiveSectionForPlugins(activeSection, {
-      fileTools: fileToolsPluginEnabled,
       appLauncher: appLauncherPluginEnabled,
       screenWall: screenWallPluginEnabled,
     });
     if (safeSection !== activeSection) {
       setActiveSection(safeSection);
     }
-  }, [activeSection, appLauncherPluginEnabled, fileToolsPluginEnabled, screenWallPluginEnabled]);
+  }, [activeSection, appLauncherPluginEnabled, screenWallPluginEnabled]);
   useEffect(() => {
     if (deviceFilter === "vm" && !emulatorSupportEnabled) {
       setDeviceFilter("all");
@@ -2193,9 +2190,6 @@ export default function App() {
   const [apkPreview, setApkPreview] = useState<LocalPackagePreview | null>(null);
   const [installingApk, setInstallingApk] = useState(false);
   const fileTransferJobs = useFileTransferJobs();
-  const [trustedHostTotpOpen, setTrustedHostTotpOpen] = useState(false);
-  const [trustedHostTotpStatus, setTrustedHostTotpStatus] = useState<HostTotpStatusView | null>(null);
-  const [trustedPowerWebhookOpen, setTrustedPowerWebhookOpen] = useState(false);
   const [hostWolSummary, setHostWolSummary] = useState("");
   const [hostKeepAwakeActive, setHostKeepAwakeActive] = useState(false);
   const [workspaceBump, setWorkspaceBump] = useState(0);
@@ -5137,13 +5131,11 @@ export default function App() {
               });
           }
         } else if (dest === "transfer") {
-          if (fileToolsPluginEnabled) {
-            setActiveSection("transfer");
-          }
+          setActiveSection("transfer");
         }
       }
     },
-    [fileToolsPluginEnabled, refreshHosts, showToast, t]
+    [refreshHosts, showToast, t]
   );
 
   const clearStageRevealTimer = useCallback(() => {
@@ -18881,6 +18873,7 @@ export default function App() {
         const session = new MicUplinkCaptureSession({
           sampleRateHz: 16000,
           mode,
+          echoCancellation: loadCorePeripheralPreferences().micEchoSuppression,
           onPacket: (pkt) => {
             void remoteApi.sendMicUplinkFrame(hostId, pkt).catch(() => {});
           },
@@ -20890,9 +20883,6 @@ export default function App() {
       setSshTerminalContext(null);
       markHostSessionChannel(host.host_id, "terminal");
     } else if (dest === "transfer") {
-      if (!fileToolsPluginEnabled) {
-        return;
-      }
       markHostSessionChannel(host.host_id, "transfer");
     }
     setActiveSection(dest);
@@ -21187,9 +21177,7 @@ export default function App() {
       }
       setActiveSection("terminal");
     } else if (dest === "transfer") {
-      if (fileToolsPluginEnabled) {
-        setActiveSection("transfer");
-      }
+      setActiveSection("transfer");
     } else if (immediateToStage) {
       if (selectedHostId && selectedHostId !== node.device_id) {
         selectedHostIdRef.current = null;
@@ -22927,21 +22915,17 @@ export default function App() {
         setMiniPipOpen(true);
         setActiveSection("devices");
       }}
-      onOpenFileTransfer={
-        fileToolsPluginEnabled
-          ? () => {
-              setCssRotated90(0);
-              if (singleWindow) {
-                void remoteApi.showMainAppWindow("transfer").catch(() => {});
-                return;
-              }
-              if (isMobileUi && activeHost && activeTarget) {
-                setMiniPipOpen(true);
-              }
-              setActiveSection("transfer");
-            }
-          : undefined
-      }
+      onOpenFileTransfer={() => {
+        setCssRotated90(0);
+        if (singleWindow) {
+          void remoteApi.showMainAppWindow("transfer").catch(() => {});
+          return;
+        }
+        if (isMobileUi && activeHost && activeTarget) {
+          setMiniPipOpen(true);
+        }
+        setActiveSection("transfer");
+      }}
       onOpenPortMapping={
         portMappingPluginEnabled
           ? () => handleOpenPortMapping(activeHost?.host_id)
@@ -23800,7 +23784,7 @@ export default function App() {
       folderMappingRules.length +
       (wirelessSecondDisplayBusy ? 4000 : 0) +
       (wirelessSecondDisplayError ? 1 : 0) +
-      (trustedHostTotpStatus?.enabled ? 8000 : 0) +
+      (agentHostStatus?.host_totp_enabled ? 8000 : 0) +
       (activeKeymap ? 16000 : 0),
     [
       workspaceBump,
@@ -23813,7 +23797,7 @@ export default function App() {
       folderMappingRules.length,
       wirelessSecondDisplayBusy,
       wirelessSecondDisplayError,
-      trustedHostTotpStatus,
+      agentHostStatus?.host_totp_enabled,
       activeKeymap,
     ]
   );
@@ -23863,7 +23847,7 @@ export default function App() {
       selfDeviceIds: selfDeviceIdSet,
       windowFullscreen: screenWallFullscreen,
       canOpenTerminal: terminalPluginEnabled,
-      canOpenTransfer: fileToolsPluginEnabled,
+      canOpenTransfer: true,
       canToggleFullscreen: true,
       storageRevision: wallStorageRevision,
       workspaceRevision: pluginWorkspaceRevision,
@@ -24352,9 +24336,9 @@ export default function App() {
           hybridGfxEnabled,
           hostHybridGfxAllowed,
           keepAwakeActive: hostKeepAwakeActive,
-          totpEnabled: Boolean(trustedHostTotpStatus?.enabled),
-          totpMode: trustedHostTotpStatus?.mode ?? "off",
-          totpExemptTrusted: !(trustedHostTotpStatus?.require_totp_for_trusted ?? false),
+          totpEnabled: Boolean(agentHostStatus?.host_totp_enabled),
+          totpMode: agentHostStatus?.host_totp_mode ?? "off",
+          totpExemptTrusted: true,
           hasStaticPin: Boolean(
             agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
           ),
@@ -24419,8 +24403,7 @@ export default function App() {
           if (typeof window !== "undefined") {
             window.dispatchEvent(new CustomEvent("kuku:close-plugin-config-dialog"));
           }
-          if (target === "workspace:kuku.file-tools") setActiveSection("transfer");
-          else if (target === "workspace:kuku.app-launcher") {
+          if (target === "workspace:kuku.app-launcher") {
             if (typeof params?.apkPath === "string" && params.apkPath.trim()) {
               const p = params.apkPath.trim();
               setApkPathInput(p);
@@ -24435,16 +24418,7 @@ export default function App() {
             setActiveSection("apps");
           } else if (target === "modal:kuku.folder-mapping") handleOpenFolderMapping();
           else if (target === "modal:kuku.port-mapping") setPortMappingModalOpen(true);
-          else if (target === "modal:kuku.virtual-display") handleOpenWirelessSecondDisplay();
-          else if (target === "trusted:host-totp") {
-            void remoteApi
-              .getHostTotpStatus()
-              .then(setTrustedHostTotpStatus)
-              .catch(() => {});
-            setTrustedHostTotpOpen(true);
-          } else if (target === "trusted:power-webhook") {
-            setTrustedPowerWebhookOpen(true);
-          } else if (target === "settings:general") openSettings("general");
+          else if (target === "settings:general") openSettings("general");
           else if (target === "settings:display") openSettings("display");
           else if (target === "settings:security") openSettings("security");
           else if (target === "settings:shortcuts") openSettings("shortcuts");
@@ -24712,7 +24686,6 @@ export default function App() {
           return;
         }
         if (mode === "transfer") {
-          if (!fileToolsPluginEnabled) return;
           markHostSessionChannel(hostId, "transfer");
           setSelectedHostId(hostId);
           setSelectedTargetId(targetId);
@@ -24835,7 +24808,6 @@ export default function App() {
       selfDeviceIdSet,
       screenWallFullscreen,
       terminalPluginEnabled,
-      fileToolsPluginEnabled,
       wallStorageRevision,
       pluginWorkspaceRevision,
       fileTransferJobs,
@@ -24873,12 +24845,12 @@ export default function App() {
       hybridGfxEnabled,
       hostHybridGfxAllowed,
       hostKeepAwakeActive,
-      trustedHostTotpStatus,
+      agentHostStatus?.host_totp_enabled,
+      agentHostStatus?.host_totp_mode,
       folderMappingDeviceId,
       folderMappingRules,
       handleFolderMappingRulesChanged,
       handleOpenFolderMapping,
-      handleOpenWirelessSecondDisplay,
       activeHost,
       activeTarget,
       showToast,
@@ -26016,63 +25988,6 @@ export default function App() {
         </Dialog>
       )}
 
-      {trustedHostTotpOpen && (
-        <Dialog open={trustedHostTotpOpen} onOpenChange={setTrustedHostTotpOpen}>
-          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[84dvh] max-w-xl overflow-y-auto">
-            <DialogHeader>
-              <DialogTitle>{t("pluginCatalog.hostTotp.title")}</DialogTitle>
-              <DialogDescription>{t("pluginCatalog.hostTotp.desc")}</DialogDescription>
-            </DialogHeader>
-            <HostConnectionTotpPanel
-              status={trustedHostTotpStatus}
-              hasStaticPin={Boolean(
-                agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
-              )}
-              onRefresh={async () => {
-                const next = await remoteApi.getHostTotpStatus();
-                setTrustedHostTotpStatus(next);
-              }}
-              onSetup={(pw) => remoteApi.setupHostTotp(pw)}
-              onConfirm={async (code, mode) => {
-                const res = await remoteApi.confirmHostTotp(code, mode);
-                const next = await remoteApi.getHostTotpStatus().catch(() => null);
-                if (next) setTrustedHostTotpStatus(next);
-                return res;
-              }}
-              onDisable={async (opts) => {
-                const next = await remoteApi.disableHostTotp(opts);
-                setTrustedHostTotpStatus(next);
-                return next;
-              }}
-              onRegenerateRecovery={(code) => remoteApi.regenerateHostTotpRecovery(code)}
-              onUpdatePolicy={async (opts) => {
-                const next = await remoteApi.setHostTotpPolicy(opts);
-                setTrustedHostTotpStatus(next);
-                return next;
-              }}
-            />
-          </DialogContent>
-        </Dialog>
-      )}
-
-      {trustedPowerWebhookOpen && (
-        <Dialog open={trustedPowerWebhookOpen} onOpenChange={setTrustedPowerWebhookOpen}>
-          <DialogContent className="w-[min(calc(100dvw-24px),40rem)] max-h-[84dvh] max-w-2xl overflow-y-auto">
-            <DialogHeader>
-              <DialogTitle>{t("pluginCatalog.powerControl.title")}</DialogTitle>
-              <DialogDescription>{t("pluginCatalog.powerControl.desc")}</DialogDescription>
-            </DialogHeader>
-            <RemotePowerWebhookSettings
-              t={t}
-              cloudNodes={cloudNodes}
-              hosts={hosts}
-              selfDeviceId={account?.device_id ?? null}
-              onShowToast={showToast}
-            />
-          </DialogContent>
-        </Dialog>
-      )}
-
       {disconnectConfirmHostId && (
         <DecisionDialog icon={ShieldAlert} warning
           title={t("portMapping.disconnectConfirmTitle")}
@@ -26955,32 +26870,13 @@ export default function App() {
     };
   }, [windowView.kind]);
 
-  const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(() => {
-    let hasCustomTouchKeymapPlans = false;
-    try {
-      hasCustomTouchKeymapPlans = loadTouchKeymapStore().plans.some((p) => !p.builtin);
-    } catch {
-      hasCustomTouchKeymapPlans = false;
-    }
-    return {
+  const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(
+    () => ({
       hasPortMappingRules:
         portMappingRules.length > 0 || diskMigrationIds.includes("kuku.port-mapping"),
       hasScreenWallPins: screenWallConfig.items.length > 0,
-      hasCustomTouchKeymapPlans,
-      hasHostTotp:
-        Boolean(agentHostStatus?.host_totp_enabled) ||
-        diskMigrationIds.includes("kuku.host-totp"),
-      hasPowerWolOrWebhook:
-        Boolean(agentHostStatus?.wol_enabled) ||
-        diskMigrationIds.includes("kuku.power-control"),
       hasMcpGatewayEnabled: diskMigrationIds.includes("kuku.mcp-gateway"),
-      hasClipboardFileSyncOrFsScope: Boolean(
-        clipboardFileSyncEnabled ||
-          (agentHostStatus?.filesystem_scope &&
-            agentHostStatus.filesystem_scope !== "full_filesystem")
-      ),
-      hasVirtualDisplayActive: Boolean(agentHostStatus?.headless_virtual_display),
-      hasHybridGfxActive: Boolean(hybridGfxEnabled),
+      hasPivBinding: diskMigrationIds.includes("kuku.piv-security"),
       hasKuKuVmHosts:
         hosts.some((h) =>
           isKnownEmulatorHost({
@@ -26998,29 +26894,21 @@ export default function App() {
             hostName: n.display_name,
           })
         ),
-    };
-  }, [
-    portMappingRules.length,
-    screenWallConfig.items.length,
-    agentHostStatus?.host_totp_enabled,
-    agentHostStatus?.wol_enabled,
-    agentHostStatus?.filesystem_scope,
-    agentHostStatus?.headless_virtual_display,
-    clipboardFileSyncEnabled,
-    hybridGfxEnabled,
-    diskMigrationIds,
-    hosts,
-    cloudNodes,
-  ]);
+    }),
+    [
+      portMappingRules.length,
+      screenWallConfig.items.length,
+      diskMigrationIds,
+      hosts,
+      cloudNodes,
+    ]
+  );
 
   const handleOpenPluginWorkspace = useCallback(
     (pluginId: OfficialPluginId) => {
       switch (pluginId) {
         case "kuku.screen-wall":
           setActiveSection("wall");
-          break;
-        case "kuku.file-tools":
-          setActiveSection("transfer");
           break;
         case "kuku.app-launcher":
           setActiveSection("apps");
@@ -27039,7 +26927,7 @@ export default function App() {
           break;
       }
     },
-    [handleOpenWirelessSecondDisplay, openSettings]
+    [openSettings]
   );
 
   useEffect(() => {
@@ -27304,34 +27192,116 @@ export default function App() {
   const isMobileTerminalFullscreen = Boolean(isMobileTerminalActive && terminalFullscreen);
 
   const renderTransferTools = () => {
-    const isAppsWorkspace = activeSection === "apps";
-    const targetPluginId = isAppsWorkspace ? "kuku.app-launcher" : "kuku.file-tools";
-    const desc = getOfficialPluginDescriptor(targetPluginId);
+    if (activeSection === "apps") {
+      const desc = getOfficialPluginDescriptor("kuku.app-launcher");
+      return (
+        <PluginSlotErrorBoundary pluginId="kuku.app-launcher">
+          <PluginIframeSandbox
+            pluginId="kuku.app-launcher"
+            entryPath="ui/index.html?surface=workspace"
+            permissions={
+              desc?.permissions ?? [
+                "storage.local",
+                "ui.settings",
+                "ui.workspace",
+                "device.list:read",
+                "fs.scoped:readwrite",
+                "krp.ext:send",
+              ]
+            }
+            title={t("pluginCatalog.appLauncher.title")}
+            hostContext={pluginSandboxHostContext}
+            allowStaticBundledInStore
+            className="block h-full min-h-0 w-full flex-1 border-0 bg-background"
+          />
+        </PluginSlotErrorBoundary>
+      );
+    }
+
     return (
-      <PluginSlotErrorBoundary pluginId={targetPluginId}>
-        <PluginIframeSandbox
-          pluginId={targetPluginId}
-          entryPath="ui/index.html?surface=workspace"
-          permissions={
-            desc?.permissions ?? [
-              "storage.local",
-              "ui.settings",
-              "ui.workspace",
-              "device.list:read",
-              "fs.scoped:readwrite",
-              "krp.ext:send",
-            ]
+      <TransferToolsView
+        t={t}
+        hosts={hosts}
+        cloudNodes={cloudNodes}
+        activeHost={activeHost}
+        activeTarget={activeTarget}
+        fileTransferHooks={fileTransferHooks}
+        installingApk={installingApk}
+        allFilesAccessGranted={
+          isAndroidMobile && flavorInfo?.supports_agent_target !== false
+            ? agentHostStatus?.all_files_access_granted
+            : true
+        }
+        isAndroidControllerOnly={
+          isNativeMobilePlatform() && !isIosMobile && flavorInfo?.supports_agent_target === false
+        }
+        onSelectTransferTarget={(hostId, targetId) => {
+          setSelectedHostId(hostId);
+          setSelectedTargetId(targetId);
+        }}
+        onConnectCloudHostForTransfer={(node, targetId) =>
+          handleConnectCloudMesh(node, targetId, "transfer")
+        }
+        onReconnectHost={async (hostId) => {
+          const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
+          if (matchedNode) {
+            try {
+              await remoteApi.smartConnectMeshNode(
+                matchedNode,
+                pinInput,
+                selectedSelfHostedId || null,
+                selectedOfficialNodeId || null
+              );
+              await refreshHosts();
+              return true;
+            } catch {
+              return false;
+            }
           }
-          title={t(
-            isAppsWorkspace
-              ? "pluginCatalog.appLauncher.title"
-              : "pluginCatalog.fileTools.title"
-          )}
-          hostContext={pluginSandboxHostContext}
-          allowStaticBundledInStore
-          className="block h-full min-h-0 w-full flex-1 border-0 bg-background"
-        />
-      </PluginSlotErrorBoundary>
+          const existing = hosts.find((h) => h.host_id === hostId);
+          if (existing?.addr && !existing.addr.startsWith("ws")) {
+            try {
+              await remoteApi.connectRemoteHost(existing.addr, pinInput || null);
+              await refreshHosts();
+              return true;
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        }}
+        onRequestAllFilesPermission={async () => {
+          await remoteApi.openAndroidPermissionWizard("all_files");
+          const st = await remoteApi.getAgentHostStatus().catch(() => null);
+          if (st) setAgentHostStatus(st);
+        }}
+        onQuickInstallApkPath={async (localPath) => {
+          if (!activeHost || !activeTarget || !localPath.trim()) return;
+          setInstallingApk(true);
+          try {
+            const outcome = await remoteApi.installLocalPackageToRemote(
+              activeHost.host_id,
+              activeTarget.id,
+              localPath.trim(),
+              true
+            );
+            showToast(
+              outcome.instant_dedup_hit
+                ? t("drawer.installDedupHit", { pkg: outcome.package_name ?? "APK" })
+                : t("drawer.installSuccess", {
+                    pkg: outcome.package_name ?? "APK",
+                    detail: outcome.detail,
+                  })
+            );
+          } catch (err) {
+            showToast(localizeRemoteError(err, t));
+          } finally {
+            setInstallingApk(false);
+          }
+        }}
+        onGoDevices={() => setActiveSection("devices")}
+        onShowToast={showToast}
+      />
     );
   };
 
@@ -27468,15 +27438,11 @@ export default function App() {
         onAllTerminalsClosed={(hid) =>
           setHostSessionScopes((prev) => clearHostSessionChannel(prev, hid, "terminal"))
         }
-        onOpenFileTransfer={
-          fileToolsPluginEnabled
-            ? () => {
-                setSelectedHostId(termHost.host_id);
-                setSelectedTargetId(termTarget.id);
-                setActiveSection("transfer");
-              }
-            : undefined
-        }
+        onOpenFileTransfer={() => {
+          setSelectedHostId(termHost.host_id);
+          setSelectedTargetId(termTarget.id);
+          setActiveSection("transfer");
+        }}
         onOpenPortMapping={
           portMappingPluginEnabled
             ? (prefill) =>
@@ -27557,7 +27523,7 @@ export default function App() {
               </Button>
             </div>
           ) : (
-          <div className="grid min-w-0 gap-4">
+          <div className="ku-mobile-assist-card grid min-w-0 gap-4">
             <h2 className="text-lg font-semibold tracking-tight">{t("desk.start")}</h2>
             <div className="grid min-w-0 gap-2">
               <Label htmlFor="mobile-peer-id">{t("desk.peerId")}</Label>
@@ -27581,7 +27547,7 @@ export default function App() {
                 }}
               />
             </div>
-            <Button type="button" className="h-11"
+            <Button type="button" className="ku-cta-primary h-11"
               disabled={!assistTargetInput.trim() || connecting}
               onClick={() => triggerConnectAssistInput(assistTargetInput, assistCodeInput)}
             >
@@ -27589,11 +27555,11 @@ export default function App() {
             </Button>
           </div>
           )}
-          <div className="grid min-w-0 gap-3 border-t pt-5">
+          <div className="ku-mobile-assist-card grid min-w-0 gap-3">
             <h2 className="text-base font-semibold tracking-tight">{t("desk.receive")}</h2>
             {agentHostStatus?.supported && (
               <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
-                <span className={agentHostStatus.listening ? "size-2 shrink-0 rounded-full bg-emerald-600" : "size-2 shrink-0 rounded-full bg-muted-foreground/50"} />
+                <span className={agentHostStatus.listening ? "ku-live-dot size-2 shrink-0 rounded-full bg-emerald-600 dark:bg-emerald-400" : "size-2 shrink-0 rounded-full bg-muted-foreground/50"} />
                 {t(agentHostStatus.listening ? "desk.allowState" : "desk.pauseState")}
               </p>
             )}
@@ -27801,7 +27767,6 @@ export default function App() {
             if (sec !== "terminal") setSshTerminalContext(null);
             setActiveSection(
               resolveActiveSectionForPlugins(sec, {
-                fileTools: fileToolsPluginEnabled,
                 appLauncher: appLauncherPluginEnabled,
                 screenWall: screenWallPluginEnabled,
               })
@@ -27810,7 +27775,7 @@ export default function App() {
           transferSubView={
             activeSection === "wall" && screenWallPluginEnabled
               ? renderScreenWallView()
-              : (activeSection === "transfer" && fileToolsPluginEnabled) ||
+              : activeSection === "transfer" ||
                 (activeSection === "apps" && appLauncherPluginEnabled)
               ? renderTransferTools()
               : activeSection === "plugins"
@@ -27915,7 +27880,6 @@ export default function App() {
           }
           onToggleWallPin={handleToggleWallPin}
           onOpenTransferForTarget={(hostId, targetId) => {
-            if (!fileToolsPluginEnabled) return;
             markHostSessionChannel(hostId, "transfer");
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
@@ -28137,7 +28101,9 @@ export default function App() {
               aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
-              {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+              <span key={theme} className="ku-theme-icon-pop inline-flex items-center justify-center">
+                {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+              </span>
             </Button>
             {announcementsButton}
             {eligibleSecondDisplayHosts.length > 0 && (
@@ -28436,7 +28402,7 @@ export default function App() {
 
         {activeSection === "wall" && screenWallPluginEnabled && renderScreenWallView()}
 
-        {((activeSection === "transfer" && fileToolsPluginEnabled) ||
+        {(activeSection === "transfer" ||
           (activeSection === "apps" && appLauncherPluginEnabled)) &&
           renderTransferTools()}
 
@@ -28559,6 +28525,18 @@ export default function App() {
               <RemoteAssistPlusIcon size={21} />
             </span>
             <span>{t("mobile.tabAssist")}</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            type="button"
+            data-page="transfer"
+            aria-current={activeSection === "transfer" ? "page" : undefined}
+            className={`kr-mobile-tab-btn ${activeSection === "transfer" ? "active" : ""}`}
+            onClick={() => setActiveSection("transfer")}
+          >
+            <FolderOpen className="size-[19px]" />
+            <span>{t("mobile.tabTools")}</span>
           </Button>
           <PluginActionSlot
             slot="nav.workspace.mobile_tab"

@@ -149,6 +149,7 @@ export class ImaAdpcmMonoEncoder {
 export interface MicUplinkCaptureOptions {
   sampleRateHz?: 16000 | 48000;
   mode?: MicUplinkMode;
+  echoCancellation?: boolean;
   onPacket: (packet: Uint8Array) => void;
   onError?: (err: Error) => void;
 }
@@ -207,6 +208,7 @@ export class MicUplinkCaptureSession {
   private readonly targetSampleRate: 16000 | 48000;
   private readonly frameSamples: number;
   private readonly mode: MicUplinkMode;
+  private readonly echoCancellation: boolean;
   private readonly onPacket: (packet: Uint8Array) => void;
   private readonly onError?: (err: Error) => void;
 
@@ -215,6 +217,7 @@ export class MicUplinkCaptureSession {
     this.frameSamples = this.targetSampleRate === 48000 ? 960 : 320;
     this.frameScratch = new Int16Array(this.frameSamples);
     this.mode = opts.mode ?? "continuous";
+    this.echoCancellation = opts.echoCancellation !== false;
     this.encoder = new ImaAdpcmMonoEncoder(this.targetSampleRate);
     this.onPacket = opts.onPacket;
     this.onError = opts.onError;
@@ -279,7 +282,7 @@ export class MicUplinkCaptureSession {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: true,
+        echoCancellation: this.echoCancellation,
         noiseSuppression: true,
         autoGainControl: true,
       },

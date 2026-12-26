@@ -105,8 +105,6 @@ import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter, type ControlCenterPage } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
-import { usePluginEnabled } from "../plugins/pluginRegistry";
-import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
 import { PluginStageOverlay } from "../plugins/PluginStageOverlay";
 import {
   detectMultiTouchSwipe,
@@ -1407,10 +1405,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [touchKeymapStore, setTouchKeymapStore] = useState<TouchKeymapStoreState>(() =>
     loadTouchKeymapStore()
   );
-  const touchKeymapPluginEnabled = usePluginEnabled("kuku.touch-keymap");
-  const micUplinkPluginEnabled = usePluginEnabled("kuku.mic-uplink");
-  const labsGfxPluginEnabled = usePluginEnabled("kuku.labs-gfx");
-  const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
   const pluginStageCursor = usePluginStageCursor();
   const pluginGestureBindings = usePluginGestureBindings();
   const pluginHudPolicy = usePluginHudPolicy();
@@ -4988,13 +4982,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           preferYuv444={preferYuv444}
           liveYuv444={liveYuv444}
           onTogglePreferYuv444={onTogglePreferYuv444}
-          hybridGfxEnabled={labsGfxPluginEnabled && hybridGfxEnabled}
-          liveHybridGfxActive={labsGfxPluginEnabled && liveHybridGfxActive}
+          hybridGfxEnabled={hybridGfxEnabled}
+          liveHybridGfxActive={liveHybridGfxActive}
           hybridPipelineMode={hybridPipelineMode}
           hybridSharpCoveragePct={hybridSharpCoveragePct}
           hybridTileKbps={hybridTileKbps}
           hybridTileDecodeMs={hybridTileDecodeMs}
-          onToggleHybridGfx={labsGfxPluginEnabled ? onToggleHybridGfx : undefined}
+          onToggleHybridGfx={onToggleHybridGfx}
           dataSaver={dataSaver}
           onToggleDataSaver={onToggleDataSaver}
           preferredCodec={preferredCodec}
@@ -5045,27 +5039,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleRotateScreen={onToggleRotateScreen}
           viewport={viewport}
           onResetViewport={onResetViewport}
-          gamepadConnected={gamepadPluginEnabled && gamepadConnected}
+          gamepadConnected={gamepadConnected}
           activeKeymap={activeKeymap}
           presets={presets}
           onToggleKeymapMaster={onToggleKeymapMaster}
-          touchKeymapEnabled={touchKeymapPluginEnabled && touchKeymapStore.enabled}
-          onToggleTouchKeymap={
-            touchKeymapPluginEnabled
-              ? () => updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
-              : undefined
+          touchKeymapEnabled={touchKeymapStore.enabled}
+          onToggleTouchKeymap={() =>
+            updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
           }
-          onOpenTouchKeymapEditor={
-            touchKeymapPluginEnabled
-              ? () => {
-                  setTouchKeymapEditingPlan(activeTouchKeymapPlan);
-                  setTouchKeymapEditorOpen(true);
-                }
-              : undefined
-          }
-          onOpenTouchKeymapPlans={
-            touchKeymapPluginEnabled ? () => setTouchKeymapDrawerOpen(true) : undefined
-          }
+          onOpenTouchKeymapEditor={() => {
+            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+            setTouchKeymapEditorOpen(true);
+          }}
+          onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
           stickyModifiers={stickyModifiers}
           onToggleStickyModifier={onToggleStickyModifier}
           onTapVirtualHidKey={(u) => onTapVirtualHidKey?.(u)}
@@ -5084,12 +5070,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           portMappingActiveCount={portMappingActiveCount}
           remoteAudioEnabled={remoteAudioEnabled}
           onToggleRemoteAudio={onToggleRemoteAudio}
-          micUplinkActive={micUplinkPluginEnabled && micUplinkActive}
-          micUplinkSupported={micUplinkPluginEnabled ? micUplinkSupported : false}
+          micUplinkActive={micUplinkActive}
+          micUplinkSupported={micUplinkSupported}
           micUplinkMode={micUplinkMode}
-          onToggleMicUplink={micUplinkPluginEnabled ? onToggleMicUplink : undefined}
-          onMicUplinkPttChange={micUplinkPluginEnabled ? onMicUplinkPttChange : undefined}
-          onChangeMicUplinkMode={micUplinkPluginEnabled ? onChangeMicUplinkMode : undefined}
+          onToggleMicUplink={onToggleMicUplink}
+          onMicUplinkPttChange={onMicUplinkPttChange}
+          onChangeMicUplinkMode={onChangeMicUplinkMode}
           hostMuted={hostMuted}
           onToggleHostMuted={onToggleHostMuted}
           blackoutEnabled={blackoutEnabled}
@@ -7602,8 +7588,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   )}
 
                 {/* Touch Virtual Key Mapping Overlay (buttons, 8-way joystick, combos, macros) */}
-                {touchKeymapPluginEnabled &&
-                  hasFirstFrame &&
+                {hasFirstFrame &&
                   activeHost.connected &&
                   !isStopped &&
                   !viewOnlyMode &&
@@ -7611,7 +7596,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   !touchKeymapEditorOpen &&
                   !mobileKeyboardOpen &&
                   stageWrapRef && (
-                    <PluginSlotErrorBoundary pluginId="kuku.touch-keymap">
+                    <PanelErrorBoundary>
                       <Suspense fallback={null}>
                         <LazyTouchKeymapOverlay
                           t={t}
@@ -7652,7 +7637,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onReleaseAll={() => onKeymapReleaseAll?.()}
                         />
                       </Suspense>
-                    </PluginSlotErrorBoundary>
+                    </PanelErrorBoundary>
                   )}
 
                 {/* Floating mouse for direct touch */}
@@ -8563,7 +8548,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
                     winToMacModifierMap={winToMacModifierMap}
                     onToggleWinToMacModifierMap={onToggleWinToMacModifierMap}
-                    gamepadConnected={gamepadPluginEnabled && gamepadConnected}
+                    gamepadConnected={gamepadConnected}
                     viewOnlyMode={viewOnlyMode}
                     onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
                     landscapeRotated={isLandscapeStage}
@@ -8609,38 +8594,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     activeKeymap={activeKeymap}
                     onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
                     onSelectPreset={(p) => onSelectPreset?.(p)}
-                    touchKeymapStore={touchKeymapPluginEnabled ? touchKeymapStore : undefined}
-                    activeTouchKeymapPlan={touchKeymapPluginEnabled ? activeTouchKeymapPlan : undefined}
-                    onToggleTouchKeymap={
-                      touchKeymapPluginEnabled
-                        ? () => updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
-                        : undefined
+                    touchKeymapStore={touchKeymapStore}
+                    activeTouchKeymapPlan={activeTouchKeymapPlan}
+                    onToggleTouchKeymap={() =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
                     }
-                    onSelectTouchKeymapPlan={
-                      touchKeymapPluginEnabled ? handleSelectTouchKeymapPlan : undefined
+                    onSelectTouchKeymapPlan={handleSelectTouchKeymapPlan}
+                    onChangeTouchKeymapOpacity={(opacity) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
                     }
-                    onChangeTouchKeymapOpacity={
-                      touchKeymapPluginEnabled
-                        ? (opacity) =>
-                            updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
-                        : undefined
+                    onChangeTouchKeymapSettings={(patch) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
                     }
-                    onChangeTouchKeymapSettings={
-                      touchKeymapPluginEnabled
-                        ? (patch) => updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
-                        : undefined
-                    }
-                    onOpenTouchKeymapEditor={
-                      touchKeymapPluginEnabled
-                        ? () => {
-                            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
-                            setTouchKeymapEditorOpen(true);
-                          }
-                        : undefined
-                    }
-                    onOpenTouchKeymapPlans={
-                      touchKeymapPluginEnabled ? () => setTouchKeymapDrawerOpen(true) : undefined
-                    }
+                    onOpenTouchKeymapEditor={() => {
+                      setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                      setTouchKeymapEditorOpen(true);
+                    }}
+                    onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
                     autoClipboard={autoClipboard}
                     onToggleAutoClipboard={onToggleAutoClipboard}
                     onPushClipboard={onPushClipboard}
@@ -8681,8 +8651,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   />
                 </>
               )}
-              {touchKeymapPluginEnabled && touchKeymapEditorOpen && stageWrapRef && (
-                <PluginSlotErrorBoundary pluginId="kuku.touch-keymap">
+              {touchKeymapEditorOpen && stageWrapRef && (
+                <PanelErrorBoundary>
                   <Suspense fallback={null}>
                     <LazyTouchKeymapEditor
                   t={t}
@@ -8738,10 +8708,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }}
                 />
                   </Suspense>
-                </PluginSlotErrorBoundary>
+                </PanelErrorBoundary>
               )}
-              {touchKeymapPluginEnabled && touchKeymapDrawerOpen && (
-                <PluginSlotErrorBoundary pluginId="kuku.touch-keymap">
+              {touchKeymapDrawerOpen && (
+                <PanelErrorBoundary>
                   <Suspense fallback={null}>
                     <LazyTouchKeymapPlanDrawer
                   t={t}
@@ -8872,7 +8842,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }}
                 />
                   </Suspense>
-                </PluginSlotErrorBoundary>
+                </PanelErrorBoundary>
               )}
             </>
           );

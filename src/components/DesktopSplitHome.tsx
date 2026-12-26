@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Lock, MonitorUp, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
+import { ChevronRight, FolderOpen, Lock, MonitorUp, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -74,7 +74,7 @@ import {
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
-import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import { usePluginsSnapshot } from "../plugins/pluginRegistry";
 import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import {
   isEmulatorHostEnabled,
@@ -449,7 +449,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onResetMacosTcc,
     onRelaunchApp,
   } = props;
-  const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const pluginSnap = usePluginsSnapshot();
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
@@ -1450,6 +1449,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         pane={paneMode}
         setPane={setPaneMode}
         userTitle={userTitle}
+        collapsed={railCollapsed || effectiveWallFullscreen}
         onJumpToReceive={() => {
           onChangeSection("devices");
           setConnectionSide("receive");
@@ -1472,11 +1472,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 <Button variant="ghost"
                   type="button"
                   className="kr-pro-sec-toggle"
+                  aria-expanded={!collapsedSec.my}
                   onClick={() =>
                     setCollapsedSec((p) => ({ ...p, my: !p.my }))
                   }
                 >
-                  <span>{collapsedSec.my ? "▸" : "▾"}</span>
+                  <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.my ? "" : " is-open"}`} />
                   <span>
                     {t("proHome.sectionMyDevices")} ({myDevices.length})
                   </span>
@@ -1518,41 +1519,57 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       type="button"
                       className="kr-pro-sec-toggle"
                       style={{ padding: "4px 8px", width: "100%" }}
+                      aria-expanded={!collapsedSec[secKey]}
                       onClick={() => setCollapsedSec((p) => ({ ...p, [secKey]: !p[secKey] }))}
                     >
-                      <span>{collapsedSec[secKey] ? "▸" : "▾"}</span>
+                      <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec[secKey] ? "" : " is-open"}`} />
                       <span>
                         {grp.name} ({grpItems.length})
                       </span>
                     </Button>
-                    {!collapsedSec[secKey] &&
-                      renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
-                        item.kind === "bookmark"
-                          ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
-                          : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
-                      )}
+                    <div
+                      className="ku-sec-accordion"
+                      data-open={!collapsedSec[secKey] ? "true" : "false"}
+                      aria-hidden={collapsedSec[secKey] || undefined}
+                      inert={collapsedSec[secKey] || undefined}
+                    >
+                      <div className="ku-sec-accordion-inner">
+                        {renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
+                          item.kind === "bookmark"
+                            ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
+                            : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
+                        )}
+                      </div>
+                    </div>
                   </div>
                 );
               })}
 
-              {!collapsedSec.my &&
-                cloudNodesLoading &&
-                myDevices.length === 0 && (
-                  <div
-                    style={{
-                      padding: "10px 12px",
-                      fontSize: 12,
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    {t("drawer.loadingApps")}
-                  </div>
-                )}
+              <div
+                className="ku-sec-accordion"
+                data-open={!collapsedSec.my ? "true" : "false"}
+                aria-hidden={collapsedSec.my || undefined}
+                inert={collapsedSec.my || undefined}
+              >
+                <div className="ku-sec-accordion-inner">
+                  {cloudNodesLoading &&
+                    myDevices.length === 0 && (
+                      <div
+                        style={{
+                          padding: "10px 12px",
+                          fontSize: 12,
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {t("drawer.loadingApps")}
+                      </div>
+                    )}
 
-              {!collapsedSec.my &&
-                renderSidebarSubgroups(myDevices, sidebarItemSortMeta, (item, isOffline) =>
-                  renderMySidebarRow(item, "", 32, isOffline)
-                )}
+                  {renderSidebarSubgroups(myDevices, sidebarItemSortMeta, (item, isOffline) =>
+                    renderMySidebarRow(item, "", 32, isOffline)
+                  )}
+                </div>
+              </div>
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
@@ -1562,76 +1579,85 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   <Button variant="ghost"
                     type="button"
                     className="kr-pro-sec-toggle"
+                    aria-expanded={!collapsedSec.vm}
                     onClick={() =>
                       setCollapsedSec((p) => ({ ...p, vm: !p.vm }))
                     }
                   >
-                    <span>{collapsedSec.vm ? "▸" : "▾"}</span>
+                    <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.vm ? "" : " is-open"}`} />
                     <span>
                       {t("proHome.sectionVmDevices")} ({vmDevices.length})
                     </span>
                   </Button>
                 </div>
 
-                {!collapsedSec.vm &&
-                  renderSidebarSubgroups(vmDevices, sidebarItemSortMeta, (item, isOffline) => {
-                    const selected =
-                      (activeSection === "devices" &&
-                        paneMode === "device" &&
-                        selectedItem?.key === item.key) ||
-                      isTerminalFocus(item);
-                    return (
-                      <Button variant="ghost"
-                        key={item.key}
-                        type="button"
-                        aria-current={selected ? "true" : undefined}
-                        style={isOffline ? { opacity: 0.72 } : undefined}
-                        className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
-                        onClick={() => {
-                          onChangeSection("devices");
-                          setPaneMode("device");
-                          setSelectedItemKey(item.key);
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          setMgrRemarkModal({
-                            deviceId: item.deviceId,
-                            rawTitle: item.rawTitle,
-                            draft: item.remark ?? "",
-                          });
-                        }}
-                        onDoubleClick={() => handlePrimaryEnter(item, false)}
-                      >
-                        <DeviceBadge marker="vm" size={32} />
-                        <div className="kr-pro-dev-cell-meta">
-                          <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
-                          <div className="kr-pro-dev-cell-sub">
-                            <span
-                              className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`}
-                            />
-                            <span>
-                              {item.online
-                                ? t("proHome.statusOnline")
-                                : t("proHome.statusOffline")}
-                            </span>
-                            {item.kind === "connected" && (() => {
-                              const chip = resolveHostTransportSummary(t, item.host, {
-                                compact: true,
-                              });
-                              return (
-                                <span
-                                  className={`kr-pro-transport-chip ${chip.tone}`}
-                                  style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
-                                >
-                                  {chip.shortLabel}
-                                </span>
-                              );
-                            })()}
+                <div
+                  className="ku-sec-accordion"
+                  data-open={!collapsedSec.vm ? "true" : "false"}
+                  aria-hidden={collapsedSec.vm || undefined}
+                  inert={collapsedSec.vm || undefined}
+                >
+                  <div className="ku-sec-accordion-inner">
+                    {renderSidebarSubgroups(vmDevices, sidebarItemSortMeta, (item, isOffline) => {
+                      const selected =
+                        (activeSection === "devices" &&
+                          paneMode === "device" &&
+                          selectedItem?.key === item.key) ||
+                        isTerminalFocus(item);
+                      return (
+                        <Button variant="ghost"
+                          key={item.key}
+                          type="button"
+                          aria-current={selected ? "true" : undefined}
+                          style={isOffline ? { opacity: 0.72 } : undefined}
+                          className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
+                          onClick={() => {
+                            onChangeSection("devices");
+                            setPaneMode("device");
+                            setSelectedItemKey(item.key);
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setMgrRemarkModal({
+                              deviceId: item.deviceId,
+                              rawTitle: item.rawTitle,
+                              draft: item.remark ?? "",
+                            });
+                          }}
+                          onDoubleClick={() => handlePrimaryEnter(item, false)}
+                        >
+                          <DeviceBadge marker="vm" size={32} />
+                          <div className="kr-pro-dev-cell-meta">
+                            <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
+                            <div className="kr-pro-dev-cell-sub">
+                              <span
+                                className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`}
+                              />
+                              <span>
+                                {item.online
+                                  ? t("proHome.statusOnline")
+                                  : t("proHome.statusOffline")}
+                              </span>
+                              {item.kind === "connected" && (() => {
+                                const chip = resolveHostTransportSummary(t, item.host, {
+                                  compact: true,
+                                });
+                                return (
+                                  <span
+                                    className={`kr-pro-transport-chip ${chip.tone}`}
+                                    style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+                                  >
+                                    {chip.shortLabel}
+                                  </span>
+                                );
+                              })()}
+                            </div>
                           </div>
-                        </div>
-                      </Button>
-                    );
-                  })}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1642,23 +1668,32 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   <Button variant="ghost"
                     type="button"
                     className="kr-pro-sec-toggle"
+                    aria-expanded={!collapsedSec.saved}
                     onClick={() =>
                       setCollapsedSec((p) => ({ ...p, saved: !p.saved }))
                     }
                   >
-                    <span>{collapsedSec.saved ? "▸" : "▾"}</span>
+                    <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.saved ? "" : " is-open"}`} />
                     <span>
                       {t("hosts.recentSavedTitle")} ({filteredBookmarkItems.length})
                     </span>
                   </Button>
                 </div>
 
-                {!collapsedSec.saved &&
-                  renderSidebarSubgroups(
-                    filteredBookmarkItems,
-                    sidebarItemSortMeta,
-                    (item, isOffline) => renderBookmarkSidebarRow(item, "", 32, isOffline)
-                  )}
+                <div
+                  className="ku-sec-accordion"
+                  data-open={!collapsedSec.saved ? "true" : "false"}
+                  aria-hidden={collapsedSec.saved || undefined}
+                  inert={collapsedSec.saved || undefined}
+                >
+                  <div className="ku-sec-accordion-inner">
+                    {renderSidebarSubgroups(
+                      filteredBookmarkItems,
+                      sidebarItemSortMeta,
+                      (item, isOffline) => renderBookmarkSidebarRow(item, "", 32, isOffline)
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -2015,7 +2050,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 if (target) setDeleteConfirmTarget(target);
               }}
               wakingDeviceId={wakingDeviceId}
-              onWakeDevice={powerControlEnabled ? (item) => {
+              onWakeDevice={(item) => {
                 if (item.kind !== "cloud" || wakingDeviceId) return;
                 const wolReady = isNodeWolConfigured(item.node);
                 const macs = wolReady ? item.node.wol_macs ?? [] : [];
@@ -2034,7 +2069,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 })
                   .catch((e) => onShowToast(localizeRemoteError(e, t)))
                   .finally(() => setWakingDeviceId(null));
-              } : undefined}
+              }}
             />
           ) : paneMode === "toolbox" ? (
             <WorkbenchToolboxView
@@ -2475,6 +2510,30 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             <span>{t("secondDisplay.shortBtn")}</span>
                           </Button>
                         )}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        type="button"
+                        disabled={!selectedItem.online}
+                        className="kr-pro-tool-btn"
+                        onClick={() => {
+                          if (selectedItem.kind === "connected") {
+                            onOpenTransferForTarget(
+                              selectedItem.host.host_id,
+                              selectedItem.target.id
+                            );
+                          } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                            onEnterCloudTarget(
+                              selectedItem.node,
+                              selectedItem.target?.id ?? "display-0",
+                              "transfer"
+                            );
+                          }
+                        }}
+                      >
+                        <FolderOpen className="size-4 shrink-0" aria-hidden="true" />
+                        <span>{t("proHome.toolFileTransfer")}</span>
+                      </Button>
                       <PluginActionSlot
                         slot="device.toolbar"
                         variant="pro-toolbar"

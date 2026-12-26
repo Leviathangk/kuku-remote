@@ -785,4 +785,40 @@ read_only_fallback = 'abort' # single quotes with comment
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn piv_binding_public_meta_roundtrips_and_recovers_from_corrupt_json() {
+        let dir = temp_test_dir("piv-meta");
+        assert!(load_piv_binding_meta(&dir).is_none());
+
+        let meta = PivBindingPublicMeta {
+            schema_version: 1,
+            cloud_base_url: "https://control-remote.kukuvm.com".to_owned(),
+            keys: vec![PivBoundKeyMeta {
+                key_id: "piv-key-1".to_owned(),
+                label: "YubiKey 5C".to_owned(),
+                auth_slot: "9A".to_owned(),
+                key_mgmt_slot: "9D".to_owned(),
+                auth_pubkey_fp_hex: "aa".repeat(16),
+                km_pubkey_hex: "bb".repeat(33),
+                cloud_base_url: "https://control-remote.kukuvm.com".to_owned(),
+            }],
+            updated_at_ms: 1_700_000_123_000,
+        };
+        save_piv_binding_meta(&dir, &meta).unwrap();
+        assert!(dir.join(PIV_BINDING_META_FILE).is_file());
+        assert_eq!(load_piv_binding_meta(&dir), Some(meta));
+
+        // Legacy minimal JSON missing optional defaulted fields still loads cleanly.
+        fs::write(dir.join(PIV_BINDING_META_FILE), br#"{"schema_version":1}"#).unwrap();
+        let minimal = load_piv_binding_meta(&dir).expect("minimal schema_version=1 must load");
+        assert_eq!(minimal.schema_version, 1);
+        assert!(minimal.keys.is_empty());
+
+        // Corrupted JSON returns None rather than panicking.
+        fs::write(dir.join(PIV_BINDING_META_FILE), b"{corrupt").unwrap();
+        assert!(load_piv_binding_meta(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

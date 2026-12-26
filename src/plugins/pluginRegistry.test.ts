@@ -48,6 +48,7 @@ import {
   PLUGIN_SECRET_STORAGE_PREFIX,
   createPluginRegistryStore,
   detectLegacyPluginMigrations,
+  isRetiredOfficialPluginId,
   resolveActiveSectionForPlugins,
 } from "./pluginRegistry.ts";
 import type { PluginKeyValueStorage } from "./pluginTypes.ts";
@@ -72,8 +73,21 @@ function makeMemoryStorage(): {
 }
 
 void describe("PluginRegistry clean-core microkernel", () => {
-  void it("defaults all 17 official plugins to disabled on a fresh install", () => {
-    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 17);
+  void it("defaults all 8 retained official plugins to disabled on a fresh install", () => {
+    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 8);
+    assert.deepEqual(
+      OFFICIAL_PLUGIN_CATALOG.map((p) => p.id),
+      [
+        "kuku.terminal",
+        "kuku.port-mapping",
+        "kuku.mcp-gateway",
+        "kuku.screen-wall",
+        "kuku.folder-mapping",
+        "kuku.app-launcher",
+        "kuku.vm-kukuvm",
+        "kuku.piv-security",
+      ]
+    );
     const { storage } = makeMemoryStorage();
     const store = createPluginRegistryStore(storage, { profile: "minimal" });
     for (const desc of OFFICIAL_PLUGIN_CATALOG) {
@@ -103,15 +117,34 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(store.getPluginConfig("kuku.terminal").font_size, 16);
 
     // Secrets must NEVER be written to plaintext localStorage; purge clears both plain & in-memory secrets
-    assert.equal(store.uninstallPlugin("kuku.power-control", { purgeConfig: false }), true);
-    store.updatePluginConfig("kuku.power-control", {
+    store.applyNativeSnapshot({
+      state: {
+        plugins: {
+          "dev.acme.power": { installed: true, enabled: true, version: "1.0.0", source: "market" },
+        },
+      },
+      installedManifests: {
+        "dev.acme.power": {
+          id: "dev.acme.power",
+          version: "1.0.0",
+          publisher: "acme",
+          permissions: ["storage.local"],
+          slots: [],
+          settings_schema: [
+            { key: "wol_broadcast_addr", type: "string", scope: "controller", default: "255.255.255.255" },
+            { key: "webhook_secret", type: "secret", scope: "host", default: "" },
+          ],
+        },
+      },
+    });
+    store.updatePluginConfig("dev.acme.power", {
       webhook_secret: "top-secret-token",
     });
-    assert.equal(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}kuku.power-control`), false);
-    assert.equal(store.readRawSecretConfig("kuku.power-control").webhook_secret, "top-secret-token");
-    store.uninstallPlugin("kuku.power-control", { purgeConfig: true });
-    assert.equal(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}kuku.power-control`), false);
-    assert.equal(store.readRawSecretConfig("kuku.power-control").webhook_secret, undefined);
+    assert.equal(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}dev.acme.power`), false);
+    assert.equal(store.readRawSecretConfig("dev.acme.power").webhook_secret, "top-secret-token");
+    assert.equal(store.uninstallPlugin("dev.acme.power", { purgeConfig: true }), true);
+    assert.equal(map.has(`${PLUGIN_SECRET_STORAGE_PREFIX}dev.acme.power`), false);
+    assert.equal(store.readRawSecretConfig("dev.acme.power").webhook_secret, undefined);
   });
 
   void it("isolates secret fields from plain config JSON and clamps numeric/select values", () => {
@@ -128,12 +161,32 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(cfg.font_size, fontField?.max);
     assert.equal(cfg.default_shell, "auto");
 
-    store.updatePluginConfig("kuku.power-control", {
+    store.applyNativeSnapshot({
+      state: {
+        plugins: {
+          "dev.acme.power": { installed: true, enabled: true, version: "1.0.0", source: "market" },
+        },
+      },
+      installedManifests: {
+        "dev.acme.power": {
+          id: "dev.acme.power",
+          version: "1.0.0",
+          publisher: "acme",
+          permissions: ["storage.local"],
+          slots: [],
+          settings_schema: [
+            { key: "wol_broadcast_addr", type: "string", scope: "controller", default: "255.255.255.255" },
+            { key: "webhook_secret", type: "secret", scope: "host", default: "" },
+          ],
+        },
+      },
+    });
+    store.updatePluginConfig("dev.acme.power", {
       wol_broadcast_addr: "192.168.1.255",
       webhook_secret: "s3cr3t-value",
     });
-    const plainRaw = store.readRawPlainConfig("kuku.power-control");
-    const secretRaw = store.readRawSecretConfig("kuku.power-control");
+    const plainRaw = store.readRawPlainConfig("dev.acme.power");
+    const secretRaw = store.readRawSecretConfig("dev.acme.power");
     assert.equal(plainRaw.webhook_secret, undefined);
     assert.equal(plainRaw.wol_broadcast_addr, "192.168.1.255");
     assert.equal(secretRaw.webhook_secret, "s3cr3t-value");
@@ -185,6 +238,8 @@ void describe("PluginRegistry clean-core microkernel", () => {
     const detected = detectLegacyPluginMigrations(
       {
         hasPortMappingRules: true,
+        hasMcpGatewayEnabled: true,
+        hasPivBinding: true,
         hasScreenWallPins: true,
         hasHostTotp: true,
         hasCustomShortcutsOrBossKey: true,
@@ -195,38 +250,57 @@ void describe("PluginRegistry clean-core microkernel", () => {
       store.getState(),
       ctx
     );
-    assert.ok(detected.includes("kuku.port-mapping"));
-    assert.ok(detected.includes("kuku.screen-wall"));
-    assert.ok(detected.includes("kuku.host-totp"));
-    assert.ok(detected.includes("kuku.hotkeys"));
-    assert.ok(detected.includes("kuku.codec-qos"));
-    assert.ok(!detected.includes("kuku.unattended-host" as never));
-    assert.ok(detected.includes("kuku.vm-kukuvm"));
+    assert.deepEqual(detected, [
+      "kuku.port-mapping",
+      "kuku.mcp-gateway",
+      "kuku.piv-security",
+      "kuku.screen-wall",
+      "kuku.vm-kukuvm",
+    ]);
   });
 
-  void it("ignores retired kuku.unattended-host & kuku.virtual-display entries in persisted state and promotes stale bundled v1.0.0 versions", () => {
+  void it("ignores all 12 retired official plugin entries in persisted state and promotes stale bundled v1.0.0 versions", () => {
+    const retiredIds = [
+      "kuku.expert-tuning",
+      "kuku.unattended-host",
+      "kuku.virtual-display",
+      "kuku.file-tools",
+      "kuku.touch-keymap",
+      "kuku.hotkeys",
+      "kuku.codec-qos",
+      "kuku.host-totp",
+      "kuku.gamepad-vigem",
+      "kuku.mic-uplink",
+      "kuku.power-control",
+      "kuku.labs-gfx",
+    ];
+    for (const id of retiredIds) {
+      assert.equal(isRetiredOfficialPluginId(id), true, `${id} must be marked retired`);
+    }
     const { storage, map } = makeMemoryStorage();
+    const persistedPlugins: Record<string, { installed: boolean; enabled: boolean; version: string }> = {
+      "kuku.terminal": { installed: true, enabled: true, version: "1.0.0" },
+    };
+    for (const id of retiredIds) {
+      persistedPlugins[id] = { installed: true, enabled: true, version: "1.1.0" };
+    }
     map.set(
       "kuku_plugins_state_v1",
       JSON.stringify({
         schemaVersion: 1,
         profile: "offline-full",
-        plugins: {
-          "kuku.unattended-host": { installed: true, enabled: true, version: "1.1.0" },
-          "kuku.virtual-display": { installed: true, enabled: true, version: "1.1.0" },
-          "kuku.terminal": { installed: true, enabled: true, version: "1.0.0" },
-        },
+        plugins: persistedPlugins,
       })
     );
     const store = createPluginRegistryStore(storage, { profile: "offline-full" });
-    assert.equal(store.getPluginState("kuku.unattended-host"), null);
-    assert.equal(store.isPluginEnabled("kuku.unattended-host"), false);
-    assert.equal(store.getPluginState("kuku.virtual-display"), null);
-    assert.equal(store.isPluginEnabled("kuku.virtual-display"), false);
+    for (const id of retiredIds) {
+      assert.equal(store.getPluginState(id), null);
+      assert.equal(store.isPluginEnabled(id), false);
+    }
     assert.equal(store.getPluginState("kuku.terminal")?.version, "1.1.0");
   });
 
-  void it("matches all 17 monorepo plugin manifest.json files when present", () => {
+  void it("matches all 8 retained monorepo plugin manifest.json files when present", () => {
     const here = path.default.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.default.resolve(here, "../../../kuku-plugins/plugins");
     if (!fs.default.existsSync(pluginsRoot)) {
@@ -270,9 +344,26 @@ void describe("PluginRegistry clean-core microkernel", () => {
       },
     });
 
+    store.applyNativeSnapshot({
+      state: {
+        plugins: {
+          "dev.acme.power": { installed: true, enabled: true, version: "1.0.0", source: "market" },
+        },
+      },
+      installedManifests: {
+        "dev.acme.power": {
+          id: "dev.acme.power",
+          version: "1.0.0",
+          publisher: "acme",
+          permissions: ["storage.local"],
+          slots: [],
+          settings_schema: [{ key: "webhook_secret", type: "secret", scope: "host", default: "" }],
+        },
+      },
+    });
     store.enablePlugin("kuku.terminal");
     store.updatePluginConfig("kuku.terminal", { font_size: 18 });
-    store.updatePluginConfig("kuku.power-control", { webhook_secret: "shh" });
+    store.updatePluginConfig("dev.acme.power", { webhook_secret: "shh" });
     store.recordPluginFault("kuku.terminal", "crash-1", 1000);
     store.recordPluginFault("kuku.terminal", "crash-2", 2000);
     store.clearPluginQuarantine("kuku.terminal");
@@ -281,7 +372,7 @@ void describe("PluginRegistry clean-core microkernel", () => {
 
     assert.ok(events.includes("state:kuku.terminal:true:true:false"));
     assert.ok(events.includes("cfg:kuku.terminal:18:"));
-    assert.ok(events.includes("cfg:kuku.power-control::shh"));
+    assert.ok(events.includes("cfg:dev.acme.power::shh"));
     assert.ok(events.includes("fault:kuku.terminal:crash-1"));
     assert.ok(events.includes("fault:kuku.terminal:crash-2"));
     assert.ok(events.includes("clear:kuku.terminal"));
@@ -542,8 +633,8 @@ void describe("PluginRegistry clean-core microkernel", () => {
   });
 
   void it("redirects disabled plugin sections back to devices without touching core sections", () => {
-    const allOff = { fileTools: false, appLauncher: false, screenWall: false };
-    assert.equal(resolveActiveSectionForPlugins("transfer", allOff), "devices");
+    const allOff = { appLauncher: false, screenWall: false };
+    assert.equal(resolveActiveSectionForPlugins("transfer", allOff), "transfer");
     assert.equal(resolveActiveSectionForPlugins("apps", allOff), "devices");
     assert.equal(resolveActiveSectionForPlugins("wall", allOff), "devices");
 
@@ -555,7 +646,7 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(resolveActiveSectionForPlugins("assist", allOff), "assist");
     assert.equal(resolveActiveSectionForPlugins("terminal", allOff), "terminal");
 
-    const allOn = { fileTools: true, appLauncher: true, screenWall: true };
+    const allOn = { appLauncher: true, screenWall: true };
     assert.equal(resolveActiveSectionForPlugins("transfer", allOn), "transfer");
     assert.equal(resolveActiveSectionForPlugins("apps", allOn), "apps");
     assert.equal(resolveActiveSectionForPlugins("wall", allOn), "wall");

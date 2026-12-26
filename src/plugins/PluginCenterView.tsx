@@ -1809,7 +1809,6 @@ export function PluginCenterView({
               const canOpenWorkspace =
                 isEnabled &&
                 (plugin.id === "kuku.screen-wall" ||
-                  plugin.id === "kuku.file-tools" ||
                   plugin.id === "kuku.folder-mapping" ||
                   plugin.id === "kuku.port-mapping" ||
                   plugin.id === "kuku.app-launcher" ||

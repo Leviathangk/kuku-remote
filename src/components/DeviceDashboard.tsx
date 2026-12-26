@@ -1,7 +1,7 @@
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Lock, Power, RefreshCw, Search, SearchX, SquareTerminal, Unplug, X } from "lucide-react";
+import { ChevronDown, Ellipsis, LoaderCircle, Lock, Power, RefreshCw, RotateCcw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -72,8 +72,8 @@ import {
   type WakeOnLanInlineFeedback,
 } from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
-import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
-import { PluginActionQuickRow, PluginActionSlot } from "../plugins/PluginActionSlot";
+import { usePluginsSnapshot } from "../plugins/pluginRegistry";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import {
   isEmulatorHostEnabled,
   isKnownEmulatorHost,
@@ -413,7 +413,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenSecuritySettings,
   } = props;
   const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
-  const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const pluginSnap = usePluginsSnapshot();
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
@@ -646,7 +645,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     | { kind: "cloud"; node: MeshNodeSummary; bucket: HostBucket };
 
   const canWakeCloudNode = (node: MeshNodeSummary): boolean => {
-    if (!powerControlEnabled) return false;
     const marker = markerForDevice({ kind: "cloud", node });
     return canShowWakeButtonForCloudNode(node, marker, {
       hasActiveWebhook: hasActiveDevicePowerWebhook(node.device_id),
@@ -1886,32 +1884,45 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               </Button>
                             )}
                           {primaryTarget && (
-                            <PluginActionSlot
-                              slot="device.row.desktop"
-                              variant="dashboard-row"
-                              ctx={{
-                                t,
-                                deviceId: entry.host.host_id,
-                                online: true,
-                                connected: true,
-                                isDesktop: true,
-                                supportsSecondDisplay: isDesktopTargetSecondDisplayEligible(primaryTarget),
-                                portMappingCount: portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0,
-                                onOpenSecondDisplay: onOpenWirelessSecondDisplay
-                                  ? () => onOpenWirelessSecondDisplay(entry.host.host_id)
-                                  : undefined,
-                                onOpenPortMapping: onOpenPortMapping
-                                  ? () =>
-                                      onOpenPortMapping(entry.host.host_id, {
-                                        autoConnectIfOnline: true,
-                                      })
-                                  : undefined,
-                                onOpenTerminal: () =>
-                                  onSelectConnectedTarget(entry.host, primaryTarget, "terminal"),
-                                onOpenTransfer: () =>
-                                  onSelectConnectedTarget(entry.host, primaryTarget, "transfer"),
-                              }}
-                            />
+                            <>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-btn"
+                                onClick={() =>
+                                  onSelectConnectedTarget(entry.host, primaryTarget, "transfer")
+                                }
+                              >
+                                {t("mobile.tabTools")}
+                              </Button>
+                              <PluginActionSlot
+                                slot="device.row.desktop"
+                                variant="dashboard-row"
+                                ctx={{
+                                  t,
+                                  deviceId: entry.host.host_id,
+                                  online: true,
+                                  connected: true,
+                                  isDesktop: true,
+                                  supportsSecondDisplay: isDesktopTargetSecondDisplayEligible(primaryTarget),
+                                  portMappingCount: portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0,
+                                  onOpenSecondDisplay: onOpenWirelessSecondDisplay
+                                    ? () => onOpenWirelessSecondDisplay(entry.host.host_id)
+                                    : undefined,
+                                  onOpenPortMapping: onOpenPortMapping
+                                    ? () =>
+                                        onOpenPortMapping(entry.host.host_id, {
+                                          autoConnectIfOnline: true,
+                                        })
+                                    : undefined,
+                                  onOpenTerminal: () =>
+                                    onSelectConnectedTarget(entry.host, primaryTarget, "terminal"),
+                                  onOpenTransfer: () =>
+                                    onSelectConnectedTarget(entry.host, primaryTarget, "transfer"),
+                                }}
+                              />
+                            </>
                           )}
                           <Button variant="destructive" size="sm" className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
                             {t("hosts.disconnectBtn")}
@@ -2207,6 +2218,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   onClick={() => onSelectConnectedTarget(entry.host, tg, "stage")}
                                 >
                                   {isActive ? t("hosts.watching") : t("hosts.watchStream")}
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  type="button"
+                                  className="kr-btn"
+                                  onClick={() =>
+                                    onSelectConnectedTarget(entry.host, tg, "transfer")
+                                  }
+                                >
+                                  {t("mobile.tabTools")}
                                 </Button>
                                 <PluginActionSlot
                                   slot="device.row.mobile"
@@ -2674,6 +2696,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   (event.target as HTMLElement).querySelector<HTMLButtonElement>("[data-sheet-close]")?.focus();
                 }}
               >
+                <div className="ku-sheet-handle" aria-hidden="true" />
                 <header className="flex min-w-0 items-center gap-3 border-b px-5 py-4">
                   <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted" aria-hidden="true">
                     <DeviceGlyph marker={markerForDevice(d)} size={20} />
@@ -3003,11 +3026,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         return (
                           <>
                             {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
-                              <PluginActionQuickRow
-                                slot="device.mobile_sheet.quick"
-                                ctx={mobileSheetActionCtx}
-                                leading={
-                                  <Button variant="outline" size="default"
+                              <>
+                                <div
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: mobileSheetActionCtx.onOpenTransfer
+                                      ? "1fr 1fr"
+                                      : "1fr",
+                                    gap: 8,
+                                  }}
+                                >
+                                  <Button
+                                    variant="outline"
+                                    size="default"
                                     type="button"
                                     onClick={() => {
                                       setMobileDetail(null);
@@ -3025,8 +3056,85 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   >
                                     {t("proHome.toolViewMode")}
                                   </Button>
-                                }
-                              />
+                                  {mobileSheetActionCtx.onOpenTransfer && (
+                                    <Button
+                                      variant="outline"
+                                      size="default"
+                                      type="button"
+                                      onClick={() => mobileSheetActionCtx.onOpenTransfer?.()}
+                                    >
+                                      {t("proHome.toolFileTransfer")}
+                                    </Button>
+                                  )}
+                                </div>
+                                <PluginActionSlot
+                                  slot="device.mobile_sheet.quick"
+                                  variant="mobile-sheet-quick"
+                                  ctx={mobileSheetActionCtx}
+                                />
+                              </>
+                            )}
+                            {Boolean(
+                              mobileSheetActionCtx.online &&
+                                mobileSheetActionCtx.isDesktop &&
+                                mobileSheetActionCtx.canControl &&
+                                !mobileSheetActionCtx.isVm
+                            ) && (
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "1fr 1fr",
+                                  gap: 8,
+                                }}
+                              >
+                                {mobileSheetActionCtx.onRequestReboot && (
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
+                                    onClick={() => mobileSheetActionCtx.onRequestReboot?.()}
+                                  >
+                                    <RotateCcw aria-hidden="true" />
+                                    <span>{t("bento.toolReboot")}</span>
+                                  </Button>
+                                )}
+                                {mobileSheetActionCtx.onRequestShutdown && (
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
+                                    onClick={() => mobileSheetActionCtx.onRequestShutdown?.()}
+                                  >
+                                    <Power aria-hidden="true" />
+                                    <span>{t("bento.toolShutdown")}</span>
+                                  </Button>
+                                )}
+                              </div>
+                            )}
+                            {Boolean(
+                              !mobileSheetActionCtx.isVm &&
+                                mobileSheetActionCtx.deviceId &&
+                                mobileSheetActionCtx.onOpenPowerWebhook
+                            ) && (
+                              <Button
+                                variant="outline"
+                                size="default"
+                                type="button"
+                                onClick={() => mobileSheetActionCtx.onOpenPowerWebhook?.()}
+                              >
+                                <Webhook aria-hidden="true" />
+                                <span>{t("powerWebhook.entryBtn")}</span>
+                                {mobileSheetActionCtx.hasPowerWebhook && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="ml-auto px-1.5 py-0 text-[10px]"
+                                  >
+                                    {t("powerWebhook.enabledBadge")}
+                                  </Badge>
+                                )}
+                              </Button>
                             )}
                             <PluginActionSlot
                               slot="device.mobile_sheet.power"
@@ -3365,7 +3473,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onDeleteGroup={deleteGroup}
           onToggleDeviceInGroup={toggleDeviceInGroup}
         />
-        {powerControlEnabled && (
         <PowerWebhookModal
           open={Boolean(webhookModalTarget)}
           onOpenChange={(open) => {
@@ -3377,7 +3484,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onSaved={() => setWebhookRefreshTick((n) => n + 1)}
           t={t}
         />
-        )}
         <AlertDialog
           open={Boolean(powerConfirmAction)}
           onOpenChange={(open) => {

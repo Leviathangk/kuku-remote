@@ -15463,4 +15463,120 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn host_security_json_backward_compat_defaults_and_wol_readiness_gates() {
+        let minimal: PersistedHostSecuritySettings = serde_json::from_str("{}").unwrap();
+        assert!(minimal.dynamic_token_enabled);
+        assert!(minimal.manual_approval_enabled);
+        assert!(!minimal.require_verify_for_same_account);
+        assert!(!minimal.allow_guest_power_control);
+        assert!(!minimal.mcp_allowed);
+        assert!(!minimal.allow_mic_uplink);
+        assert_eq!(minimal.host_totp_mode, kuku_proto::HostTotpMode::Off);
+        assert!(!minimal.require_totp_for_trusted);
+        assert!(!minimal.require_totp_even_with_piv);
+        assert!(!minimal.require_totp_for_same_account);
+        assert!(minimal.allow_host_hybrid_gfx);
+        assert!(minimal.sensitive_app_privacy_shield);
+        assert_eq!(
+            minimal.video_encoder_preference,
+            kuku_remote::win_enc::HostVideoEncoderPreference::default()
+        );
+
+        assert_eq!(
+            normalize_host_filesystem_scope("user_home", "windows"),
+            "user_home"
+        );
+        assert_eq!(
+            normalize_host_filesystem_scope("sandbox_shared", "macos"),
+            "sandbox_shared"
+        );
+        assert_eq!(
+            normalize_host_filesystem_scope("unknown_value", "android"),
+            "sandbox_shared"
+        );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert_eq!(
+            normalize_host_filesystem_scope("", "linux"),
+            "full_filesystem"
+        );
+
+        let mut custom = PersistedHostSecuritySettings {
+            filesystem_scope: "user_home".to_owned(),
+            filesystem_scope_explicit: true,
+            allow_mic_uplink: true,
+            host_totp_mode: kuku_proto::HostTotpMode::PasswordAndTotp,
+            require_totp_for_trusted: true,
+            allow_host_hybrid_gfx: false,
+            video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference {
+                backend: kuku_remote::win_enc::HostVideoEncoderBackendPref::Nvenc,
+                adapter_key: Some("10de:2684:00000000#0".to_owned()),
+                fallback_on_failure: true,
+            },
+            wol_enabled: true,
+            wol_selected_macs: vec!["aa-bb-cc-dd-ee-01".to_owned()],
+            wol_broadcast_addrs: vec!["192.168.1.255".to_owned()],
+            wol_bios_confirmed: true,
+            wol_verified_at_ms: 1_700_000_000_000,
+            wol_verified_macs: vec!["AA:BB:CC:DD:EE:01".to_owned()],
+            wol_verified_os_ready: true,
+            ..PersistedHostSecuritySettings::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: PersistedHostSecuritySettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.filesystem_scope, "user_home");
+        assert!(decoded.filesystem_scope_explicit);
+        assert!(decoded.allow_mic_uplink);
+        assert_eq!(decoded.host_totp_mode, kuku_proto::HostTotpMode::PasswordAndTotp);
+        assert!(decoded.require_totp_for_trusted);
+        assert!(!decoded.allow_host_hybrid_gfx);
+        assert_eq!(
+            decoded.video_encoder_preference.adapter_key.as_deref(),
+            Some("10de:2684:00000000#0")
+        );
+
+        let wol_ready = HostWolConfigState::from_persisted(&decoded);
+        assert_eq!(
+            wol_ready.registration_tuple(),
+            (
+                true,
+                vec!["AA:BB:CC:DD:EE:01".to_owned()],
+                vec!["192.168.1.255".to_owned()],
+            )
+        );
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&[], true)
+                    .unwrap_err()
+                    .contains("wol_macs_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:99".to_owned()], true)
+                    .unwrap_err()
+                    .contains("wol_verification_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:01".to_owned()], false)
+                    .unwrap_err()
+                    .contains("wol_bios_confirm_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:01".to_owned()], true)
+                    .is_ok()
+            );
+        }
+
+        // Changing selected MACs without re-verifying must disarm WoL registration.
+        custom.wol_selected_macs = vec!["AA:BB:CC:DD:EE:02".to_owned()];
+        let wol_mismatch = HostWolConfigState::from_persisted(&custom);
+        assert!(!wol_mismatch.enabled);
+        assert_eq!(wol_mismatch.registration_tuple(), (false, Vec::new(), Vec::new()));
+    }
 }

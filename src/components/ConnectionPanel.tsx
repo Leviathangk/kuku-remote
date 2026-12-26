@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, LoaderCircle, Monitor, Pencil, Radar, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { useCopiedFlag } from "../utils/useCopiedFlag";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -44,6 +45,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
   });
   const [editingSelfName, setEditingSelfName] = useState(false);
   const [selfNameDraft, setSelfNameDraft] = useState("");
+  const { copied: inviteCopied, markCopied: markInviteCopied } = useCopiedFlag(1800);
   const localPeerCodeRaw = privateCloud?.peer_code || "";
   const formattedLocalPeerCode = localPeerCodeRaw
     ? localPeerCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
@@ -63,7 +65,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     const name = remark || rawTitle;
     const isOverlay = isOverlayMeshAddr(addr);
     const isLan = !isOverlay && isLanEndpointAddr(addr);
-    return <div key={deviceId + ":" + addr} className="flex items-center gap-3 border-b py-3 last:border-b-0">
+    return <div key={deviceId + ":" + addr} className="ku-peer-row flex items-center gap-3 border-b py-3 last:border-b-0">
       <Monitor aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
@@ -104,19 +106,21 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
       ? " | " + t("proHome.assistDynCodeLabel") + ": " + agentHostStatus.dynamic_token
       : "";
     const shareTxt = t("proHome.assistLocalIdLabel") + ": " + (localPeerCodeRaw || agentHostStatus?.host_name || "") + codeTxt;
-    if (!navigator.clipboard) return onShowToast(t("desk.copyFailed"));
-    void navigator.clipboard.writeText(shareTxt).then(
-      () => onShowToast(t("proHome.assistCopiedToast")),
+    void copyTextSafe(shareTxt).then(
+      (ok) => {
+        if (ok) markInviteCopied();
+        onShowToast(ok ? t("proHome.assistCopiedToast") : t("desk.copyFailed"));
+      },
       () => onShowToast(t("desk.copyFailed")),
     );
   }
 
   return <section className="ku-connection">
-    <Tabs value={side} onValueChange={changeSide} className="gap-8">
-      <TabsList className="grid h-11 w-full grid-cols-2 p-1" aria-label={t("desk.connectingPanel")}>
+    <Tabs value={side} onValueChange={changeSide} className="gap-7">
+      <TabsList sliding className="ku-conn-tabs grid h-11 w-full grid-cols-2 p-1" aria-label={t("desk.connectingPanel")}>
         <TabsTrigger value="send"><ArrowUpRight />{t("desk.send")}</TabsTrigger>
         <TabsTrigger value="receive"><ArrowDownLeft />{t("desk.receive")}
-          {listening && <span className="size-1.5 rounded-full bg-emerald-600" role="img" aria-label={t("desk.allowState")} />}
+          {listening && <span className="ku-live-dot size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" role="img" aria-label={t("desk.allowState")} />}
         </TabsTrigger>
       </TabsList>
       <TabsContent value="send">
@@ -127,7 +131,13 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             <h2 className="text-sm font-medium">{t("desk.nearby")}</h2>
             {!hasDevices && <p className="mt-1.5 text-[13px] text-muted-foreground">{t("desk.nearbyEmpty")}</p>}
           </div>
-          <Button type="button" variant="outline" disabled={scanning} onClick={onScanLan}>
+          <Button
+            type="button"
+            variant="outline"
+            className={scanning ? "ku-radar-scanning" : undefined}
+            disabled={scanning}
+            onClick={onScanLan}
+          >
             {scanning ? <LoaderCircle className="animate-spin" /> : <Radar />}
             {scanning ? t("hosts.scanningBtn") : t("desk.findLocal")}
           </Button>
@@ -182,7 +192,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
         </div>}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="flex items-center gap-2 font-medium" role="status">
-            <span className={listening ? "size-2 rounded-full bg-emerald-600" : "size-2 rounded-full bg-muted-foreground"} />
+            <span className={listening ? "ku-live-dot size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" : "size-2 rounded-full bg-muted-foreground"} />
             {!agentHostStatus ? t("desk.loading") : !hostAvailable ? t("desk.unavailable") : listening ? t("desk.allowState") : t("desk.pauseState")}
           </p>
           {agentHostStatus?.supported && <Button type="button" variant={listening ? "destructive" : "default"}
@@ -326,11 +336,11 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             </div>
           </div>
         )}
-        <div className="my-5 rounded-xl border px-5 py-4">
+        <div className="ku-conn-card my-5 rounded-xl border px-5 py-4">
           <div className="flex flex-wrap justify-between gap-4">
-            <div>
+            <div className="min-w-0">
               <p className="text-[13px] text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
-              <p className="mt-1 select-text text-2xl font-semibold tracking-wide tabular-nums">{formattedLocalPeerCode}</p>
+              <p className="mt-1 select-text break-all text-2xl font-semibold tracking-wide tabular-nums">{formattedLocalPeerCode}</p>
               {localPeerNotice.kind === "setup" ? (
                 <p className="mt-2 text-xs text-muted-foreground">{t("desk.idSetup")}</p>
               ) : localPeerNotice.kind === "mobile_self_account_only" ? (
@@ -374,7 +384,17 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
           <Separator className="my-4" />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="flex items-center gap-1.5 text-[13px] text-muted-foreground"><ShieldCheck className="size-4" />{t("desk.privacy")}</p>
-            <Button type="button" variant="outline" size="sm" onClick={copyInvite}><Copy />{t("desk.copyInvite")}</Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-copied={inviteCopied ? "true" : undefined}
+              className="ku-ip-chip"
+              onClick={copyInvite}
+            >
+              {inviteCopied ? <Check className="ku-copy-check text-emerald-600 dark:text-emerald-400" /> : <Copy />}
+              {t("desk.copyInvite")}
+            </Button>
           </div>
         </div>
         {agentHostStatus?.supported && <div className="space-y-3 py-3">
@@ -419,6 +439,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
 }
 
 function LanAddress({model:{agentHostStatus, t, onShowToast}}: {model:DesktopSplitHomeProps}) {
+  const { copied: lanCopied, markCopied: markLanCopied } = useCopiedFlag(1800);
   const lanPort = agentHostStatus?.krp_port || 17582;
   const fmtLanHostPort = (ip: string) => (ip.includes(":") && !ip.startsWith("[") ? "["+ip+"]" : ip) + ":" + lanPort;
   const addresses = (agentHostStatus?.local_lan_ips ?? []).map(ip => (ip ?? "").trim()).filter(Boolean).map(fmtLanHostPort);
@@ -427,16 +448,29 @@ function LanAddress({model:{agentHostStatus, t, onShowToast}}: {model:DesktopSpl
   const target = addresses[0] || (host + ":" + lanPort);
   return <Collapsible className="min-w-0 flex-1">
     <CollapsibleTrigger asChild>
-      <Button variant="ghost" size="sm" className="group -ml-2"><ChevronDown className="group-data-[state=open]:rotate-180" />{t("desk.directInfo")}</Button>
+      <Button variant="ghost" size="sm" className="group -ml-2"><ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" />{t("desk.directInfo")}</Button>
     </CollapsibleTrigger>
-    <CollapsibleContent className="flex items-center gap-2 py-2">
+    <CollapsibleContent className="ku-collapsible-body flex items-center gap-2 py-2">
       <div className="min-w-0 flex-1 select-text text-xs break-all">
         {addresses.length && host ? t("kuku.lanDirectInfoValue", {addr: target, host}) : addresses[0] || t("kuku.lanDirectHostOnlyValue",{host,port:lanPort})}
         {addresses.length > 1 && <div className="mt-1 text-muted-foreground">{addresses.slice(1).join(" / ")}</div>}
       </div>
-      <Button type="button" size="icon-sm" variant="outline" aria-label={t("kuku.lanDirectCopyBtn")} onClick={() => {
-        void copyTextSafe(target).then(ok => onShowToast(ok ? t("kuku.lanDirectCopiedToast") : t("desk.copyFailed")));
-      }}><Copy /></Button>
+      <Button
+        type="button"
+        size="icon-sm"
+        variant="outline"
+        data-copied={lanCopied ? "true" : undefined}
+        className="ku-ip-chip"
+        aria-label={t("kuku.lanDirectCopyBtn")}
+        onClick={() => {
+          void copyTextSafe(target).then((ok) => {
+            if (ok) markLanCopied();
+            onShowToast(ok ? t("kuku.lanDirectCopiedToast") : t("desk.copyFailed"));
+          });
+        }}
+      >
+        {lanCopied ? <Check className="ku-copy-check text-emerald-600 dark:text-emerald-400" /> : <Copy />}
+      </Button>
     </CollapsibleContent>
   </Collapsible>;
 }

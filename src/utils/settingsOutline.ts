@@ -120,7 +120,7 @@ export function normalizeCleanSettingsMenu(
     case "extensions":
       return hasEnabledPlugins ? "extensions" : "general";
     case "shortcuts":
-      return hasEnabledPlugins ? "extensions" : "general";
+      return "general";
     default:
       return "general";
   }
@@ -145,33 +145,17 @@ function pluginOutlineIcon(plugin: OfficialPluginDescriptor): SettingsOutlineIco
       return "cpu";
     case "kuku.screen-wall":
       return "monitor";
-    case "kuku.file-tools":
+    case "kuku.folder-mapping":
       return "folder";
-    case "kuku.touch-keymap":
-    case "kuku.gamepad-vigem":
-      return "keyboard";
-    case "kuku.mic-uplink":
-      return "activity";
-    case "kuku.power-control":
-      return "power";
     case "kuku.piv-security":
       return "key";
-    case "kuku.labs-gfx":
-      return "activity";
-    case "kuku.codec-qos":
-      return "sliders";
-    case "kuku.host-totp":
-      return "shield";
-    case "kuku.hotkeys":
-      return "keyboard";
     default:
       return "sliders";
   }
 }
 
 /**
- * Returns the ordered right-side outline sections for the active clean-core settings tab.
- * Fresh installs with 0 enabled plugins expose at most 4 tabs / 9 core cards.
+ * Returns the ordered right-side outline sections for the active 4-tab settings center.
  */
 export function buildDesktopSettingsOutline(
   menu: SettingsOutlineMenuSection,
@@ -179,6 +163,9 @@ export function buildDesktopSettingsOutline(
 ): SettingsOutlineItem[] {
   const hasExtensions = Boolean(flags.enabledPlugins && flags.enabledPlugins.length > 0);
   const resolved = normalizeCleanSettingsMenu(menu, hasExtensions);
+  const showVirtualDisplay =
+    flags.hasVirtualDisplay ??
+    (!flags.isWebRuntime && !flags.isNativeMobilePlatform && flags.agentSupported);
 
   switch (resolved) {
     case "general": {
@@ -202,11 +189,41 @@ export function buildDesktopSettingsOutline(
           icon: "database",
         });
       }
+      if (!flags.isNativeMobilePlatform) {
+        items.push(
+          {
+            id: "sec-shortcuts-custom",
+            labelKey: "desk.secShortcutsCustom",
+            icon: "keyboard",
+          },
+          {
+            id: "sec-general-shortcuts",
+            labelKey: "desk.secGeneralShortcuts",
+            icon: "keyboard",
+          }
+        );
+        if (!flags.isWebRuntime) {
+          items.push({
+            id: "sec-general-bosskey",
+            labelKey: "desk.secGeneralBossKey",
+            icon: "eye-off",
+          });
+        }
+      }
       return items;
     }
 
     case "display": {
-      return [
+      const items: SettingsOutlineItem[] = [];
+      if (showVirtualDisplay) {
+        items.push({
+          id: "sec-display-virtual",
+          labelKey: "desk.secDisplayVirtual",
+          icon: "monitor",
+          badgeTone: flags.virtualDisplayActive ? "online" : undefined,
+        });
+      }
+      items.push(
         {
           id: "sec-display-stage",
           labelKey: "desk.secDisplayStage",
@@ -214,13 +231,35 @@ export function buildDesktopSettingsOutline(
           badgeTone: flags.dataSaverEnabled ? "online" : undefined,
         },
         {
+          id: "sec-display-clipboard-audio",
+          labelKey: "desk.secDisplayClipboardAudio",
+          icon: "sliders",
+        },
+        {
+          id: "sec-display-codec",
+          labelKey: "desk.secDisplayCodec",
+          icon: "cpu",
+        },
+        {
+          id: "sec-general-network-profile",
+          labelKey: "desk.secGeneralNetProfile",
+          icon: "activity",
+        },
+        {
+          id: "sec-general-labs",
+          labelKey: "desk.secDisplayLabs",
+          icon: "sliders",
+          disclosureId: "sec-general-labs",
+        },
+        {
           id: "sec-net-connection",
           labelKey: "plugins.coreNetConnectionCardTitle",
           icon: "network",
           disclosureId: "sec-net-connection",
           badgeTone: flags.privateCloudEnabled ? "online" : undefined,
-        },
-      ];
+        }
+      );
+      return items;
     }
 
     case "security": {
@@ -236,13 +275,36 @@ export function buildDesktopSettingsOutline(
           icon: "key",
           badgeTone: flags.hostListening ? "online" : undefined,
         },
-        {
-          id: "sec-sec-app-lock",
-          labelKey: "kuku.appLockCardTitle",
-          icon: "lock",
-          badgeTone: flags.appLockEnabled ? "online" : undefined,
-        },
       ];
+      if (!flags.isWebRuntime && flags.agentSupported) {
+        items.push({
+          id: "sec-sec-host-totp",
+          labelKey: "desk.secSecHostTotp",
+          icon: "shield",
+          badgeTone: flags.hostTotpEnabled ? "online" : undefined,
+        });
+      }
+      if (flags.agentSupported) {
+        items.push({
+          id: "sec-sec-file-scope",
+          labelKey: "desk.secPermFileScope",
+          icon: "folder",
+        });
+      }
+      if (!flags.isWebRuntime) {
+        items.push({
+          id: "sec-sec-remote-power",
+          labelKey: "desk.secRemotePower",
+          icon: "power",
+          badgeTone: flags.remotePowerActive ? "online" : undefined,
+        });
+      }
+      items.push({
+        id: "sec-sec-app-lock",
+        labelKey: "kuku.appLockCardTitle",
+        icon: "lock",
+        badgeTone: flags.appLockEnabled ? "online" : undefined,
+      });
       return items;
     }
 
@@ -319,6 +381,9 @@ export function buildVisibleSettingsSearchCatalog(
   flags: SettingsOutlineFlags
 ): SettingsSearchCatalogEntry[] {
   const cloudEnabled = flags.cloudEnabled !== false;
+  const showVirtualDisplay =
+    flags.hasVirtualDisplay ??
+    (!flags.isWebRuntime && !flags.isNativeMobilePlatform && flags.agentSupported);
   const entries: SettingsSearchCatalogEntry[] = [
     {
       id: "sec-general-appearance",
@@ -352,6 +417,51 @@ export function buildVisibleSettingsSearchCatalog(
     });
   }
 
+  if (!flags.isNativeMobilePlatform) {
+    entries.push(
+      {
+        id: "sec-shortcuts-custom",
+        menu: "general",
+        labelKey: "desk.secShortcutsCustom",
+        keywordsKey: "desk.searchKwShortcutsCustom",
+        icon: "keyboard",
+        keywords:
+          "shortcuts hotkeys stage hotkey fullscreen topbar monitor switch mouse lock exit stage f11",
+      },
+      {
+        id: "sec-general-shortcuts",
+        menu: "general",
+        labelKey: "desk.secGeneralShortcuts",
+        keywordsKey: "desk.searchKwGeneralShortcuts",
+        icon: "keyboard",
+        keywords:
+          "keymap modifier macWinKeymapMode command ctrl win alt option trackpad gesture double tap ctrl esc hand pan",
+      }
+    );
+    if (!flags.isWebRuntime) {
+      entries.push({
+        id: "sec-general-bosskey",
+        menu: "general",
+        labelKey: "desk.secGeneralBossKey",
+        keywordsKey: "desk.searchKwGeneralBosskey",
+        icon: "eye-off",
+        keywords: "boss key hide window panic hotkey mute audio hide tray",
+      });
+    }
+  }
+
+  if (showVirtualDisplay) {
+    entries.push({
+      id: "sec-display-virtual",
+      menu: "display",
+      labelKey: "desk.secDisplayVirtual",
+      keywordsKey: "desk.searchKwDisplayVirtual",
+      icon: "monitor",
+      keywords:
+        "virtual display headless second screen extend monitor vdd hidpi",
+    });
+  }
+
   entries.push(
     {
       id: "sec-display-stage",
@@ -360,7 +470,44 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwDisplayStage",
       icon: "sliders",
       keywords:
-        "display stage quality preset data saver audio sound clipboard fit window topbar floating ball orientation pip virtual display headless second screen extend monitor vdd",
+        "display stage quality preset data saver fit window topbar floating ball orientation pip",
+    },
+    {
+      id: "sec-display-clipboard-audio",
+      menu: "display",
+      labelKey: "desk.secDisplayClipboardAudio",
+      keywordsKey: "desk.searchKwDisplayClipboardAudio",
+      icon: "sliders",
+      keywords:
+        "smart clipboard file sync clipboardFileSyncEnabled audio sound microphone mic echo suppression gamepad vigem xbox ds4 rumble",
+    },
+    {
+      id: "sec-display-codec",
+      menu: "display",
+      labelKey: "desk.secDisplayCodec",
+      keywordsKey: "desk.searchKwDisplayCodec",
+      icon: "cpu",
+      keywords:
+        "video codec h264 hevc h265 av1 vp9 hardware software decoder encoder nvenc mft gpu adapter d3d11",
+    },
+    {
+      id: "sec-general-network-profile",
+      menu: "display",
+      labelKey: "desk.secGeneralNetProfile",
+      keywordsKey: "desk.searchKwGeneralNetProfile",
+      icon: "activity",
+      keywords:
+        "dynamic balance qos bitrate ceiling lan wan relay mbps bandwidth",
+    },
+    {
+      id: "sec-general-labs",
+      menu: "display",
+      labelKey: "desk.secDisplayLabs",
+      keywordsKey: "desk.searchKwDisplayLabs",
+      disclosureId: "sec-general-labs",
+      icon: "sliders",
+      keywords:
+        "kuku-gfx hybrid lossless tile text sharpening crisp labs experimental",
     },
     {
       id: "sec-net-connection",
@@ -388,16 +535,53 @@ export function buildVisibleSettingsSearchCatalog(
       icon: "key",
       keywords:
         "host shield listening password pin dynamic code privacy blackout lock on exit trusted controller",
-    },
-    {
-      id: "sec-sec-app-lock",
-      menu: "security",
-      labelKey: "kuku.appLockCardTitle",
-      keywordsKey: "desk.searchKwSecAppLock",
-      icon: "lock",
-      keywords: "app lock client lock pin password gesture biometric",
     }
   );
+
+  if (!flags.isWebRuntime && flags.agentSupported) {
+    entries.push({
+      id: "sec-sec-host-totp",
+      menu: "security",
+      labelKey: "desk.secSecHostTotp",
+      keywordsKey: "desk.searchKwSecHostTotp",
+      icon: "shield",
+      keywords:
+        "host totp offline authenticator 2fa otp recovery code connection verification",
+    });
+  }
+
+  if (flags.agentSupported) {
+    entries.push({
+      id: "sec-sec-file-scope",
+      menu: "security",
+      labelKey: "desk.secPermFileScope",
+      keywordsKey: "desk.searchKwPermFileScope",
+      icon: "folder",
+      keywords:
+        "filesystem scope file access sandbox directory allowed paths mcp file read write",
+    });
+  }
+
+  if (!flags.isWebRuntime) {
+    entries.push({
+      id: "sec-sec-remote-power",
+      menu: "security",
+      labelKey: "desk.secRemotePower",
+      keywordsKey: "desk.searchKwSecRemotePower",
+      icon: "power",
+      keywords:
+        "remote power wake on lan wol magic packet nic mac broadcast power webhook reboot shutdown",
+    });
+  }
+
+  entries.push({
+    id: "sec-sec-app-lock",
+    menu: "security",
+    labelKey: "kuku.appLockCardTitle",
+    keywordsKey: "desk.searchKwSecAppLock",
+    icon: "lock",
+    keywords: "app lock client lock pin password gesture biometric",
+  });
 
   if (cloudEnabled) {
     entries.push({

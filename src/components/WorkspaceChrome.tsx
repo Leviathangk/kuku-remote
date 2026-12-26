@@ -1,7 +1,7 @@
 import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
-  CircleUserRound, House, Info, Lock, LogOut, Monitor, MonitorCog,
+  CircleUserRound, Files, House, Info, Lock, LogOut, Monitor, MonitorCog,
   MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Puzzle, RefreshCw, Settings2, ShieldCheck, Sun,
   Unplug, Wrench, LoaderCircle,
 } from "lucide-react";
@@ -30,9 +30,9 @@ import { PluginSlotMount } from "../plugins/PluginSlotMount";
 type T = DesktopSplitHomeProps["t"];
 export type WorkPane = "device" | "manager" | "assist" | "toolbox";
 
-export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive, children }: {
+export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive, collapsed = false, children }: {
   model: DesktopSplitHomeProps; pane: WorkPane; setPane: (next: WorkPane) => void;
-  userTitle: string; onJumpToReceive?: () => void; children: ReactNode;
+  userTitle: string; onJumpToReceive?: () => void; collapsed?: boolean; children: ReactNode;
 }) {
   const { t, activeSection, onChangeSection, account, privateCloud, localAvatar,
     agentHostStatus, onToggleLocalHosting, onRefreshAgentHostStatus,
@@ -74,7 +74,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
     {temporary && <Badge variant="secondary" className="shrink-0">{t("proHome.tempLoginBadge")}</Badge>}
     {signedIn ? <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-4 shrink-0 text-muted-foreground" />}
   </>;
-  return <aside className="ku-rail">
+  return <aside className="ku-rail" aria-hidden={collapsed || undefined} inert={collapsed || undefined}>
     <div className="ku-brand" data-tauri-drag-region>
       <KukuLogo size={29} />
       <span data-tauri-drag-region>{t("app.brand")}</span>
@@ -91,6 +91,17 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
             <Icon className="size-[17px]" /><span className="min-w-0 flex-1 truncate text-left">{label}</span>
           </Button>
         )}
+        <Button
+          type="button"
+          variant="ghost"
+          data-page="transfer"
+          className="ku-nav-action"
+          aria-current={activeSection === "transfer" ? "page" : undefined}
+          onClick={() => onChangeSection(activeSection === "transfer" ? "devices" : "transfer")}
+        >
+          <Files className="size-[17px]" />
+          <span className="min-w-0 flex-1 truncate text-left">{t("proHome.toolbarTransfer")}</span>
+        </Button>
         <PluginActionSlot
           slot="nav.workspace.rail"
           variant="rail"
@@ -138,7 +149,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
             <span
               className={cn(
                 "size-1.5 shrink-0 rounded-full",
-                agentHostStatus?.listening ? "bg-emerald-500" : "bg-muted-foreground"
+                agentHostStatus?.listening ? "ku-live-dot bg-emerald-500" : "bg-muted-foreground"
               )}
               aria-hidden="true"
             />
@@ -275,7 +286,9 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh, railCollaps
       title={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
       onClick={onToggleTheme}
     >
-      {theme === "dark" ? <Sun /> : <Moon />}
+      <span key={theme} className="ku-theme-icon-pop inline-flex items-center justify-center">
+        {theme === "dark" ? <Sun /> : <Moon />}
+      </span>
     </IconAction>
     {cloudEnabled ? model.announcementsButton : null}
     <IconAction title={t("proHome.toolbarHelp")} onClick={onOpenFeedback}><CircleHelp /></IconAction>

@@ -1018,18 +1018,11 @@ pub fn detect_legacy_disk_migrations(data_dir: &Path) -> Vec<String> {
     if data_dir.join("piv-binding.pub.json").is_file() {
         ids.push("kuku.piv-security".to_owned());
     }
-    if data_dir.join("host_totp.enc").is_file() {
-        ids.push("kuku.host-totp".to_owned());
-    }
     if let Ok(sec_raw) = fs::read_to_string(data_dir.join("host_security.json"))
         && let Ok(sec) = serde_json::from_str::<serde_json::Value>(&sec_raw)
+        && sec.get("mcp_allowed").and_then(|v| v.as_bool()) == Some(true)
     {
-        if sec.get("wol_enabled").and_then(|v| v.as_bool()) == Some(true) {
-            ids.push("kuku.power-control".to_owned());
-        }
-        if sec.get("mcp_allowed").and_then(|v| v.as_bool()) == Some(true) {
-            ids.push("kuku.mcp-gateway".to_owned());
-        }
+        ids.push("kuku.mcp-gateway".to_owned());
     }
     ids.sort();
     ids.dedup();
@@ -1395,6 +1388,171 @@ mod tests {
                 .unwrap();
         assert_eq!(after_off.plugins.get("kuku.terminal").map(|e| e.installed), Some(false));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privileged_system_host_lock_blocks_every_plugin_api() {
+        let sys_dir = tmp_dir("SystemHost-svc");
+        assert!(are_plugins_hard_disabled_for_dir(&sys_dir));
+
+        // Pre-seed a fake plugins-state.json on disk to ensure privileged mode still ignores it.
+        let seeded_dir = plugins_root(&sys_dir);
+        fs::create_dir_all(&seeded_dir).unwrap();
+        fs::write(
+            seeded_dir.join(PLUGINS_STATE_FILE),
+            r#"{"schemaVersion":1,"profile":"minimal","plugins":{"kuku.terminal":{"installed":true,"enabled":true,"version":"1.1.0"}}}"#,
+        )
+        .unwrap();
+
+        let snap = get_plugin_host_snapshot(&sys_dir);
+        assert!(snap.hard_disabled);
+        assert!(!snap.dynamic_plugins_allowed);
+        assert!(snap.state.plugins.is_empty());
+        assert!(snap.legacy_migration_candidates.is_empty());
+        assert!(snap.installed_manifests.is_empty());
+
+        assert!(set_plugin_state(&sys_dir, "kuku.terminal", true, true, "1.1.0", "bundled", false).is_err());
+        assert!(get_plugin_isolated_config(&sys_dir, "kuku.terminal").is_err());
+        assert!(
+            save_plugin_isolated_config(
+                &sys_dir,
+                "kuku.terminal",
+                serde_json::Map::new(),
+                BTreeMap::new(),
+            )
+            .is_err()
+        );
+        assert!(record_plugin_fault(&sys_dir, "kuku.terminal", "boom").is_err());
+        assert!(clear_plugin_quarantine(&sys_dir, "kuku.terminal").is_err());
+
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let pk_hex = kuku_proto::hex_encode(sk.verifying_key().as_bytes());
+        let empty_items: Vec<PluginRevocationItem> = Vec::new();
+        let sig = kuku_proto::hex_encode(
+            &sk.sign(&canonical_revocation_payload(1, 1_000, &empty_items))
+                .to_bytes(),
+        );
+        let crl = SignedPluginRevocationList {
+            version: 1,
+            issued_at_ms: 1_000,
+            items: empty_items,
+            signature_hex: sig,
+        };
+        assert!(apply_signed_revocation_list(&sys_dir, &crl, &pk_hex).is_err());
+        assert!(install_verified_kpk_bytes(&sys_dir, b"not-a-zip", &pk_hex, true).is_err());
+        assert_eq!(
+            resolve_kukuplugin_asset(&sys_dir, "GET", "kuku.terminal", "/ui/index.html").status,
+            403
+        );
+        assert!(build_active_plugins_handshake_list(&sys_dir).is_empty());
+
+        let _ = fs::remove_dir_all(&sys_dir);
+    }
+
+    #[test]
+    fn corrupted_state_recovery_config_quotas_fault_window_expiry_and_ext_handshake_bounds() {
+        let dir = tmp_dir("quotas-and-bounds");
+        let p_root = plugins_root(&dir);
+        fs::create_dir_all(&p_root).unwrap();
+        fs::write(p_root.join(PLUGINS_STATE_FILE), b"{corrupted-json").unwrap();
+
+        let snap = get_plugin_host_snapshot(&dir);
+        assert!(!snap.hard_disabled);
+        assert_eq!(snap.state.schema_version, 1);
+        assert!(snap.state.plugins.is_empty());
+
+        // Invalid & traversal plugin IDs are rejected.
+        for bad_id in ["", "../escape", "BadUpper", &"a".repeat(81)] {
+            assert!(
+                set_plugin_state(&dir, bad_id, true, true, "1.0.0", "market", false).is_err(),
+                "expected invalid plugin id '{bad_id}' to fail"
+            );
+        }
+
+        // Oversized plain config (> 256 KiB) is rejected without writing to disk.
+        let mut huge = serde_json::Map::new();
+        huge.insert(
+            "blob".to_owned(),
+            serde_json::Value::String("x".repeat(MAX_PLUGIN_CONFIG_BYTES + 128)),
+        );
+        assert!(save_plugin_isolated_config(&dir, "kuku.terminal", huge, BTreeMap::new()).is_err());
+        assert!(
+            !p_root
+                .join(PLUGINS_CONFIGS_SUBDIR)
+                .join("kuku.terminal.json")
+                .exists()
+        );
+
+        // 2-strike fault window expiry: a 2nd fault after > 5 minutes resets strike count to 1.
+        set_plugin_state(&dir, "dev.alice.expiry", true, true, "1.0.0", "market", false).unwrap();
+        let f1 = record_plugin_fault_at(&dir, "dev.alice.expiry", "err-1", 10_000).unwrap();
+        assert_eq!(f1.fault_count, 1);
+        assert!(!f1.quarantined);
+        let f2 = record_plugin_fault_at(
+            &dir,
+            "dev.alice.expiry",
+            "err-after-window",
+            10_000 + PLUGIN_QUARANTINE_WINDOW_MS + 1,
+        )
+        .unwrap();
+        assert_eq!(f2.fault_count, 1);
+        assert!(!f2.quarantined);
+        assert!(f2.enabled);
+
+        // KRP extension route & signaling byte budget validation.
+        assert!(validate_plugin_ext_route("ext.plugin.kuku.terminal.resize", 512).is_ok());
+        assert!(validate_plugin_ext_route("krp.nonplugin.v1", 64).is_err());
+        assert!(validate_plugin_ext_route("ext.plugin.bad space", 64).is_err());
+        assert!(
+            validate_plugin_ext_route(
+                "ext.plugin.kuku.terminal.resize",
+                kuku_proto::ext::MAX_SIGNAL_EXT_BYTES + 1,
+            )
+            .is_err()
+        );
+
+        // Handshake list caps output strictly within MAX_DIRECTORY_EXT_BYTES and skips disabled/quarantined items.
+        set_plugin_state(&dir, "dev.alice.disabled", true, false, "1.0.0", "market", false)
+            .unwrap();
+        for idx in 0..120 {
+            let pid = format!("dev.bulk.plugin-{idx:03}");
+            set_plugin_state(&dir, &pid, true, true, "1.0.0", "market", false).unwrap();
+        }
+        let hs = build_active_plugins_handshake_list(&dir);
+        assert!(!hs.is_empty());
+        assert!(hs.len() < 120, "handshake list must cap before 120 items");
+        assert!(hs.iter().all(|item| item.id != "dev.alice.disabled" && item.api == HOST_PLUGIN_API_VERSION));
+        let wire_len = serde_json::to_vec(&hs).unwrap().len();
+        assert!(
+            wire_len <= MAX_DIRECTORY_EXT_BYTES,
+            "handshake JSON {wire_len} exceeded {MAX_DIRECTORY_EXT_BYTES}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_legacy_disk_migrations_only_emits_retained_marketplace_plugins() {
+        let dir = tmp_dir("disk-migrations");
+        fs::write(dir.join("port_mapping_rules.json"), r#"[{"id":"r1"}]"#).unwrap();
+        fs::write(dir.join("piv-binding.pub.json"), r#"{"slot":"9a"}"#).unwrap();
+        fs::write(dir.join("host_totp.enc"), b"KHTP\x01dummy").unwrap();
+        fs::write(
+            dir.join("host_security.json"),
+            r#"{"wol_enabled":true,"mcp_allowed":true}"#,
+        )
+        .unwrap();
+
+        let ids = detect_legacy_disk_migrations(&dir);
+        assert_eq!(
+            ids,
+            vec![
+                "kuku.mcp-gateway".to_owned(),
+                "kuku.piv-security".to_owned(),
+                "kuku.port-mapping".to_owned(),
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

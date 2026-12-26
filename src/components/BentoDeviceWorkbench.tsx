@@ -1,14 +1,15 @@
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ArrowUpCircle, ArrowUpRight, Folder, FolderCog, List, Plus, Search } from "lucide-react";
+import { ArrowUpCircle, ArrowUpRight, Download, Folder, FolderCog, FolderOpen, List, Plus, Search, Upload } from "lucide-react";
 import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { useCopiedFlag } from "../utils/useCopiedFlag";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
-  BookOpen, Camera, ChevronRight, CircleHelp, Copy, Ellipsis, Eye, EyeOff,
+  BookOpen, Camera, Check, ChevronRight, CircleHelp, Copy, Ellipsis, Eye, EyeOff,
   History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
   MonitorUp, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
   SquareTerminal, Star, Trash2, Unplug, Video, Webhook,
@@ -643,7 +644,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 
   const appLauncherEnabled = usePluginEnabled("kuku.app-launcher");
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
-  const powerControlEnabled = usePluginEnabled("kuku.power-control");
 
   const routeDeviceId =
     selectedItem.kind === "connected"
@@ -901,7 +901,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedItem.kind === "cloud" ? selectedItem.node : matchedCloudNode;
   const hasConfiguredWol = isNodeWolConfigured(wolSourceNode);
   const canWakeOnLan =
-    powerControlEnabled &&
     selectedItem.kind === "cloud" &&
     canShowWakeButtonForCloudNode(selectedItem.node, marker, {
       hasActiveWebhook: webhookActive,
@@ -1366,6 +1365,25 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       (wakeFeedback.localPacketsSent ?? 0) === 0
   );
   const sendDisabled = !selectedItem.online || Boolean(quickBusyLabel);
+  const { copiedKey: copiedAddrKey, markCopied: markAddrCopied } = useCopiedFlag(1800);
+  const [starPop, setStarPop] = useState(false);
+  const starPopTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (starPopTimerRef.current !== null) window.clearTimeout(starPopTimerRef.current);
+    };
+  }, []);
+
+  const copyAddrWithMorph = (addrKey: string, addrValue: string) => {
+    void copyTextSafe(addrValue).then(
+      (ok) => {
+        if (ok) markAddrCopied(addrKey);
+        onShowToast(ok ? t("desk.copied") : t("desk.copyFailed"));
+      },
+      () => onShowToast(t("desk.copyFailed"))
+    );
+  };
 
   return (
     <div className="ku-device ku-page">
@@ -1383,14 +1401,38 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
           <h2 className="truncate" title={selectedItem.displayTitle}>{selectedItem.displayTitle}</h2>
           <span role="status" className="ku-status">
-            <span className={unavailable ? "bg-muted-foreground/65" : "bg-emerald-600 dark:bg-emerald-400"} />
+            <span
+              className={
+                unavailable
+                  ? "bg-muted-foreground/65"
+                  : isDeviceConnected
+                  ? "ku-live-dot bg-emerald-600 dark:bg-emerald-400"
+                  : "bg-emerald-600 dark:bg-emerald-400"
+              }
+            />
             {status}{!selectedItem.online && offlineAgoText && " · " + offlineAgoText}
           </span>
         </div>
         <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon-sm" title={favoriteLabel} aria-label={favoriteLabel}
-            aria-pressed={selectedItem.favorite} onClick={() => onToggleDeviceFavorite(selectedItem.deviceId)}>
-            <Star fill={selectedItem.favorite?"currentColor":"none"} />
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className={`ku-star-btn${selectedItem.favorite ? " is-starred" : ""}${starPop ? " is-pop" : ""}`}
+            title={favoriteLabel}
+            aria-label={favoriteLabel}
+            aria-pressed={selectedItem.favorite}
+            onClick={() => {
+              setStarPop(false);
+              window.requestAnimationFrame(() => setStarPop(true));
+              if (starPopTimerRef.current !== null) window.clearTimeout(starPopTimerRef.current);
+              starPopTimerRef.current = window.setTimeout(() => {
+                starPopTimerRef.current = null;
+                setStarPop(false);
+              }, 420);
+              onToggleDeviceFavorite(selectedItem.deviceId);
+            }}
+          >
+            <Star fill={selectedItem.favorite ? "currentColor" : "none"} />
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -1405,7 +1447,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   () => onShowToast(t("desk.copyFailed"))
                 );
               }}><Copy />{t("bento.copyDeviceAddr")}</DropdownMenuItem>}
-              {powerControlEnabled && !isVm && Boolean(selectedItem.deviceId) && (
+              {!isVm && Boolean(selectedItem.deviceId) && (
                 <DropdownMenuItem
                   onSelect={() =>
                     setWebhookModalTarget({
@@ -1432,7 +1474,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   <MonitorUp />{t("secondDisplay.shortBtn")}
                 </DropdownMenuItem>
               )}
-              {powerControlEnabled && !unavailable && isDesktop && (
+              {!unavailable && isDesktop && (
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
@@ -1555,7 +1597,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
         <div className="ku-device-actions">
           <Button
-            className="h-11 w-full"
+            className="ku-cta-primary h-11 w-full"
             size="lg"
             disabled={disabled}
             title={
@@ -1622,6 +1664,15 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {!isHeadless && <Button variant="ghost" disabled={unavailable || connecting} onClick={() => handleHeroEnter(true)}>
             <Eye />{t("desk.homeView")}<ChevronRight />
           </Button>}
+          <Button
+            variant="ghost"
+            disabled={!selectedItem.online || Boolean(connecting)}
+            onClick={() => onOpenTransfer(selectedItem)}
+          >
+            <FolderOpen />
+            {t("proHome.toolbarTransfer")}
+            <ChevronRight />
+          </Button>
           <PluginActionSlot
             slot="device.action"
             variant="bento-action"
@@ -1676,7 +1727,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
       </>}
       <Tabs defaultValue="info" className="ku-device-tabs">
-        <TabsList variant="line" className="ku-tabbar">
+        <TabsList sliding className="ku-tabbar ku-segmented-tabbar">
           <TabsTrigger value="info">{t("bento.deviceInfoTitle")}</TabsTrigger>
           <TabsTrigger value="tools">{t("desk.tools")}</TabsTrigger>
           <TabsTrigger value="stats">{t("desk.readerStatus")}</TabsTrigger>
@@ -1695,6 +1746,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               {networkAddressEntries.length >= 2 ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {networkAddressEntries.map((entry) => {
+                    const entryKey = `${entry.kind}:${entry.addr}`;
+                    const isCopied = copiedAddrKey === entryKey;
                     const routeLabel =
                       entry.kind === "overlay"
                         ? "Overlay"
@@ -1709,24 +1762,24 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                         : "WAN";
                     return (
                       <Button
-                        key={`${entry.kind}:${entry.addr}`}
+                        key={entryKey}
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="h-6 px-2 text-xs font-normal gap-1.5"
+                        data-copied={isCopied ? "true" : undefined}
+                        className="ku-ip-chip h-6 px-2 text-xs font-normal gap-1.5"
                         title={t("bento.copyDeviceAddr")}
-                        onClick={() => {
-                          void copyTextSafe(entry.addr).then(
-                            (ok) => onShowToast(ok ? t("desk.copied") : t("desk.copyFailed")),
-                            () => onShowToast(t("desk.copyFailed"))
-                          );
-                        }}
+                        onClick={() => copyAddrWithMorph(entryKey, entry.addr)}
                       >
                         <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                           {routeLabel}
                         </span>
                         <span className="tabular-nums">{formatMaskedIpAddr(entry.addr)}</span>
-                        <Copy className="size-3 opacity-60" />
+                        {isCopied ? (
+                          <Check className="ku-copy-check size-3 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="size-3 opacity-60" />
+                        )}
                       </Button>
                     );
                   })}
@@ -1744,16 +1797,44 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   </Button>
                 </div>
               ) : (
-                <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
-                  aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
+                <div className="inline-flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-copied={copiedAddrKey === "single" ? "true" : undefined}
+                    className="ku-ip-chip h-6 px-2 text-xs font-normal gap-1.5"
+                    title={t("bento.copyDeviceAddr")}
+                    onClick={() => copyAddrWithMorph("single", rawIpAddr)}
+                  >
+                    <span className="tabular-nums">{displayIpAddr}</span>
+                    {copiedAddrKey === "single" ? (
+                      <Check className="ku-copy-check size-3 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="size-3 opacity-60" />
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6"
+                    title={t("bento.toggleIpMaskTitle")}
+                    aria-label={t("bento.toggleIpMaskTitle")}
+                    aria-pressed={maskIp}
+                    onClick={() => setMaskIp((v) => !v)}
+                  >
+                    {maskIp ? <Eye /> : <EyeOff />}
+                  </Button>
+                </div>
               )}
             </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
             {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
               {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}
-            <div>
+            <div className="ku-spec-route">
               <dt>{t("bento.routeModeLabel")}</dt>
               <dd>
-                <div className="inline-flex flex-wrap items-center gap-1">
+                <div className="ku-route-chips inline-flex flex-wrap items-center justify-end gap-1">
                   {(
                     [
                       { mode: "inherit" as DeviceRouteModeOverride, label: t("bento.routeModeInherit") },
@@ -1860,6 +1941,24 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 {t("secondDisplay.shortBtn")}
               </Button>
             )}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={Boolean(sendDisabled)}
+              onClick={() => quickSendFileRef.current?.click()}
+            >
+              <Upload />
+              {t("bento.toolSendFile")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!selectedItem.online || Boolean(connecting)}
+              onClick={() => onOpenTransfer(selectedItem)}
+            >
+              <Download />
+              {t("bento.toolReceiveFile")}
+            </Button>
             <PluginActionSlot
               slot="device.tools_tab"
               variant="bento-tool"
@@ -1916,22 +2015,49 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   <MonitorOff />{t("bento.toolBlackout")}</Button>
               ) : null
             ) : (
-              <PluginActionSlot
-                slot="device.tools_tab.power"
-                variant="bento-tool"
-                ctx={{
-                  t,
-                  deviceId: selectedItem.deviceId,
-                  online: selectedItem.online,
-                  isVm,
-                  supportsPowerControl,
-                  emulatorSupportEnabled,
-                  sendDisabled,
-                  shutdownDisabled: (!selectedItem.online && !isVm) || Boolean(quickBusyLabel),
-                  onRequestReboot: requestReboot,
-                  onRequestShutdown: requestShutdown,
-                }}
-              />
+              <>
+                {(!isVm || emulatorSupportEnabled) && (
+                  <>
+                    <Button
+                      variant="destructive"
+                      disabled={Boolean(sendDisabled)}
+                      title={
+                        !supportsPowerControl && !isVm
+                          ? t("bento.powerUpgradeHostHint")
+                          : t("bento.toolReboot")
+                      }
+                      onClick={requestReboot}
+                    >
+                      <RotateCcw />
+                      {t("bento.toolReboot")}
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)}
+                      onClick={requestShutdown}
+                    >
+                      <Power />
+                      {t("bento.toolShutdown")}
+                    </Button>
+                  </>
+                )}
+                <PluginActionSlot
+                  slot="device.tools_tab.power"
+                  variant="bento-tool"
+                  ctx={{
+                    t,
+                    deviceId: selectedItem.deviceId,
+                    online: selectedItem.online,
+                    isVm,
+                    supportsPowerControl,
+                    emulatorSupportEnabled,
+                    sendDisabled,
+                    shutdownDisabled: (!selectedItem.online && !isVm) || Boolean(quickBusyLabel),
+                    onRequestReboot: requestReboot,
+                    onRequestShutdown: requestShutdown,
+                  }}
+                />
+              </>
             )}
           </div>
         </TabsContent>
@@ -2014,7 +2140,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           <DialogFooter><Button onClick={()=>setGuideModalOpen(false)}>{t("bento.gotItBtn")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
-      {powerControlEnabled && (
       <PowerWebhookModal
         open={Boolean(webhookModalTarget)}
         onOpenChange={(open) => {
@@ -2029,7 +2154,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         }}
         t={t}
       />
-      )}
     </div>
   );
 }
@@ -2094,7 +2218,6 @@ export function WorkbenchDeviceManagerView({
   isDeviceInGroup?: (deviceId: string, groupId: string) => boolean;
   onToggleDeviceInGroup?: (deviceId: string, groupId: string) => void;
 }) {
-  const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const [filter, setFilter] = useState("all");
   const [, setWebhookTick] = useState(0);
   const [webhookModalTarget, setWebhookModalTarget] = useState<{
@@ -2164,7 +2287,6 @@ export function WorkbenchDeviceManagerView({
         : markerCaption(marker, platform);
     const canEnter = item.kind === "bookmark" ? true : (item.online || item.platformKind==="vm") && !paused;
     const itemCanWake =
-      powerControlEnabled &&
       item.kind === "cloud" &&
       canShowWakeButtonForCloudNode(item.node, marker, {
         hasActiveWebhook: hasActiveDevicePowerWebhook(item.deviceId),
@@ -2290,7 +2412,7 @@ export function WorkbenchDeviceManagerView({
               <Power />{t("bento.wolWakeBtn")}
             </DropdownMenuItem>
           )}
-          {powerControlEnabled && item.platformKind !== "vm" && Boolean(item.deviceId) && (
+          {item.platformKind !== "vm" && Boolean(item.deviceId) && (
             <DropdownMenuItem
               onSelect={() =>
                 setWebhookModalTarget({
@@ -2339,6 +2461,13 @@ export function WorkbenchDeviceManagerView({
               <FolderCog />{t("desk.groups")}
             </DropdownMenuItem>
           )}
+          <DropdownMenuItem
+            disabled={!item.online || item.kind === "bookmark"}
+            onSelect={() => onOpenTransfer(item)}
+          >
+            <FolderOpen />
+            <span className="flex-1 truncate">{t("proHome.toolbarTransfer")}</span>
+          </DropdownMenuItem>
           <PluginActionSlot
             slot="device.row.menu"
             variant="bento-dropdown"
@@ -2420,7 +2549,7 @@ export function WorkbenchDeviceManagerView({
         </ToggleGroup>
       </div>
       <Tabs value={effectiveFilter} onValueChange={setFilter}>
-        <TabsList className="ku-tabbar" variant="line" aria-label={t("bento.navDeviceMgr")}>
+        <TabsList sliding className="ku-tabbar" variant="line" aria-label={t("bento.navDeviceMgr")}>
           {filters.map(([key,label,n]) => <TabsTrigger key={key} value={key}>{label}
             <span className="ml-0.5 text-xs font-normal tabular-nums text-muted-foreground">{n}</span>
           </TabsTrigger>)}
@@ -2528,7 +2657,6 @@ export function WorkbenchDeviceManagerView({
             </Table>}
         </TabsContent>
       </Tabs>
-      {powerControlEnabled && (
       <PowerWebhookModal
         open={Boolean(webhookModalTarget)}
         onOpenChange={(open) => {
@@ -2540,7 +2668,6 @@ export function WorkbenchDeviceManagerView({
         onSaved={() => setWebhookTick((v) => v + 1)}
         t={t}
       />
-      )}
     </section>
   );
 }
@@ -2654,26 +2781,48 @@ export function WorkbenchToolboxView({
 
   return (
     <section className="ku-page ku-toolbox">
-      {deviceActions.length > 0 && (
-        <section>
-          <header className="mb-2 flex items-center justify-between gap-3">
-            <h3 className="shrink-0 text-sm font-semibold">{t("desk.deviceTools")}</h3>
-            {selectedItem?.displayTitle && (
-              <span className="truncate text-[13px] text-muted-foreground">
-                {t("desk.onDevice", { device: selectedItem.displayTitle })}
-              </span>
-            )}
-          </header>
-          <ItemGroup className="gap-0 rounded-xl border">
+      <section>
+        <header className="mb-2 flex items-center justify-between gap-3">
+          <h3 className="shrink-0 text-sm font-semibold">{t("desk.deviceTools")}</h3>
+          {selectedItem?.displayTitle && (
+            <span className="truncate text-[13px] text-muted-foreground">
+              {t("desk.onDevice", { device: selectedItem.displayTitle })}
+            </span>
+          )}
+        </header>
+        <ItemGroup className="gap-0 rounded-xl border">
+          <Item role="listitem" className="ku-tool" data-tool="transfer">
+            <ItemMedia className="ku-tool-icon">
+              <FolderOpen className="size-[19px]" />
+            </ItemMedia>
+            <ItemContent>
+              <ItemTitle>{t("proHome.toolFileTransfer")}</ItemTitle>
+              <ItemDescription id="ku-tool-transfer" className="text-[13px]">
+                {t("desk.sendFile")}
+              </ItemDescription>
+            </ItemContent>
+            <ItemActions>
+              <ChevronRight className="size-4 text-muted-foreground" />
+            </ItemActions>
+            <Button
+              type="button"
+              variant="ghost"
+              className="absolute inset-0 size-full hover:bg-transparent"
+              aria-label={t("proHome.toolFileTransfer")}
+              aria-describedby="ku-tool-transfer"
+              onClick={onOpenTransfer}
+            />
+          </Item>
+          {deviceActions.length > 0 && (
             <PluginActionSlot
               slot="nav.workspace.toolbox"
               variant="toolbox-items"
               group="device"
               ctx={toolboxCtx}
             />
-          </ItemGroup>
-        </section>
-      )}
+          )}
+        </ItemGroup>
+      </section>
       {(Boolean(onOpenSecondDisplay) || displayActions.length > 0) && (
         <section>
           <header className="mb-2 flex items-center justify-between gap-3">
