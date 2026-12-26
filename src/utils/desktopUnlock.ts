@@ -10,9 +10,27 @@ export type DesktopUnlockOutcome = "submitted" | "not_ready" | "unpaired";
 export function isDesktopUnlockHostKind(nodeKind: string | undefined | null): boolean {
   return (
     nodeKind === "windows_desktop" ||
+    nodeKind === "mac_os_desktop" ||
     nodeKind === "macos_desktop" ||
     nodeKind === "linux_desktop"
   );
+}
+
+export function buildUpdatedDesktopUnlockPreference(params: {
+  host: string;
+  enabled: boolean;
+  password: string;
+  previous?: DesktopUnlockPreference;
+  unlockPair?: { host: string; key: string } | null;
+}): DesktopUnlockPreference {
+  const { host, enabled, password, previous, unlockPair } = params;
+  const hostKey =
+    enabled && password && unlockPair?.host === host
+      ? previous?.hostKey && password === previous.password
+        ? previous.hostKey
+        : unlockPair.key
+      : undefined;
+  return { enabled, password, hostKey };
 }
 
 type Submit = (

@@ -1,5 +1,6 @@
 import { DecisionDialog } from "./components/DecisionDialog";
 import {
+  buildUpdatedDesktopUnlockPreference,
   isDesktopUnlockHostKind,
   unlockDesktopVerified,
   unlockOnFirstFrame,
@@ -392,9 +393,12 @@ import {
   loadVideoDecoderMode,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
+  isManualMobileStageOrientationLocked,
   resolveDesiredMobileStageOrientation,
   resolveHostPrivacyPreferences,
+  resolveMobileStageOrientationSessionKey,
   saveVideoDecoderMode,
+  shouldResetMobileStageOrientationLock,
   type VideoDecoderMode,
   resolveInitialStageDisplayPrefs,
   resolveIsStageMobile,
@@ -17841,6 +17845,12 @@ export default function App() {
   const sessionTargetKey = `${activeHost?.host_id ?? ""}::${activeTarget?.id ?? ""}`;
   const sessionTargetKeyRef = useRef<string>(sessionTargetKey);
   sessionTargetKeyRef.current = sessionTargetKey;
+  const stageOrientationSessionKey = resolveMobileStageOrientationSessionKey({
+    hostId: activeHost?.host_id,
+    connected: activeHost?.connected,
+  });
+  const stageOrientationSessionKeyRef = useRef<string>(stageOrientationSessionKey);
+  stageOrientationSessionKeyRef.current = stageOrientationSessionKey;
 
   const applyMobileStageOrientation = useCallback(
     (targetOrient: MobileNativeOrientationCommand, explicitCssFallbackDeg?: CssStageRotationDeg) => {
@@ -17951,7 +17961,7 @@ export default function App() {
     }
     const currentlyNativeLandscape =
       typeof window !== "undefined" && window.innerWidth > window.innerHeight;
-    manualStageOrientationSessionRef.current = sessionTargetKeyRef.current;
+    manualStageOrientationSessionRef.current = stageOrientationSessionKeyRef.current || null;
 
     if (nativeOrientationSupportedRef.current === false) {
       // Pure CSS fallback (mobile web browser when viewport stays in portrait):
@@ -22120,8 +22130,13 @@ export default function App() {
     const inActiveStage = Boolean(
       (activeSection === "stage" || Boolean(standaloneReq)) && activeHost?.connected
     );
-    if (prevStageOrientSessionKeyRef.current !== sessionTargetKey) {
-      prevStageOrientSessionKeyRef.current = sessionTargetKey;
+    if (
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: prevStageOrientSessionKeyRef.current,
+        nextSessionKey: stageOrientationSessionKey,
+      })
+    ) {
+      prevStageOrientSessionKeyRef.current = stageOrientationSessionKey;
       manualStageOrientationSessionRef.current = null;
       lastAppliedStageOrientRef.current = null;
       hasObservedNativeLandscapeInSessionRef.current =
@@ -22154,7 +22169,12 @@ export default function App() {
       return;
     }
     if (!activeTarget) return;
-    if (manualStageOrientationSessionRef.current === sessionTargetKey) {
+    if (
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualStageOrientationSessionRef.current,
+        currentSessionKey: stageOrientationSessionKey,
+      })
+    ) {
       return;
     }
     const isDesktopTarget = Boolean(
@@ -22183,7 +22203,7 @@ export default function App() {
     standaloneReq,
     activeHost?.connected,
     activeTarget,
-    sessionTargetKey,
+    stageOrientationSessionKey,
     stageShortcutPrefs.mobileDefaultOrientation,
     streamStats.w,
     streamStats.h,
@@ -22675,10 +22695,14 @@ export default function App() {
         setAutoUnlockMap((prev) => {
           const host = activeHost.host_id;
           const previous = prev[host];
-          const hostKey = enabled && password && unlockPair?.host === host
-            ? (password !== previous?.password ? unlockPair.key : previous?.hostKey)
-            : undefined;
-          const next = { ...prev, [host]: { enabled, password, hostKey } };
+          const updated = buildUpdatedDesktopUnlockPreference({
+            host,
+            enabled,
+            password,
+            previous,
+            unlockPair,
+          });
+          const next = { ...prev, [host]: updated };
           try {
             window.localStorage.setItem("kuku-remote-auto-unlock-v1", JSON.stringify(next));
           } catch {

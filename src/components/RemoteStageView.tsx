@@ -84,6 +84,11 @@ import {
   type StageViewportState,
 } from "../utils/stageViewportEngine";
 import { KukuLogo, OfflineScreenArt } from "./Icons";
+import {
+  createSignalBarsStabilityState,
+  stabilizeSignalBars,
+  type SignalBarsStabilityState,
+} from "../utils/signalBarsStability";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -1148,6 +1153,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const qualityPresetRef = useRef<StreamQualityPreset>(qualityPreset);
   qualityPresetRef.current = qualityPreset;
   const hostSupportsHiDpiMapRef = useRef<Record<string, boolean>>({});
+  const signalBarsStabilityRef = useRef<SignalBarsStabilityState>(
+    createSignalBarsStabilityState()
+  );
   const onDisplayResolutionAppliedRef = useRef(onDisplayResolutionApplied);
   onDisplayResolutionAppliedRef.current = onDisplayResolutionApplied;
   const onChangeStageScaleModeRef = useRef(onChangeStageScaleMode);
@@ -5364,18 +5372,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
                         pipelineDiag?.sessionState === "degraded")
                   );
-                  const signalBars: 1 | 2 | 3 =
-                    !activeHost.connected ||
-                    streamStale ||
-                    effRtt > 150 ||
-                    (autoEquilibriumTier >= 4 &&
-                      (effRtt > 90 || pipelineDiag?.sessionState === "degraded"))
-                      ? 1
-                      : effRtt >= 65 ||
-                        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
-                        pipelineDiag?.sessionState === "degraded"
-                      ? 2
-                      : 3;
+                  const stabilizedSignal = stabilizeSignalBars({
+                    state: signalBarsStabilityRef.current,
+                    input: {
+                      connected: activeHost.connected,
+                      streamStale,
+                      effRttMs: effRtt,
+                      autoEquilibriumTier,
+                      sessionState: pipelineDiag?.sessionState,
+                    },
+                    nowMs: typeof performance !== "undefined" ? performance.now() : Date.now(),
+                    sessionKey: activeHost.host_id,
+                  });
+                  signalBarsStabilityRef.current = stabilizedSignal.nextState;
+                  const signalBars = stabilizedSignal.bars;
                   const signalColor =
                     signalBars === 1 ? "#ef4444" : signalBars === 2 ? "#f59e0b" : "#22c55e";
                   const isTopHudCollapsed =

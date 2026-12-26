@@ -1403,13 +1403,19 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
         let mut bound_phys = false;
         if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
-            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if allow_if_pin && crate::discovery::should_bypass_tun_for_v4(v4) {
-                    crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
-                } else {
-                    None
-                }
-            });
+            let phys_cand = if allow_if_pin {
+                crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
+                    if crate::discovery::should_bypass_tun_for_v4(v4) {
+                        crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(
+                            v4,
+                        )
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             if let Some((local_v4, if_idx)) = phys_cand {
                 let sref = socket2::SockRef::from(&s2);
                 if allow_if_pin {

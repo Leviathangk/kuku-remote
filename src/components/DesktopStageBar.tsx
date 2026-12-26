@@ -13,6 +13,11 @@ import {
 import { KrSelect } from "./KrSelect";
 import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { isDesktopUnlockHostKind } from "../utils/desktopUnlock";
+import {
+  createSignalBarsStabilityState,
+  stabilizeSignalBars,
+  type SignalBarsStabilityState,
+} from "../utils/signalBarsStability";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   AccountSessionView,
@@ -716,6 +721,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     startLeftPx: number;
   }>({ active: false, moved: false, pointerId: -1, startX: 0, startLeftPx: 0 });
   const rttHistoryRef = useRef<number[]>([]);
+  const signalBarsStabilityRef = useRef<SignalBarsStabilityState>(
+    createSignalBarsStabilityState()
+  );
   const [copiedTelem, setCopiedTelem] = useState(false);
   const [deviceRouteMode, setDeviceRouteMode] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
@@ -1592,17 +1600,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       : effRtt;
   const maxRtt = rttSamples.reduce((m, v) => (v > m ? v : m), effRtt);
   // Decoupled link health indicator: artificial auto-equilibrium tiers on a healthy relay no longer force red bars.
-  const signalBars: 1 | 2 | 3 =
-    !activeHost?.connected ||
-    streamStale ||
-    effRtt > 150 ||
-    (autoEquilibriumTier >= 4 && (effRtt > 90 || pipelineDiag?.sessionState === "degraded"))
-      ? 1
-      : effRtt >= 65 ||
-        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
-        pipelineDiag?.sessionState === "degraded"
-      ? 2
-      : 3;
+  const stabilizedSignal = stabilizeSignalBars({
+    state: signalBarsStabilityRef.current,
+    input: {
+      connected: Boolean(activeHost?.connected),
+      streamStale,
+      effRttMs: effRtt,
+      autoEquilibriumTier,
+      sessionState: pipelineDiag?.sessionState,
+    },
+    nowMs: typeof performance !== "undefined" ? performance.now() : Date.now(),
+    sessionKey: activeHost?.host_id ?? "",
+  });
+  signalBarsStabilityRef.current = stabilizedSignal.nextState;
+  const signalBars = stabilizedSignal.bars;
   const signalColor =
     signalBars === 1 ? "#E63E2A" : signalBars === 2 ? "#D97706" : "#33DD36";
 

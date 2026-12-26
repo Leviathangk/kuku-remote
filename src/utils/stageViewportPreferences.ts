@@ -607,6 +607,37 @@ export function resolveDesiredMobileStageOrientation(params: {
   return params.isDesktopTarget ? "auto_landscape" : "auto";
 }
 
+/**
+ * Scope key for mobile manual stage orientation lock.
+ * Keyed only by connected host ID (excluding monitor/target ID) so switching displays
+ * on the same host preserves manual landscape/portrait rotation, while disconnecting
+ * or switching to a different host resets the manual lock cleanly (#111 Bug 2).
+ */
+export function resolveMobileStageOrientationSessionKey(params: {
+  hostId?: string | null;
+  connected?: boolean;
+}): string {
+  if (!params.connected) return "";
+  return params.hostId?.trim() ?? "";
+}
+
+export function shouldResetMobileStageOrientationLock(params: {
+  previousSessionKey: string;
+  nextSessionKey: string;
+}): boolean {
+  return params.previousSessionKey !== params.nextSessionKey;
+}
+
+export function isManualMobileStageOrientationLocked(params: {
+  manualLockSessionKey: string | null;
+  currentSessionKey: string;
+}): boolean {
+  return (
+    Boolean(params.currentSessionKey) &&
+    params.manualLockSessionKey === params.currentSessionKey
+  );
+}
+
 type StoredStageShortcutPreferences = Partial<StageShortcutPreferences> & {
   keepConnectionOnStageExitExplicit?: boolean;
 };

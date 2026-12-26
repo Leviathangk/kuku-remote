@@ -36,6 +36,7 @@ import {
   detectWinToMacModifierPreset,
   hasDuplicateWinToMacModifierTargets,
   isDesktopTopBarEffectivelyPinned,
+  isManualMobileStageOrientationLocked,
   loadHostPrivacyPreferencesMap,
   loadMobileAutoHideToolbar,
   loadMobileAutoVddOnAspectMismatch,
@@ -43,6 +44,8 @@ import {
   loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadPreferYuv444,
+  resolveMobileStageOrientationSessionKey,
+  shouldResetMobileStageOrientationLock,
   loadVideoDecoderMode,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
@@ -1123,5 +1126,79 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(changed, true);
     assert.equal(resolveInitialStageDisplayPrefs("linux-host").qualityPreset, "p1080");
     assert.equal(loadVideoDecoderMode("linux-host"), "software");
+  });
+
+  void it("preserves mobile manual orientation lock across same-host monitor switches and resets on host change or disconnect", () => {
+    const hostAMonitor1Key = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: true,
+    });
+    const hostAMonitor2Key = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: true,
+    });
+    assert.equal(hostAMonitor1Key, "host-a");
+    assert.equal(hostAMonitor2Key, "host-a");
+
+    // User manually rotated to landscape while on Host A Monitor 1
+    let manualLockKey: string | null = hostAMonitor1Key;
+
+    // Switching to Monitor 2 on Host A must NOT reset manual orientation lock
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor1Key,
+        nextSessionKey: hostAMonitor2Key,
+      }),
+      false
+    );
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: hostAMonitor2Key,
+      }),
+      true
+    );
+
+    // Switching to a different host resets the manual orientation lock
+    const hostBKey = resolveMobileStageOrientationSessionKey({
+      hostId: "host-b",
+      connected: true,
+    });
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor2Key,
+        nextSessionKey: hostBKey,
+      }),
+      true
+    );
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: hostBKey,
+      }),
+      false
+    );
+
+    // Disconnecting produces an empty key that resets and never falsely matches null/empty
+    const disconnectedKey = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: false,
+    });
+    assert.equal(disconnectedKey, "");
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor2Key,
+        nextSessionKey: disconnectedKey,
+      }),
+      true
+    );
+    manualLockKey = "";
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: disconnectedKey,
+      }),
+      false
+    );
   });
 });

@@ -1687,6 +1687,9 @@ struct HostUdpSessionSlot {
     cipher: Arc<KrpUdpCipher>,
     peer_addr: std::sync::RwLock<Option<SocketAddr>>,
     last_rx_elapsed_ns: AtomicU64,
+    last_confirmed_rx_elapsed_ns: AtomicU64,
+    last_video_tx_elapsed_ns: AtomicU64,
+    unconfirmed_probe_streak: std::sync::atomic::AtomicU8,
     max_rx_seq: AtomicU64,
     /// Dedicated monotonic sequence watermark for pure hover (`OP_INPUT_POINTER_MOUSE` `0->0`)
     /// so `OP_VIDEO_ACK` bursts sharing `wire_seq` never drop valid hover packets (`#101`).
@@ -1719,6 +1722,40 @@ impl HostUdpSessionSlot {
     #[inline]
     fn has_recent_rx(&self, max_age: Duration) -> bool {
         let last_ns = self.last_rx_elapsed_ns.load(Ordering::Relaxed);
+        if last_ns == NEVER_SEEN_NS {
+            return false;
+        }
+        let cur_ns = self.now_elapsed_ns();
+        Duration::from_nanos(cur_ns.saturating_sub(last_ns)) < max_age
+    }
+
+    #[inline]
+    fn mark_confirmed_rx(&self) {
+        self.last_confirmed_rx_elapsed_ns
+            .store(self.now_elapsed_ns(), Ordering::Relaxed);
+        self.unconfirmed_probe_streak.store(0, Ordering::Relaxed);
+        self.rx_confirmed.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn has_recent_confirmed_rx(&self, max_age: Duration) -> bool {
+        let last_ns = self.last_confirmed_rx_elapsed_ns.load(Ordering::Relaxed);
+        if last_ns == NEVER_SEEN_NS {
+            return false;
+        }
+        let cur_ns = self.now_elapsed_ns();
+        Duration::from_nanos(cur_ns.saturating_sub(last_ns)) < max_age
+    }
+
+    #[inline]
+    fn record_video_tx(&self) {
+        self.last_video_tx_elapsed_ns
+            .store(self.now_elapsed_ns(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn has_recent_video_tx(&self, max_age: Duration) -> bool {
+        let last_ns = self.last_video_tx_elapsed_ns.load(Ordering::Relaxed);
         if last_ns == NEVER_SEEN_NS {
             return false;
         }
@@ -2143,7 +2180,7 @@ impl HostUdpSessionHandle {
         self.slot
             .last_rx_elapsed_ns
             .store(self.slot.now_elapsed_ns(), Ordering::Relaxed);
-        self.slot.rx_confirmed.store(true, Ordering::Relaxed);
+        self.slot.mark_confirmed_rx();
     }
 
     /// Returns the currently authenticated peer `SocketAddr` if the session is active.
@@ -2252,14 +2289,16 @@ impl HostUdpSessionHandle {
         );
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
-        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
+        let lan_loss_active = is_lan_peer && fec_group_size > 0;
+        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !lan_loss_active;
         // Loss-gated adaptive FEC: when measured loss is 0, keep delta frames at 0% overhead
         // and only attach light 1-in-10 parity on large (>= 28-chunk) IDRs; disable speculative
         // parity bloat on narrowband <= 6 Mbps links (`docs/33` §4).
-        let effective_fec = compute_effective_fec_group_size(
+        let effective_fec = compute_effective_fec_group_size_for_srtt(
             narrowband_link,
             crate::net_profile::active_network_profile().fec_enabled,
             clean_low_rtt_lan,
+            srtt_ms,
             encoded.len(),
             fec_group_size,
         );
@@ -2322,7 +2361,6 @@ impl HostUdpSessionHandle {
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
         let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
-        let lan_loss_active = is_lan_peer && fec_group_size > 0;
         let fast_burst_cap = if lan_loss_active {
             8
         } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 6 && !exceeds_sndbuf_half {
@@ -2385,7 +2423,7 @@ impl HostUdpSessionHandle {
                     let elapsed = pace_started.elapsed();
                     if elapsed < max_pace_budget
                         && let Some(wait) = target_elapsed.checked_sub(elapsed)
-                        && wait >= Duration::from_millis(1)
+                        && wait >= Duration::from_micros(500)
                     {
                         tokio::time::sleep(wait.min(max_pace_budget.saturating_sub(elapsed)))
                             .await;
@@ -2404,6 +2442,7 @@ impl HostUdpSessionHandle {
                 }
             }
         }
+        self.slot.record_video_tx();
         true
     }
 }
@@ -2448,10 +2487,11 @@ fn compute_udp_pacing_params_for_sndbuf(
 }
 
 #[inline]
-fn compute_effective_fec_group_size(
+fn compute_effective_fec_group_size_for_srtt(
     narrowband_link: bool,
     fec_enabled: bool,
     clean_low_rtt_lan: bool,
+    srtt_ms: u32,
     encoded_len: usize,
     fec_group_size: u8,
 ) -> u8 {
@@ -2473,9 +2513,37 @@ fn compute_effective_fec_group_size(
         } else {
             0
         }
+    } else if fec_enabled
+        && clean_low_rtt_lan
+        && fec_group_size == 0
+        && srtt_ms >= 5
+        && encoded_len >= MAX_UDP_VIDEO_CHUNK * 48
+    {
+        // Wi-Fi LAN (`5..9ms` SRTT) giant 2K/4K IDRs (`>= 48` chunks): keep lightweight 10%
+        // proactive FEC so single-burst Wi-Fi drops recover locally instead of stalling on PLI.
+        10
     } else {
         fec_group_size
     }
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_effective_fec_group_size(
+    narrowband_link: bool,
+    fec_enabled: bool,
+    clean_low_rtt_lan: bool,
+    encoded_len: usize,
+    fec_group_size: u8,
+) -> u8 {
+    compute_effective_fec_group_size_for_srtt(
+        narrowband_link,
+        fec_enabled,
+        clean_low_rtt_lan,
+        0,
+        encoded_len,
+        fec_group_size,
+    )
 }
 
 #[inline]
@@ -2499,8 +2567,10 @@ fn compute_udp_pacing_stride(
         32
     } else if !is_lan_peer {
         6
-    } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 10 {
+    } else if is_lan_peer && srtt_ms > 0 && srtt_ms <= 5 {
         16
+    } else if is_lan_peer && (6..10).contains(&srtt_ms) {
+        12
     } else {
         // Elevated/high/unmeasured-RTT LAN (`srtt_ms == 0 || srtt_ms >= 10`) paces in 8-dgram
         // micro-bursts so userspace TUN / Wi-Fi queues drain cleanly without IDR burst drops.
@@ -2519,19 +2589,26 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     lan_loss_active: bool,
 ) -> (u64, Duration) {
     if is_lan_peer && lan_loss_active && srtt_ms > 0 {
-        let pace_bps = (u64::from(cur_bps) * 2).clamp(24_000_000, 64_000_000);
+        let pace_bps = (u64::from(cur_bps) * 5 / 4).clamp(16_000_000, 40_000_000);
         let stride = 8u64;
         let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
-        let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, 2_800);
-        return (pace_us, Duration::from_millis(12));
+        let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, 4_500);
+        return (pace_us, Duration::from_millis(25));
     }
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
-    let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
+    let wifi_lan_large_idr =
+        is_lan_peer && (6..10).contains(&srtt_ms) && !exceeds_sndbuf_half && total_dgrams > 64;
+    let low_rtt_lan =
+        is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half && !wifi_lan_large_idr;
     let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half;
     let elevated_rtt_lan = is_lan_peer && (10..30).contains(&srtt_ms);
     let pace_bps = if lan_sndbuf_fast {
         400_000_000u64
+    } else if wifi_lan_large_idr {
+        // 6..=9ms Wi-Fi LAN giant IDRs (>64 datagrams): pace at 64 Mbps across up to 12ms
+        // instead of abandoning pacing at 5ms and overflowing AP / Android RX rings.
+        64_000_000u64
     } else if low_rtt_lan {
         96_000_000u64
     } else if elevated_rtt_lan {
@@ -2559,6 +2636,8 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
         8_000
     } else if lan_sndbuf_fast {
         1_200
+    } else if wifi_lan_large_idr {
+        2_000
     } else if low_rtt_lan {
         900
     } else {
@@ -2571,7 +2650,9 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     } else {
         raw_pace_us
     };
-    let max_pace_budget = if low_rtt_lan {
+    let max_pace_budget = if wifi_lan_large_idr {
+        Duration::from_millis(12)
+    } else if low_rtt_lan {
         Duration::from_millis(5)
     } else if lan_sndbuf_fast {
         Duration::from_millis(10)
@@ -4209,21 +4290,32 @@ impl HostUdpMux {
         if let Some(ref m) = self.relay_meter {
             m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        let had_recent_flow = slot.has_recent_rx(Duration::from_millis(5000));
+        let had_recent_confirmed_flow = slot.has_recent_confirmed_rx(Duration::from_millis(5000));
+        let had_recent_video_tx = slot.has_recent_video_tx(Duration::from_millis(5000));
         slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
         match kind {
             UDP_PKT_PROBE => {
                 if plain.len() >= 9 {
                     if plain[8] != 0 {
-                        slot.rx_confirmed.store(true, Ordering::Relaxed);
-                    } else if is_newest_seq && !had_recent_flow {
-                        // Only clear `rx_confirmed` when the channel has genuinely stalled;
-                        // never tear down a live UDP stream on reordered or duplicate probes!
-                        slot.rx_confirmed.store(false, Ordering::Relaxed);
+                        slot.mark_confirmed_rx();
+                    } else if is_newest_seq {
+                        let streak = slot
+                            .unconfirmed_probe_streak
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
+                        // Only clear `rx_confirmed` when confirmed flow has genuinely stalled
+                        // (repeated 2s `rx_ok=false` recovery probes do NOT refresh
+                        // `last_confirmed_rx_elapsed_ns`) OR when repeated (`>= 2`) `rx_ok=false`
+                        // probes arrive while the host is NOT actively transmitting UDP video.
+                        // A single transient out-of-order probe during active confirmed flow still
+                        // preserves the live UDP stream!
+                        if !had_recent_confirmed_flow || (streak >= 2 && !had_recent_video_tx) {
+                            slot.rx_confirmed.store(false, Ordering::Relaxed);
+                        }
                     }
                 } else if plain.len() >= 8 {
                     // Legacy 8-byte probe client (`44B` wire)
-                    slot.rx_confirmed.store(true, Ordering::Relaxed);
+                    slot.mark_confirmed_rx();
                 } else {
                     return;
                 }
@@ -4253,7 +4345,7 @@ impl HostUdpMux {
                 }
             }
             UDP_PKT_CTRL_INPUT => {
-                slot.rx_confirmed.store(true, Ordering::Relaxed);
+                slot.mark_confirmed_rx();
                 if is_pure_hover_udp_ctrl(plain)
                     && !accept_hover_udp_seq(&slot.last_hover_udp_seq, wire_seq)
                 {
@@ -4262,7 +4354,7 @@ impl HostUdpMux {
                 let _ = slot.inbound_tx.send(plain.to_vec());
             }
             UDP_PKT_VIDEO_NACK => {
-                slot.rx_confirmed.store(true, Ordering::Relaxed);
+                slot.mark_confirmed_rx();
                 if let Some((fseq, indices)) = decode_video_nack_payload(plain) {
                     let now = Instant::now();
                     let mut rtx_pkts: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
@@ -4329,6 +4421,9 @@ impl HostUdpMux {
             cipher,
             peer_addr: std::sync::RwLock::new(None),
             last_rx_elapsed_ns: AtomicU64::new(NEVER_SEEN_NS),
+            last_confirmed_rx_elapsed_ns: AtomicU64::new(NEVER_SEEN_NS),
+            last_video_tx_elapsed_ns: AtomicU64::new(NEVER_SEEN_NS),
+            unconfirmed_probe_streak: std::sync::atomic::AtomicU8::new(0),
             max_rx_seq: AtomicU64::new(0),
             last_hover_udp_seq: AtomicU64::new(u64::MAX),
             rx_confirmed: std::sync::atomic::AtomicBool::new(false),
@@ -5565,9 +5660,14 @@ mod tests {
             budget_22ms >= Duration::from_millis(25),
             "22ms routed LAN must not use 5ms burst budget, got {budget_22ms:?}"
         );
-        // True <10ms local LAN stays in the 5ms fast path.
-        let (_, budget_8ms) = compute_udp_pacing_params(true, 8, 24_000_000, 150);
-        assert_eq!(budget_8ms, Duration::from_millis(5));
+        // Clean <=5ms wired LAN and small (<=64 dgrams) 6..=9ms Wi-Fi frames stay in the 5ms fast path,
+        // while giant (>64 dgrams) 6..=9ms Wi-Fi IDRs pace smoothly over 12ms at 64 Mbps.
+        let (_, budget_4ms) = compute_udp_pacing_params(true, 4, 24_000_000, 150);
+        assert_eq!(budget_4ms, Duration::from_millis(5));
+        let (_, budget_8ms_small) = compute_udp_pacing_params(true, 8, 24_000_000, 48);
+        assert_eq!(budget_8ms_small, Duration::from_millis(5));
+        let (_, budget_8ms_giant) = compute_udp_pacing_params(true, 8, 24_000_000, 150);
+        assert_eq!(budget_8ms_giant, Duration::from_millis(12));
 
         // Initial unconfirmed PMTU probe keeps full UDP_PROBE_PLAIN_LEN echo; confirmed keepalive is 16B
         let mut probe_unconfirmed = vec![0u8; UDP_PROBE_PLAIN_LEN];
@@ -5904,12 +6004,12 @@ mod tests {
             true,
         );
         assert_eq!(budget_clean, Duration::from_millis(10));
-        assert_eq!(budget_loss, Duration::from_millis(12));
+        assert_eq!(budget_loss, Duration::from_millis(25));
         assert!(
             pace_loss > pace_clean,
             "loss-active campus LAN pacing must slow down burst cadence (clean={pace_clean}us, loss={pace_loss}us)"
         );
-        assert!((200..=2_800).contains(&pace_loss));
+        assert!((1_500..=4_500).contains(&pace_loss));
 
         // Non-loss path delegates identically
         let (pace_legacy, budget_legacy) = compute_udp_pacing_params_for_sndbuf(
@@ -5921,6 +6021,154 @@ mod tests {
             212_992,
         );
         assert_eq!((pace_legacy, budget_legacy), (pace_clean, budget_clean));
+    }
+
+    #[test]
+    fn lan_loss_active_smooth_pacing_at_9ms_and_16ms_and_fec_preservation() {
+        // When LAN loss is active (`lan_loss_active == true`), both 9ms and 16ms LAN links MUST
+        // pace smoothly at 1.25x target clamped to 16..40 Mbps with a real 25ms budget (stride=8).
+        for srtt_ms in [9u32, 16u32] {
+            assert_eq!(compute_udp_pacing_stride(true, srtt_ms, false, true), 8);
+            let (pace_24m, budget_24m) = compute_udp_pacing_params_for_sndbuf_with_loss(
+                true,
+                srtt_ms,
+                24_000_000,
+                160,
+                160 * 1024,
+                212_992,
+                true,
+            );
+            assert_eq!(budget_24m, Duration::from_millis(25));
+            assert!(
+                (2_000..=2_300).contains(&pace_24m),
+                "srtt={srtt_ms}ms 24Mbps loss-active LAN should pace ~2150us (30Mbps), got {pace_24m}us"
+            );
+
+            let (pace_48m, budget_48m) = compute_udp_pacing_params_for_sndbuf_with_loss(
+                true,
+                srtt_ms,
+                48_000_000,
+                160,
+                160 * 1024,
+                212_992,
+                true,
+            );
+            assert_eq!(budget_48m, Duration::from_millis(25));
+            assert!(
+                (1_550..=1_700).contains(&pace_48m),
+                "srtt={srtt_ms}ms 48Mbps loss-active LAN should clamp at 40Mbps (~1612us), got {pace_48m}us"
+            );
+        }
+
+        // `clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !lan_loss_active`:
+        // when `lan_loss_active == true` at `srtt_ms = 9`, `clean_low_rtt_lan` is false so large
+        // IDRs keep strengthened FEC (`<= 4`) instead of disabling speculative IDR FEC.
+        let large_idr_len = MAX_UDP_VIDEO_CHUNK * 40;
+        assert_eq!(
+            compute_effective_fec_group_size(false, true, false, large_idr_len, 8),
+            4
+        );
+    }
+
+    #[test]
+    fn wifi_lan_6_to_9ms_giant_idr_uses_12ms_64mbps_pacing_and_proactive_fec() {
+        for srtt_ms in [6u32, 9u32] {
+            assert_eq!(compute_udp_pacing_stride(true, srtt_ms, false, false), 12);
+            let (pace_giant, budget_giant) = compute_udp_pacing_params(true, srtt_ms, 24_000_000, 150);
+            assert_eq!(budget_giant, Duration::from_millis(12));
+            assert!(
+                (1_450..=1_600).contains(&pace_giant),
+                "srtt={srtt_ms}ms Wi-Fi giant IDR should pace ~1512us/12dgrams (64 Mbps), got {pace_giant}us"
+            );
+
+            let (_, budget_small) = compute_udp_pacing_params(true, srtt_ms, 24_000_000, 64);
+            assert_eq!(budget_small, Duration::from_millis(5));
+        }
+
+        // Ultra-clean <=5ms wired LAN keeps 16-dgram / 5ms budget and 0% speculative FEC even on giant IDRs.
+        assert_eq!(compute_udp_pacing_stride(true, 4, false, false), 16);
+        let (_, budget_wired) = compute_udp_pacing_params(true, 4, 24_000_000, 150);
+        assert_eq!(budget_wired, Duration::from_millis(5));
+
+        let below_giant = MAX_UDP_VIDEO_CHUNK * 48 - 1;
+        let giant_idr = MAX_UDP_VIDEO_CHUNK * 48;
+        assert_eq!(
+            compute_effective_fec_group_size_for_srtt(false, true, true, 4, giant_idr, 0),
+            0,
+            "clean <5ms wired LAN must keep 0% speculative FEC"
+        );
+        for srtt_ms in [5u32, 6u32, 9u32] {
+            assert_eq!(
+                compute_effective_fec_group_size_for_srtt(false, true, true, srtt_ms, below_giant, 0),
+                0,
+                "srtt={srtt_ms}ms Wi-Fi LAN non-giant frames stay at 0% FEC"
+            );
+            assert_eq!(
+                compute_effective_fec_group_size_for_srtt(false, true, true, srtt_ms, giant_idr, 0),
+                10,
+                "srtt={srtt_ms}ms Wi-Fi LAN giant (>=48-chunk) IDRs must keep 10% proactive FEC"
+            );
+            assert_eq!(
+                compute_effective_fec_group_size_for_srtt(false, false, true, srtt_ms, giant_idr, 0),
+                0,
+                "FEC disabled profile must return 0"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_unconfirmed_probes_without_video_tx_clear_rx_confirmed() {
+        let mux = HostUdpMux::bind_matching("127.0.0.1".parse().unwrap(), 0)
+            .expect("bind HostUdpMux");
+        let host_addr = mux.socket.local_addr().unwrap();
+        let (key, _, _) = generate_udp_session_key();
+        let (handle, _urx) = mux.register_session(&key).expect("register_session");
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let mut rx_buf = [0u8; 2048];
+
+        // 1. Confirm session via `rx_ok = true`.
+        let p_ok = seal_client_probe_with_rx_state(&client_cipher, 10, true).unwrap();
+        client_sock.send_to(&p_ok, host_addr).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(handle.is_active());
+
+        // 2. Single transient `rx_ok = false` probe right after confirmed flow MUST NOT tear down.
+        let p_un1 = seal_client_probe_with_rx_state(&client_cipher, 20, false).unwrap();
+        client_sock.send_to(&p_un1, host_addr).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            handle.is_active(),
+            "single transient unconfirmed probe must preserve active handle"
+        );
+
+        // 3. Second consecutive `rx_ok = false` probe while host is NOT transmitting UDP video
+        //    (`!has_recent_video_tx`) clears `rx_confirmed` so host stops blind UDP retries.
+        let p_un2 = seal_client_probe_with_rx_state(&client_cipher, 30, false).unwrap();
+        client_sock.send_to(&p_un2, host_addr).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !handle.is_active(),
+            "repeated unconfirmed probes without host UDP video TX must clear rx_confirmed"
+        );
+
+        // 4. Subsequent `rx_ok = true` cleanly re-confirms the handle.
+        let p_ok2 = seal_client_probe_with_rx_state(&client_cipher, 40, true).unwrap();
+        client_sock.send_to(&p_ok2, host_addr).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(handle.is_active());
     }
 
     #[test]

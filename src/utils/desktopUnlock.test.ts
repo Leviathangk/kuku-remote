@@ -1,4 +1,5 @@
 import {
+  buildUpdatedDesktopUnlockPreference,
   isDesktopUnlockHostKind,
   unlockDesktopVerified,
   unlockOnFirstFrame,
@@ -23,6 +24,7 @@ const assert: NodeAssertStrict = (await import(NODE_ASSERT_SPEC)) as NodeAssertS
 describe("desktopUnlock", () => {
   it("matches only desktop host node kinds", () => {
     assert.equal(isDesktopUnlockHostKind("windows_desktop"), true);
+    assert.equal(isDesktopUnlockHostKind("mac_os_desktop"), true);
     assert.equal(isDesktopUnlockHostKind("macos_desktop"), true);
     assert.equal(isDesktopUnlockHostKind("linux_desktop"), true);
     assert.equal(isDesktopUnlockHostKind("android_phone"), false);
@@ -30,6 +32,105 @@ describe("desktopUnlock", () => {
     assert.equal(isDesktopUnlockHostKind("kukuvm_instance"), false);
     assert.equal(isDesktopUnlockHostKind(undefined), false);
     assert.equal(isDesktopUnlockHostKind(null), false);
+  });
+
+  it("binds and re-binds hostKey cleanly across toggle OFF->ON and password edits", () => {
+    const pair = { host: "h1", key: "pk1" };
+    // Initial enable binds unlockPair.key
+    const enabled = buildUpdatedDesktopUnlockPreference({
+      host: "h1",
+      enabled: true,
+      password: "secret",
+      previous: undefined,
+      unlockPair: pair,
+    });
+    assert.deepEqual(enabled, { enabled: true, password: "secret", hostKey: "pk1" });
+
+    // Toggling OFF drops hostKey while keeping stored password text
+    const disabled = buildUpdatedDesktopUnlockPreference({
+      host: "h1",
+      enabled: false,
+      password: "secret",
+      previous: enabled,
+      unlockPair: pair,
+    });
+    assert.deepEqual(disabled, { enabled: false, password: "secret", hostKey: undefined });
+
+    // Toggling back ON with unchanged password MUST re-bind unlockPair.key (#111 Bug 1B)
+    const reEnabled = buildUpdatedDesktopUnlockPreference({
+      host: "h1",
+      enabled: true,
+      password: "secret",
+      previous: disabled,
+      unlockPair: pair,
+    });
+    assert.deepEqual(reEnabled, { enabled: true, password: "secret", hostKey: "pk1" });
+
+    // Legacy entry without hostKey binds unlockPair.key upon explicit re-save
+    const legacyResaved = buildUpdatedDesktopUnlockPreference({
+      host: "h1",
+      enabled: true,
+      password: "secret",
+      previous: { enabled: true, password: "secret" },
+      unlockPair: pair,
+    });
+    assert.deepEqual(legacyResaved, { enabled: true, password: "secret", hostKey: "pk1" });
+
+    // Unchanged password with an already-bound hostKey preserves the previously bound key
+    const unchangedBound = buildUpdatedDesktopUnlockPreference({
+      host: "h1",
+      enabled: true,
+      password: "secret",
+      previous: reEnabled,
+      unlockPair: { host: "h1", key: "pk2" },
+    });
+    assert.deepEqual(unchangedBound, { enabled: true, password: "secret", hostKey: "pk1" });
+
+    // Changing the password re-binds to the current unlockPair.key
+    const passwordChanged = buildUpdatedDesktopUnlockPreference({
+      host: "h1",
+      enabled: true,
+      password: "new-secret",
+      previous: reEnabled,
+      unlockPair: { host: "h1", key: "pk2" },
+    });
+    assert.deepEqual(passwordChanged, {
+      enabled: true,
+      password: "new-secret",
+      hostKey: "pk2",
+    });
+
+    // Unpaired, mismatched host, or empty password leaves hostKey undefined
+    assert.equal(
+      buildUpdatedDesktopUnlockPreference({
+        host: "h1",
+        enabled: true,
+        password: "secret",
+        previous: undefined,
+        unlockPair: null,
+      }).hostKey,
+      undefined
+    );
+    assert.equal(
+      buildUpdatedDesktopUnlockPreference({
+        host: "h1",
+        enabled: true,
+        password: "secret",
+        previous: undefined,
+        unlockPair: { host: "other-host", key: "pk1" },
+      }).hostKey,
+      undefined
+    );
+    assert.equal(
+      buildUpdatedDesktopUnlockPreference({
+        host: "h1",
+        enabled: true,
+        password: "",
+        previous: reEnabled,
+        unlockPair: pair,
+      }).hostKey,
+      undefined
+    );
   });
 
   it("skips auto-unlock when disabled, unpaired, or empty", async () => {

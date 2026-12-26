@@ -2970,6 +2970,40 @@ fn should_clear_udp_active_on_reliable_video(now_ms: u64, act_ms: u64, last_v_ms
     baseline_ms > 0 && now_ms.saturating_sub(baseline_ms) >= 1_000
 }
 
+/// Strict single-writer ownership gate for `live_rtt_ms`:
+/// - `UDP_PKT_PROBE_ACK` owns `live_rtt_ms` ONLY while UDP is actively carrying media (not in
+///   a relay UDP-demotion window and not superseded by active reliable TCP video).
+/// - Whenever this returns `false`, `WsFrame::Pong` is the sole writer of `live_rtt_ms`,
+///   preventing 2s UDP recovery probes (`10ms`) from ping-ponging against TCP-HoL Pong RTT
+///   (`80-250ms`) during TCP demotion.
+#[inline]
+fn should_udp_probe_ack_write_live_rtt(
+    udp_active: bool,
+    via_relay: bool,
+    demoted_until_ms: u64,
+    now_ms: u64,
+    last_udp_v_ms: u64,
+    last_tcp_v_ms: u64,
+) -> bool {
+    udp_active
+        && !(via_relay && should_skip_udp_rebind(demoted_until_ms, now_ms))
+        && !is_reliable_stream_video_active(now_ms, last_udp_v_ms, last_tcp_v_ms)
+}
+
+#[inline]
+fn smooth_ws_pong_rtt_ms(prev: u32, sample_ms: u32) -> u32 {
+    let smoothed = if prev == 0 {
+        sample_ms
+    } else if sample_ms > prev {
+        // Damp single-frame TCP head-of-line spikes (`10ms -> 180ms`) so one large IDR on TCP
+        // never slams the RTT indicator orange/red on a single Pong sample.
+        (prev.saturating_mul(4).saturating_add(sample_ms)) / 5
+    } else {
+        (prev.saturating_mul(3).saturating_add(sample_ms)) / 4
+    };
+    smoothed.max(1)
+}
+
 #[inline]
 fn can_activate_udp_on_packet(
     is_udp_video_pkt: bool,
@@ -5127,6 +5161,8 @@ impl KrpRemoteClient {
                                 }
                                 if let Some(reason) = demote_reason {
                                     sub_track.udp_video_stall_ticks = 0;
+                                    preconfirm_demoted = true;
+                                    preconfirm_no_idr_ticks = 0;
                                     let (udp_demote_round, demoted_until) =
                                         demote_track.on_demote(cli_bh.via_relay, now_ms);
                                     cli_bh.udp_demote_round.store(
@@ -5723,7 +5759,16 @@ impl KrpRemoteClient {
                                 let cur_us = session_started_at.elapsed().as_micros() as u64;
                                 if cur_us >= sent_us {
                                     let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
-                                    cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                    if should_udp_probe_ack_write_live_rtt(
+                                        cli_udp.udp_active.load(Ordering::Relaxed),
+                                        cli_udp.via_relay,
+                                        demoted_until,
+                                        cur_mono_ms,
+                                        cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed),
+                                        cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed),
+                                    ) {
+                                        cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                    }
                                 }
                                 let prev_confirm =
                                     last_probe_ack_confirm_ms.load(Ordering::Relaxed);
@@ -6395,24 +6440,22 @@ impl KrpRemoteClient {
                             let demoted_until_ms = client_reader
                                 .udp_video_demoted_until_ms
                                 .load(Ordering::Relaxed);
-                            let udp_inactive_or_demoted =
-                                !client_reader.udp_active.load(Ordering::Relaxed)
-                                    || (client_reader.via_relay
-                                        && should_skip_udp_rebind(demoted_until_ms, now_ms));
-                            if udp_inactive_or_demoted
+                            let ws_owns_live_rtt = !should_udp_probe_ack_write_live_rtt(
+                                client_reader.udp_active.load(Ordering::Relaxed),
+                                client_reader.via_relay,
+                                demoted_until_ms,
+                                now_ms,
+                                client_reader.last_udp_video_rx_ms.load(Ordering::Relaxed),
+                                client_reader.last_tcp_video_rx_ms.load(Ordering::Relaxed),
+                            );
+                            if ws_owns_live_rtt
                                 && let Some(rtt_ms) = decode_ws_pong_rtt_ms(&payload, now_ms)
                             {
                                 let prev = client_reader.live_rtt_ms.load(Ordering::Relaxed);
-                                let smoothed = if prev == 0 {
-                                    rtt_ms
-                                } else if rtt_ms < prev {
-                                    (prev + rtt_ms) / 2
-                                } else {
-                                    (prev * 3 + rtt_ms) / 4
-                                };
+                                let smoothed = smooth_ws_pong_rtt_ms(prev, rtt_ms);
                                 client_reader
                                     .live_rtt_ms
-                                    .store(smoothed.max(1), Ordering::Relaxed);
+                                    .store(smoothed, Ordering::Relaxed);
                             }
                             continue;
                         }
@@ -8077,6 +8120,12 @@ impl KrpRemoteClient {
             let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
             if should_clear_udp_active_on_reliable_video(now_ms, act_ms, last_v_ms) {
                 self.udp_active.store(false, Ordering::Relaxed);
+                let _ = self.udp_demote_round.compare_exchange(
+                    0,
+                    1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
                 self.set_all_stores_striped_tcp_mode(self.multi_lane_relay);
                 self.clear_all_stores_reasm_inflight();
             }
@@ -15526,5 +15575,41 @@ mod tests {
         c2.disconnect();
         let _ = shut_tx.send(true);
         let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn single_writer_live_rtt_ownership_and_ws_pong_spike_damping() {
+        // When UDP is inactive (e.g. host or client demoted video to TCP), `UDP_PKT_PROBE_ACK`
+        // MUST NOT overwrite `live_rtt_ms`; `WsFrame::Pong` is the sole writer.
+        assert!(!should_udp_probe_ack_write_live_rtt(
+            false, false, 0, 10_000, 1_000, 9_900
+        ));
+        // Even on idle pure TCP before any video arrives, `WsFrame::Pong` owns `live_rtt_ms`.
+        assert!(!should_udp_probe_ack_write_live_rtt(
+            false, false, 0, 10_000, 0, 0
+        ));
+        // During the brief window where `udp_active` is still true while host has autonomously
+        // switched to reliable TCP video, `UDP_PKT_PROBE_ACK` yields ownership to `WsFrame::Pong`.
+        assert!(!should_udp_probe_ack_write_live_rtt(
+            true, false, 0, 10_000, 5_000, 9_900
+        ));
+        // During relay demotion cooldown, `WsFrame::Pong` owns `live_rtt_ms`.
+        assert!(!should_udp_probe_ack_write_live_rtt(
+            true, true, 20_000, 10_000, 9_900, 1_000
+        ));
+        // On a healthy active UDP session, `UDP_PKT_PROBE_ACK` is the sole writer.
+        assert!(should_udp_probe_ack_write_live_rtt(
+            true, false, 0, 10_000, 9_900, 1_000
+        ));
+        assert!(should_udp_probe_ack_write_live_rtt(
+            true, true, 5_000, 10_000, 9_900, 1_000
+        ));
+
+        // Single TCP-HoL spike (`10ms -> 180ms`) is damped smoothly instead of jumping straight
+        // into orange/red in one Pong sample, and decay is also smooth.
+        assert_eq!(smooth_ws_pong_rtt_ms(0, 14), 14);
+        assert_eq!(smooth_ws_pong_rtt_ms(10, 180), 44);
+        assert_eq!(smooth_ws_pong_rtt_ms(44, 12), 36);
+        assert_eq!(smooth_ws_pong_rtt_ms(1, 0), 1);
     }
 }

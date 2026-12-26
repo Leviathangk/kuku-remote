@@ -6174,19 +6174,38 @@ pub fn desktop_unlock_identity(
     unlock_identity(&client, &host_id)
 }
 
-fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
-    if client.host_id != host_id
-        || !client.e2ee_active
-        || client.effective_encryption_mode != kuku_proto::DirectCipherMode::Full
-    {
+fn resolve_unlock_identity(
+    client_host_id: &str,
+    requested_host_id: &str,
+    e2ee_active: bool,
+    _effective_encryption_mode: kuku_proto::DirectCipherMode,
+    pinned_key: Option<String>,
+    verify_pinned: impl FnOnce(&str) -> Result<(), String>,
+) -> Option<String> {
+    // Control RPCs (including `org.kukuvm.desktop-unlock.v1`) ALWAYS traverse `0x7F` Full
+    // ChaCha20-Poly1305 AEAD whenever `e2ee_active == true` (enforced by `server.rs`
+    // `frame_is_full_aead`); `DirectCipherMode::{Weak, None}` applies exclusively to bulk
+    // media/file chunks on direct LAN/P2P links (`shared/kuku-proto/src/lib.rs`).
+    if client_host_id != requested_host_id || !e2ee_active {
         return None;
     }
-    let key = kuku_remote::get_global_pinned_host_key(host_id)?;
+    let key = pinned_key?;
     if key.trim().is_empty() {
         return None;
     }
-    client.verify_pinned_host_identity(&key).ok()?;
+    verify_pinned(&key).ok()?;
     Some(key)
+}
+
+fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
+    resolve_unlock_identity(
+        &client.host_id,
+        host_id,
+        client.e2ee_active,
+        client.effective_encryption_mode,
+        kuku_remote::get_global_pinned_host_key(host_id),
+        |key| client.verify_pinned_host_identity(key),
+    )
 }
 
 struct ZeroizingString(String);
@@ -16920,6 +16939,93 @@ mod cross_window_stage_pointer_tests {
                 "192.168.1.10:17582".to_owned(),
                 "203.0.113.99:17582".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn unlock_identity_allows_weak_direct_cipher_when_e2ee_active_and_pinned() {
+        let pinned = "a".repeat(64);
+        for mode in [
+            kuku_proto::DirectCipherMode::Full,
+            kuku_proto::DirectCipherMode::Weak,
+            kuku_proto::DirectCipherMode::None,
+        ] {
+            let got = resolve_unlock_identity(
+                "host-lan-1",
+                "host-lan-1",
+                true,
+                mode,
+                Some(pinned.clone()),
+                |k| {
+                    assert_eq!(k, pinned);
+                    Ok(())
+                },
+            );
+            assert_eq!(got.as_deref(), Some(pinned.as_str()), "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn unlock_identity_rejects_inactive_e2ee_mismatched_host_or_unverified_pubkey() {
+        let pinned = "b".repeat(64);
+        // !e2ee_active must still fail closed even if DirectCipherMode::Full.
+        assert_eq!(
+            resolve_unlock_identity(
+                "host-1",
+                "host-1",
+                false,
+                kuku_proto::DirectCipherMode::Full,
+                Some(pinned.clone()),
+                |_| Ok(()),
+            ),
+            None
+        );
+        // Mismatched host_id must fail closed.
+        assert_eq!(
+            resolve_unlock_identity(
+                "host-1",
+                "host-2",
+                true,
+                kuku_proto::DirectCipherMode::Weak,
+                Some(pinned.clone()),
+                |_| Ok(()),
+            ),
+            None
+        );
+        // Missing or whitespace-only pinned host key must fail closed.
+        assert_eq!(
+            resolve_unlock_identity(
+                "host-1",
+                "host-1",
+                true,
+                kuku_proto::DirectCipherMode::Weak,
+                None,
+                |_| Ok(()),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_unlock_identity(
+                "host-1",
+                "host-1",
+                true,
+                kuku_proto::DirectCipherMode::Weak,
+                Some("   ".to_owned()),
+                |_| Ok(()),
+            ),
+            None
+        );
+        // Unverified / missing host_pubkey from verify_pinned_host_identity must fail closed.
+        assert_eq!(
+            resolve_unlock_identity(
+                "host-1",
+                "host-1",
+                true,
+                kuku_proto::DirectCipherMode::Weak,
+                Some(pinned),
+                |_| Err("HOST_IDENTITY_MISMATCH".into()),
+            ),
+            None
         );
     }
 }

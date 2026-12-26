@@ -9934,10 +9934,10 @@ async fn serve_krp_ws_stream(
                                 && let Some(ref mux) = udp_mux
                                 && mux.relay_info.is_none()
                             {
-                                mux.send_post_tcp_udp_pinhole_burst(std::net::SocketAddr::new(
-                                    ip.to_canonical(),
-                                    port,
-                                ));
+                                mux.send_post_tcp_udp_pinhole_burst_with_ifindex(
+                                    std::net::SocketAddr::new(ip.to_canonical(), port),
+                                    session_preferred_v4_ifindex,
+                                );
                             }
                             if prev_sub.is_none() && subscribed_target.is_some() {
                                 let udp_active =
@@ -16460,26 +16460,31 @@ async fn handle_rpc_text(
             Vec::new()
         }
         KrpRpcRequest::SetHostCursorHidden { target_id, hidden } => {
+            *last_sent_cursor = None;
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.set_host_cursor_hidden(&tid, hidden)).await
-            {
-                Ok(Ok(())) => {
-                    *last_sent_cursor = None;
-                    vec![KrpRpcMessage::ActionOk {
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                let res =
+                    tokio::task::spawn_blocking(move || b.set_host_cursor_hidden(&tid, hidden))
+                        .await;
+                let msg = match res {
+                    Ok(Ok(())) => KrpRpcMessage::ActionOk {
                         action: "set_host_cursor_hidden".into(),
                         detail: if hidden { "hidden" } else { "visible" }.into(),
-                    }]
-                }
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "HIDE_CURSOR_FAILED".into(),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+                    },
+                    Ok(Err(message)) => KrpRpcMessage::Error {
+                        code: "HIDE_CURSOR_FAILED".into(),
+                        message,
+                    },
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::CaptureThumbnail {
             target_id,
@@ -17173,29 +17178,26 @@ async fn handle_rpc_text(
             {
                 let b_seed = Arc::clone(backend);
                 let tid_seed = tid.clone();
-                let epoch_before = last_pushed_clipboard
-                    .lock()
-                    .map(|g| g.write_epoch)
-                    .unwrap_or(0);
-                if let Ok(Some(snap)) = tokio::task::spawn_blocking(move || {
-                    b_seed.get_clipboard_bundle_full_ex(&tid_seed, false)
-                })
-                .await
-                    && let Ok(mut g) = last_pushed_clipboard.lock()
-                    && g.write_in_flight == 0
-                    && g.write_epoch == epoch_before
-                {
-                    g.fingerprint = ClipboardFingerprint {
-                        seq: snap.seq,
-                        text: snap.text.unwrap_or_default(),
-                        files: snap.files,
-                        image_hash: snap
-                            .image_png
-                            .as_deref()
-                            .filter(|p| validate_clipboard_png_bytes(p).is_ok())
-                            .map(sha256_bytes_32),
-                    };
-                }
+                let cache_seed = Arc::clone(last_pushed_clipboard);
+                let epoch_before = cache_seed.lock().map(|g| g.write_epoch).unwrap_or(0);
+                tokio::task::spawn_blocking(move || {
+                    if let Some(snap) = b_seed.get_clipboard_bundle_full_ex(&tid_seed, false)
+                        && let Ok(mut g) = cache_seed.lock()
+                        && g.write_in_flight == 0
+                        && g.write_epoch == epoch_before
+                    {
+                        g.fingerprint = ClipboardFingerprint {
+                            seq: snap.seq,
+                            text: snap.text.unwrap_or_default(),
+                            files: snap.files,
+                            image_hash: snap
+                                .image_png
+                                .as_deref()
+                                .filter(|p| validate_clipboard_png_bytes(p).is_ok())
+                                .map(sha256_bytes_32),
+                        };
+                    }
+                });
             }
             vec![KrpRpcMessage::ActionOk {
                 action: "set_auto_clipboard".into(),
@@ -19705,6 +19707,7 @@ pub(crate) struct VideoQosController {
     consecutive_bad_samples: u8,
     mild_overuse_streak: u8,
     congested_streak: u8,
+    telemetry_delay_streak: u8,
     in_active_congestion: bool,
     severe_cut_in_burst: bool,
     ratio_good_samples: u8,
@@ -19886,6 +19889,7 @@ impl VideoQosController {
             consecutive_bad_samples: 0,
             mild_overuse_streak: 0,
             congested_streak: 0,
+            telemetry_delay_streak: 0,
             in_active_congestion: false,
             severe_cut_in_burst: false,
             ratio_good_samples: 0,
@@ -20287,6 +20291,7 @@ impl VideoQosController {
         self.consecutive_bad_samples = 0;
         self.mild_overuse_streak = 0;
         self.congested_streak = 0;
+        self.telemetry_delay_streak = 0;
         self.in_active_congestion = false;
         self.severe_cut_in_burst = false;
         self.ratio_good_samples = 0;
@@ -20709,8 +20714,8 @@ impl VideoQosController {
     }
 
     /// Returns `true` ONLY when the current link is verified abundant, low-RTT, and uncongested
-    /// (`LanDirect <8ms`, proven `PrivateCloudRelay >=35M <12ms`, or proven `WanP2pDirect >=40M <20ms`).
-    /// `OfficialRelay`, Data Saver, user caps, unprobed links, and congested/TCP-demoted links
+    /// (`LanDirect <5ms`, proven `PrivateCloudRelay >=35M <12ms`, or proven `WanP2pDirect >=40M <20ms`).
+    /// `OfficialRelay`, Data Saver, user caps, unprobed links, and congested/TCP links
     /// always return `false` so compression stays maximized.
     fn is_abundant_network_for_profile(
         &self,
@@ -20721,6 +20726,7 @@ impl VideoQosController {
             || user_cap.is_some()
             || self.in_active_congestion
             || self.tcp_demoted
+            || self.tcp_video_active
             || self.congested_streak > 0
             || self.mild_overuse_streak > 0
             || self.last_queue_delay_ms >= 12.0
@@ -20731,7 +20737,7 @@ impl VideoQosController {
         match profile {
             QosLinkProfile::LanDirect => {
                 self.srtt_ms > 0.0
-                    && self.srtt_ms < 8.0
+                    && self.srtt_ms < 5.0
                     && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 40_000_000.0)
             }
             QosLinkProfile::PrivateCloudRelay => {
@@ -20921,9 +20927,16 @@ impl VideoQosController {
         let initial_tier = Self::initial_tier_for_profile(self.link_profile);
         let cap = self.fps_cap.clamp(1, 144);
         let eff_bps = self.effective_auto_target_bps();
-        let actively_congested = self.in_active_congestion
-            || self.last_queue_delay_ms >= 60.0
-            || self.last_render_bloat_ms >= 90.0;
+        let actively_congested = if self.link_profile == QosLinkProfile::LanDirect {
+            // Require >= 2 consecutive elevated-delay samples on a low-RTT LAN before marking
+            // telemetry `degraded` so a single-frame IDR/TUN spike never bounces GREEN -> ORANGE/RED.
+            self.telemetry_delay_streak >= 2
+                || (self.in_active_congestion && self.congested_streak >= 2)
+        } else {
+            self.in_active_congestion
+                || (self.telemetry_delay_streak >= 2
+                    && (self.last_queue_delay_ms >= 60.0 || self.last_render_bloat_ms >= 90.0))
+        };
         let low_fps = !self.data_saver && cap >= 24 && self.current_fps < 24;
         let low_bps = !self.data_saver && eff_bps < 1_200_000.0;
         if self.preset == StreamQualityPreset::Auto
@@ -20984,9 +20997,13 @@ impl VideoQosController {
         let cap = self.fps_cap.clamp(1, 144);
         let eff_bps = self.effective_auto_target_bps();
         let active_cong = self.in_active_congestion;
-        let sustained_delay = active_cong
-            || self.congested_streak >= 2
-            || self.last_render_bloat_ms >= 100.0;
+        let sustained_delay = if self.link_profile == QosLinkProfile::LanDirect {
+            self.congested_streak >= 2 || self.telemetry_delay_streak >= 2
+        } else {
+            active_cong
+                || self.congested_streak >= 2
+                || self.last_render_bloat_ms >= 100.0
+        };
         let q_or_bloat_ms = if sustained_delay {
             self.last_queue_delay_ms.max(self.last_render_bloat_ms)
         } else {
@@ -21008,7 +21025,9 @@ impl VideoQosController {
             || q_or_bloat_ms >= 110.0
         {
             3
-        } else if active_cong || q_or_bloat_ms >= 60.0 {
+        } else if (active_cong && (self.link_profile != QosLinkProfile::LanDirect || sustained_delay))
+            || q_or_bloat_ms >= 60.0
+        {
             2
         } else {
             base_tier
@@ -21931,6 +21950,11 @@ impl VideoQosController {
         self.latest_eff_delay_ms = eff_delay_ms;
         self.last_queue_delay_ms = queue_delay_ms;
         self.last_render_bloat_ms = render_bloat_ms;
+        if queue_delay_ms >= 60.0 || render_bloat_ms >= 90.0 {
+            self.telemetry_delay_streak = self.telemetry_delay_streak.saturating_add(1);
+        } else {
+            self.telemetry_delay_streak = 0;
+        }
 
         // BBR-style delivery-rate (`BtlBw`) estimator (10s sliding max)
         self.delivered_bytes = self.delivered_bytes.saturating_add(acked_bytes as u64);
@@ -23378,10 +23402,13 @@ impl VideoQosController {
                     && self.last_queue_delay_ms < 15.0
                     && ((eff_profile == QosLinkProfile::LanDirect
                         && !self.tcp_demoted
+                        && !self.tcp_video_active
                         && self.srtt_ms > 0.0
-                        && self.srtt_ms < 8.0
+                        && self.srtt_ms < 5.0
                         && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0))
                         || (eff_profile == QosLinkProfile::PrivateCloudRelay
+                            && !self.tcp_demoted
+                            && !self.tcp_video_active
                             && self.peer_supports_ack
                             && !self.in_slow_start
                             && self.has_saturated_btl_bw
@@ -23476,6 +23503,7 @@ impl VideoQosController {
             QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
         ) && !self.in_active_congestion
             && !self.tcp_demoted
+            && !self.tcp_video_active
             && self.srtt_ms > 0.0
             && self.srtt_ms < 10.0;
         if (is_auto || is_smooth) && !fast_uncongested {
@@ -23534,6 +23562,7 @@ impl VideoQosController {
             && !self.has_live_rate_control
             && !self.in_slow_start
             && !self.tcp_demoted
+            && !self.tcp_video_active
             && self.srtt_ms == 0.0
             && matches!(
                 eff_profile,
@@ -36873,5 +36902,313 @@ mod tests {
             tcp_q.auto_res_cap_px,
             VideoQosController::default_res_cap_for_profile(QosLinkProfile::WanP2pDirect, false)
         );
+    }
+
+    #[test]
+    fn lan_single_frame_delay_spike_hysteresis_prevents_telemetry_bounce() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_topology(false, true);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        let t0 = Instant::now();
+
+        // Establish a clean 10ms LAN baseline.
+        for seq in 1..=6u32 {
+            let sent = t0 + Duration::from_millis(u64::from(seq) * 20);
+            qos.record_sent(seq, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    flags: 0,
+                    render_delay_ms: 8,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(10),
+            );
+        }
+        assert_eq!(qos.link_profile(), QosLinkProfile::LanDirect);
+        assert_eq!(qos.quality_tier(), 0);
+        assert!(!qos.snapshot_telemetry(false).is_degraded());
+
+        // A single 1-frame 220ms queue spike (e.g. large IDR over TUN/Wi-Fi) must NOT flash
+        // telemetry `degraded` or jump `quality_tier` to RED on a single tick.
+        let s_spike1 = t0 + Duration::from_millis(200);
+        qos.record_sent(7, s_spike1);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 7,
+                flags: 0,
+                render_delay_ms: 8,
+                ..Default::default()
+            },
+            s_spike1 + Duration::from_millis(220),
+        );
+        let telem_after_one = qos.snapshot_telemetry(false);
+        assert_eq!(
+            telem_after_one.quality_tier, 0,
+            "single LAN spike must not bounce quality_tier to degraded/red"
+        );
+        assert!(
+            !telem_after_one.is_degraded(),
+            "single LAN spike must not flip telemetry DEGRADED flag"
+        );
+
+        // Two consecutive sustained spikes MUST report degraded telemetry & elevated tier.
+        let s_spike2 = t0 + Duration::from_millis(450);
+        qos.record_sent(8, s_spike2);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 8,
+                flags: 0,
+                render_delay_ms: 8,
+                ..Default::default()
+            },
+            s_spike2 + Duration::from_millis(230),
+        );
+        let telem_after_two = qos.snapshot_telemetry(false);
+        assert!(
+            telem_after_two.is_degraded(),
+            "sustained consecutive LAN spikes must report degraded telemetry"
+        );
+        assert!(
+            telem_after_two.quality_tier >= 2,
+            "sustained consecutive LAN spikes must elevate quality_tier, got {}",
+            telem_after_two.quality_tier
+        );
+    }
+
+    #[test]
+    fn lan_direct_tcp_video_active_and_wifi_srtt_do_not_bypass_bbr_or_abundant_guard() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::LanDirect);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        qos.update_source_resolution(2560, 1440);
+        qos.seed_initial_rtt_ms(3);
+        qos.has_live_rate_control = true;
+        qos.target_bps = 12_000_000.0;
+        qos.congestion_scale = 0.70;
+        qos.target_ratio = 1.0;
+
+        // Clean wired UDP LAN (<5ms) stays abundant and unthrottled.
+        assert!(qos.is_abundant_network());
+        let udp_bps = qos.target_h264_bitrate_bps_for_mode(false, true, false, false);
+        assert!(
+            udp_bps >= 30_000_000,
+            "clean <5ms UDP LanDirect should stay unthrottled, got {udp_bps}"
+        );
+
+        // Single-TCP video active (`tcp_video_active = true`, even with `tcp_demoted = false`
+        // and 3ms RTT) MUST disable abundant/unthrottled bypass and honor BBR + congestion_scale.
+        qos.set_tcp_video_active(true);
+        assert!(!qos.is_abundant_network());
+        let tcp_bps = qos.target_h264_bitrate_bps_for_mode(false, true, false, false);
+        assert!(
+            tcp_bps <= 9_000_000,
+            "LanDirect with tcp_video_active must honor BBR (12M * 0.70), got {tcp_bps}"
+        );
+
+        // Wi-Fi LAN (`srtt_ms = 6.0`, UDP active) must also stay BBR-governed instead of
+        // oscillating across an 8ms unthrottled cliff.
+        qos.set_tcp_video_active(false);
+        qos.srtt_ms = 6.0;
+        qos.congestion_scale = 1.0;
+        assert!(!qos.is_abundant_network());
+        let wifi_bps = qos.target_h264_bitrate_bps_for_mode(false, true, false, false);
+        assert!(
+            wifi_bps <= 12_000_000,
+            "6ms Wi-Fi LanDirect with live BBR target=12M must stay <= 12M, got {wifi_bps}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_set_host_cursor_hidden_and_auto_clipboard_seed_do_not_hol_block_rpc_loop() {
+        struct SlowCursorAndClipboardHost {
+            cursor_entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            cursor_release_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            clip_entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            clip_release_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            rgba: Arc<Vec<u8>>,
+        }
+        impl RemoteHostBackend for SlowCursorAndClipboardHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("slow-cursor-clip-host".into(), "Slow Cursor Clip".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 0".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("clone".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, target_id: &str) -> Option<u32> {
+                (target_id == "display-0").then_some(1)
+            }
+            fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                (target_id == "display-0").then(|| (64, 64, 1, 0, Arc::clone(&self.rgba)))
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+            fn supports_passive_clipboard_poll(&self) -> bool {
+                true
+            }
+            fn get_clipboard_bundle_full_ex(&self, _: &str, _: bool) -> Option<HostClipboardSnapshot> {
+                if let Some(tx) = self.clip_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*self.clip_release_gate;
+                let mut released = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, tr) = cv.wait_timeout(released, rem).unwrap();
+                    released = g;
+                    if tr.timed_out() {
+                        break;
+                    }
+                }
+                Some(HostClipboardSnapshot {
+                    seq: 1,
+                    text: Some("seeded".into()),
+                    files: Vec::new(),
+                    image_png: None,
+                    updated_at_ms: 1_765_000_000_000,
+                })
+            }
+            fn set_host_cursor_hidden(&self, _: &str, _: bool) -> Result<(), String> {
+                if let Some(tx) = self.cursor_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*self.cursor_release_gate;
+                let mut released = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (g, tr) = cv.wait_timeout(released, rem).unwrap();
+                    released = g;
+                    if tr.timed_out() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (cursor_entered_tx, cursor_entered_rx) = tokio::sync::oneshot::channel();
+        let (clip_entered_tx, clip_entered_rx) = tokio::sync::oneshot::channel();
+        let cursor_release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let clip_release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let backend = Arc::new(SlowCursorAndClipboardHost {
+            cursor_entered_tx: Mutex::new(Some(cursor_entered_tx)),
+            cursor_release_gate: Arc::clone(&cursor_release_gate),
+            clip_entered_tx: Mutex::new(Some(clip_entered_tx)),
+            clip_release_gate: Arc::clone(&clip_release_gate),
+            rgba: Arc::new(vec![0x7fu8; 64 * 64 * 4]),
+        });
+        let port = spawn_krp_host_server("127.0.0.1:0", backend, stop_rx)
+            .expect("spawn_krp_host_server");
+        let client = Arc::new(
+            crate::client::KrpRemoteClient::connect(
+                &format!("127.0.0.1:{port}"),
+                "SlowCursorClipProbe",
+                "macos",
+                Some("654321".into()),
+                None,
+            )
+            .await
+            .expect("connect"),
+        );
+
+        // 1. Subscribe first, then stall `SetHostCursorHidden` inside `spawn_blocking`.
+        client.subscribe_stream("display-0", 60).await.expect("subscribe");
+        let cli_cursor = Arc::clone(&client);
+        let cursor_task =
+            tokio::spawn(async move { cli_cursor.set_host_cursor_hidden("display-0", true).await });
+        tokio::time::timeout(Duration::from_secs(2), cursor_entered_rx)
+            .await
+            .expect("set_host_cursor_hidden should enter backend")
+            .expect("cursor_entered_tx should fire");
+
+        // 2. While `SetHostCursorHidden` is stalled AND `get_clipboard_bundle_full_ex` is blocked,
+        //    `SetAutoClipboard(true)` MUST reply immediately without HOL blocking!
+        tokio::time::timeout(Duration::from_millis(800), client.set_auto_clipboard(true))
+            .await
+            .expect("SetAutoClipboard must not HOL-block on stalled cursor or clipboard seed")
+            .expect("SetAutoClipboard should succeed");
+        tokio::time::timeout(Duration::from_secs(2), clip_entered_rx)
+            .await
+            .expect("background clipboard seed should run")
+            .expect("clip_entered_tx should fire");
+        assert!(!cursor_task.is_finished());
+
+        // Release both gates and confirm deferred `SetHostCursorHidden` reply arrives cleanly.
+        {
+            let (lock, cv) = &*cursor_release_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*clip_release_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let cursor_res = tokio::time::timeout(Duration::from_secs(2), cursor_task)
+            .await
+            .expect("set_host_cursor_hidden should finish")
+            .expect("cursor_task join")
+            .expect("set_host_cursor_hidden should succeed");
+        assert_eq!(cursor_res, "hidden");
+
+        client.disconnect();
+        let _ = stop_tx.send(true);
     }
 }

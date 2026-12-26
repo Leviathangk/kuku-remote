@@ -120,6 +120,8 @@ const KUKU_SYNTHETIC_EVENT_MAGIC: i64 = 0x4B55_4B55_524D_5431;
 const RTLD_LAZY: i32 = 0x1;
 
 static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_CAPTURE_DIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_CAPTURE_DIMS_DID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -3808,6 +3810,9 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
         per_display_cache.retain(|did, _| active_mons.iter().any(|m| m.native_id as u32 == *did));
 
         for m in &active_mons {
+            if shared.stop_requested.load(Ordering::Acquire) {
+                break;
+            }
             let did = m.native_id as u32;
             unsafe {
                 if kuku_macos_capture_is_active_for_display(did) == 0 {
@@ -3989,7 +3994,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
     }
 }
 
-fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
+fn ensure_mac_all_displays_compositor_started(fps: u32, check_gen: Option<u64>) -> bool {
     use std::sync::atomic::Ordering;
     let mons = list_monitors();
     let active_mons: Vec<DesktopMonitorInfo> = mons
@@ -4004,6 +4009,11 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
     let comp_fps = fps.clamp(15, 144);
     let mut started_any = false;
     for m in &active_mons {
+        if let Some(generation) = check_gen
+            && !is_mac_capture_start_generation_current(generation)
+        {
+            return false;
+        }
         let did = m.native_id as u32;
         let rc = unsafe {
             start_macos_capture_checked(did, 1920, 1200, comp_fps, i32::from(m.is_primary))
@@ -4013,6 +4023,11 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
         }
     }
     if !started_any {
+        return false;
+    }
+    if let Some(generation) = check_gen
+        && !is_mac_capture_start_generation_current(generation)
+    {
         return false;
     }
 
@@ -4062,9 +4077,16 @@ fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     let now_ms = now_monotonic_ms();
     shared.last_poll_ms.store(now_ms, Ordering::Release);
     shared.last_rgba_poll_ms.store(now_ms, Ordering::Release);
-    if !shared.worker_alive.load(Ordering::Acquire) {
+    if !shared.worker_alive.load(Ordering::Acquire) && has_screen_capture_permission_fast() {
         let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
-        let _ = ensure_mac_all_displays_compositor_started(fps);
+        let _ = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps,
+                force_resync: false,
+            },
+            None,
+        );
     }
 
     let guard = shared.mu.lock().ok()?;
@@ -4135,9 +4157,16 @@ fn take_mac_all_comp_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     let now_ms = now_monotonic_ms();
     shared.last_poll_ms.store(now_ms, Ordering::Release);
     shared.last_rgba_poll_ms.store(now_ms, Ordering::Release);
-    if !shared.worker_alive.load(Ordering::Acquire) {
+    if !shared.worker_alive.load(Ordering::Acquire) && has_screen_capture_permission_fast() {
         let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
-        let _ = ensure_mac_all_displays_compositor_started(fps);
+        let _ = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps,
+                force_resync: false,
+            },
+            None,
+        );
     }
     let guard = shared.mu.lock().ok()?;
     let (w, h, seq, ref rgba) = *guard.rgba_frame.as_ref()?;
@@ -4157,12 +4186,430 @@ pub(super) fn on_cursor_capture_changed(enabled: bool) {
     }
 }
 
+const MAC_CAPTURE_START_RETRY_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureTargetKey {
+    SingleDisplay(u32),
+    AllDisplays,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacCaptureStartRequest {
+    target: MacCaptureTargetKey,
+    fps: u32,
+    force_resync: bool,
+}
+
+impl MacCaptureStartRequest {
+    fn subsumed_by(&self, existing: &Self) -> bool {
+        self.target == existing.target
+            && self.fps == existing.fps
+            && (!self.force_resync || existing.force_resync)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureInFlight {
+    Stop,
+    Start {
+        generation: u64,
+        req: MacCaptureStartRequest,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureWorkItem {
+    Stop,
+    Start {
+        generation: u64,
+        req: MacCaptureStartRequest,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureEnqueueOutcome {
+    Coalesced,
+    CooldownSuppressed,
+    QueuedOnRunningWorker,
+    SpawnWorker,
+}
+
+#[derive(Default)]
+struct MacCaptureStartState {
+    in_flight: bool,
+    active_op: Option<MacCaptureInFlight>,
+    pending_stop: bool,
+    pending_start: Option<(u64, MacCaptureStartRequest)>,
+    last_error: Option<String>,
+    last_failed_at: Option<std::time::Instant>,
+    last_failed_target: Option<MacCaptureTargetKey>,
+    generation: u64,
+}
+
+impl MacCaptureStartState {
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    fn request_start(
+        &mut self,
+        req: MacCaptureStartRequest,
+        now: std::time::Instant,
+    ) -> MacCaptureEnqueueOutcome {
+        if let Some((_, existing)) = self.pending_start
+            && req.subsumed_by(&existing)
+        {
+            return MacCaptureEnqueueOutcome::Coalesced;
+        }
+        if !self.pending_stop
+            && self.pending_start.is_none()
+            && let Some(MacCaptureInFlight::Start { req: existing, .. }) = self.active_op
+            && req.subsumed_by(&existing)
+        {
+            return MacCaptureEnqueueOutcome::Coalesced;
+        }
+        if !req.force_resync
+            && let (Some(failed_at), Some(failed_target)) =
+                (self.last_failed_at, self.last_failed_target)
+            && failed_target == req.target
+            && now.saturating_duration_since(failed_at) < MAC_CAPTURE_START_RETRY_COOLDOWN
+        {
+            return MacCaptureEnqueueOutcome::CooldownSuppressed;
+        }
+
+        let generation = self.next_generation();
+        // Preserve any `pending_stop` ahead of this start so stop -> start executes strictly FIFO.
+        self.pending_start = Some((generation, req));
+        if self.in_flight {
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        } else {
+            self.in_flight = true;
+            MacCaptureEnqueueOutcome::SpawnWorker
+        }
+    }
+
+    fn request_stop(&mut self) -> MacCaptureEnqueueOutcome {
+        let _ = self.next_generation();
+        // Fresh disconnect clears retry cooldown so the next reconnect starts immediately.
+        self.last_failed_at = None;
+        self.last_failed_target = None;
+        self.last_error = None;
+        let had_pending_start = self.pending_start.take().is_some();
+        if !had_pending_start
+            && !self.pending_stop
+            && matches!(self.active_op, Some(MacCaptureInFlight::Stop))
+        {
+            return MacCaptureEnqueueOutcome::Coalesced;
+        }
+        self.pending_stop = true;
+        if self.in_flight {
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        } else {
+            self.in_flight = true;
+            MacCaptureEnqueueOutcome::SpawnWorker
+        }
+    }
+
+    fn take_next_work(&mut self) -> Option<MacCaptureWorkItem> {
+        if self.pending_stop {
+            self.pending_stop = false;
+            self.active_op = Some(MacCaptureInFlight::Stop);
+            return Some(MacCaptureWorkItem::Stop);
+        }
+        if let Some((generation, req)) = self.pending_start.take() {
+            self.active_op = Some(MacCaptureInFlight::Start { generation, req });
+            return Some(MacCaptureWorkItem::Start { generation, req });
+        }
+        self.active_op = None;
+        self.in_flight = false;
+        None
+    }
+
+    fn is_generation_current(&self, generation: u64) -> bool {
+        self.generation == generation && !self.pending_stop && self.pending_start.is_none()
+    }
+
+    fn has_pending_or_active_stop(&self) -> bool {
+        self.pending_stop || matches!(self.active_op, Some(MacCaptureInFlight::Stop))
+    }
+
+    fn finish_start_ok(&mut self, generation: u64) {
+        if self.is_generation_current(generation) {
+            self.last_error = None;
+            self.last_failed_at = None;
+            self.last_failed_target = None;
+        }
+    }
+
+    fn finish_start_err(
+        &mut self,
+        generation: u64,
+        target: MacCaptureTargetKey,
+        err: String,
+        now: std::time::Instant,
+    ) {
+        if self.is_generation_current(generation) {
+            self.last_error = Some(err);
+            self.last_failed_at = Some(now);
+            self.last_failed_target = Some(target);
+        }
+    }
+}
+
+fn mac_capture_start_state() -> &'static std::sync::Mutex<MacCaptureStartState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<MacCaptureStartState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(MacCaptureStartState::default()))
+}
+
+fn mac_capture_has_pending_stop() -> bool {
+    mac_capture_start_state()
+        .lock()
+        .map(|s| s.has_pending_or_active_stop())
+        .unwrap_or(false)
+}
+
+fn is_mac_capture_start_generation_current(generation: u64) -> bool {
+    mac_capture_start_state()
+        .lock()
+        .map(|s| s.is_generation_current(generation))
+        .unwrap_or(false)
+}
+
+fn spawn_mac_capture_lifecycle_worker() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("kuku-mac-cap-start".into())
+        .spawn(run_mac_capture_lifecycle_worker)
+    {
+        let mut st = mac_capture_start_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.in_flight = false;
+        st.active_op = None;
+        st.pending_stop = false;
+        st.pending_start = None;
+        st.last_error = Some(format!("failed to spawn macOS capture worker: {err}"));
+        if let Some(msg) = st.last_error.as_deref() {
+            warn_macos_capture_blocked_throttled(msg);
+        }
+    }
+}
+
+fn schedule_mac_capture_start(
+    req: MacCaptureStartRequest,
+    active_target_override: Option<u64>,
+) -> MacCaptureEnqueueOutcome {
+    let outcome = {
+        let mut st = mac_capture_start_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let outcome = st.request_start(req, std::time::Instant::now());
+        if let Some(target_code) = active_target_override
+            && !matches!(outcome, MacCaptureEnqueueOutcome::CooldownSuppressed)
+        {
+            set_active_mac_target(target_code);
+        }
+        outcome
+    };
+    if matches!(outcome, MacCaptureEnqueueOutcome::SpawnWorker) {
+        spawn_mac_capture_lifecycle_worker();
+    }
+    outcome
+}
+
+fn schedule_mac_capture_stop() {
+    let outcome = {
+        let mut st = mac_capture_start_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_active_mac_target(0);
+        st.request_stop()
+    };
+    if matches!(outcome, MacCaptureEnqueueOutcome::SpawnWorker) {
+        spawn_mac_capture_lifecycle_worker();
+    }
+}
+
+fn run_mac_capture_lifecycle_worker() {
+    struct WorkerPanicResetGuard {
+        completed: bool,
+    }
+    impl Drop for WorkerPanicResetGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                let mut st = mac_capture_start_state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                st.in_flight = false;
+                st.active_op = None;
+            }
+        }
+    }
+    let mut guard = WorkerPanicResetGuard { completed: false };
+
+    loop {
+        let next = {
+            let mut st = mac_capture_start_state()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let item = st.take_next_work();
+            if matches!(item, Some(MacCaptureWorkItem::Stop)) && st.pending_start.is_none() {
+                set_active_mac_target(0);
+            }
+            item
+        };
+        let Some(work) = next else {
+            guard.completed = true;
+            return;
+        };
+        match work {
+            MacCaptureWorkItem::Stop => {
+                unsafe { kuku_macos_capture_stop() };
+            }
+            MacCaptureWorkItem::Start { generation, req } => {
+                let res = execute_mac_capture_start_off_tokio(generation, req);
+                let warn_msg = {
+                    let mut st = mac_capture_start_state()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    match res {
+                        Ok(()) => {
+                            st.finish_start_ok(generation);
+                            None
+                        }
+                        Err(err) => {
+                            st.finish_start_err(
+                                generation,
+                                req.target,
+                                err,
+                                std::time::Instant::now(),
+                            );
+                            st.last_error.clone()
+                        }
+                    }
+                };
+                if let Some(msg) = warn_msg {
+                    warn_macos_capture_blocked_throttled(&msg);
+                }
+            }
+        }
+    }
+}
+
+fn execute_mac_capture_start_off_tokio(
+    generation: u64,
+    req: MacCaptureStartRequest,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if !is_mac_capture_start_generation_current(generation) {
+        return Ok(());
+    }
+    if !has_screen_capture_permission_fast() {
+        request_screen_capture_tcc_once();
+        return Err("macOS screen capture permission not granted".to_owned());
+    }
+    unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
+
+    match req.target {
+        MacCaptureTargetKey::AllDisplays => {
+            let _ = ensure_displays_awake_for_capture(0);
+            if !is_mac_capture_start_generation_current(generation) {
+                return Ok(());
+            }
+            if ensure_mac_all_displays_compositor_started(req.fps, Some(generation)) {
+                let st = mac_capture_start_state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if st.is_generation_current(generation) {
+                    set_active_mac_target(MAC_TARGET_ALL_DISPLAYS);
+                }
+                return Ok(());
+            }
+            if !is_mac_capture_start_generation_current(generation) {
+                return Ok(());
+            }
+            let mons = list_monitors();
+            if let Some(first) = mons
+                .iter()
+                .find(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
+            {
+                let did = ensure_displays_awake_for_capture(first.native_id as u32);
+                if did == 0 {
+                    return Err("macOS all-displays fallback found no active display".to_owned());
+                }
+                {
+                    let st = mac_capture_start_state()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if !st.is_generation_current(generation) {
+                        return Ok(());
+                    }
+                    set_active_mac_target(u64::from(did));
+                }
+                LAST_CAPTURE_SPEC.store(
+                    (u64::from(did) << 32) | u64::from(req.fps),
+                    Ordering::Release,
+                );
+                let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, req.fps, 1) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "macOS all-displays fallback capture start failed (display_id={did}, rc={rc})"
+                ));
+            }
+            Err("macOS all-displays capture start found no available monitors".to_owned())
+        }
+        MacCaptureTargetKey::SingleDisplay(initial_did) => {
+            let did = ensure_displays_awake_for_capture(initial_did);
+            if did == 0 {
+                return Err("macOS capture start found no active display".to_owned());
+            }
+            {
+                let st = mac_capture_start_state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !st.is_generation_current(generation) {
+                    return Ok(());
+                }
+                set_active_mac_target(u64::from(did));
+            }
+            LAST_CAPTURE_SPEC.store(
+                (u64::from(did) << 32) | u64::from(req.fps),
+                Ordering::Release,
+            );
+            if !req.force_resync && unsafe { kuku_macos_capture_is_active_for_display(did) != 0 } {
+                unsafe { kuku_macos_capture_request_h264_keyframe_for_display(did) };
+                return Ok(());
+            }
+            let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, req.fps, 1) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "macOS screen capture start failed (display_id={did}, rc={rc})"
+                ))
+            }
+        }
+    }
+}
+
 fn ensure_capture_alive_if_permitted() {
     if cfg!(test) {
         return;
     }
     let active_target = current_active_mac_target();
     if active_target == MAC_TARGET_ALL_DISPLAYS {
+        if mac_all_comp()
+            .worker_alive
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !mac_capture_has_pending_stop()
+        {
+            return;
+        }
         if !has_screen_capture_permission_fast() {
             return;
         }
@@ -4173,13 +4620,21 @@ fn ensure_capture_alive_if_permitted() {
             .target_fps
             .load(std::sync::atomic::Ordering::Acquire)
             .clamp(15, 144);
-        let _ = ensure_mac_all_displays_compositor_started(fps);
+        let _ = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps,
+                force_resync: false,
+            },
+            None,
+        );
         return;
     }
     unsafe {
         let target_did = active_target as u32;
         if target_did != 0 {
-            if kuku_macos_capture_is_active_for_display(target_did) != 0
+            if (kuku_macos_capture_is_active_for_display(target_did) != 0
+                && !mac_capture_has_pending_stop())
                 || !has_screen_capture_permission_fast()
             {
                 return;
@@ -4191,10 +4646,19 @@ fn ensure_capture_alive_if_permitted() {
             } else {
                 60
             };
-            let _ = start_macos_capture_checked(target_did, 1920, 1200, fps, 1);
+            let _ = schedule_mac_capture_start(
+                MacCaptureStartRequest {
+                    target: MacCaptureTargetKey::SingleDisplay(target_did),
+                    fps,
+                    force_resync: false,
+                },
+                None,
+            );
             return;
         }
-        if kuku_macos_capture_is_active() != 0 || !has_screen_capture_permission_fast() {
+        if (kuku_macos_capture_is_active() != 0 && !mac_capture_has_pending_stop())
+            || !has_screen_capture_permission_fast()
+        {
             return;
         }
         kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
@@ -4209,7 +4673,16 @@ fn ensure_capture_alive_if_permitted() {
         } else {
             (CGMainDisplayID(), 60)
         };
-        let _ = start_macos_capture_checked(did, 1920, 1200, fps, 1);
+        if did != 0 {
+            let _ = schedule_mac_capture_start(
+                MacCaptureStartRequest {
+                    target: MacCaptureTargetKey::SingleDisplay(did),
+                    fps,
+                    force_resync: false,
+                },
+                None,
+            );
+        }
     }
 }
 
@@ -4321,37 +4794,37 @@ fn ensure_displays_awake_for_capture(preferred_did: u32) -> u32 {
 }
 
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+    use std::sync::atomic::Ordering;
     if cfg!(test) {
         return false;
     }
+    // Keep TCC Screen Recording permission check strictly synchronous so missing-permission errors
+    // surface immediately without spawning background work.
     if !has_screen_capture_permission_fast() {
         request_screen_capture_tcc_once();
+        return false;
     }
     unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
     let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 144)).clamp(30, 144);
     if monitor.id == super::ALL_MONITORS_TARGET_ID {
-        let _ = ensure_displays_awake_for_capture(0);
-        if ensure_mac_all_displays_compositor_started(desired_fps) {
-            set_active_mac_target(MAC_TARGET_ALL_DISPLAYS);
+        if current_active_mac_target() == MAC_TARGET_ALL_DISPLAYS
+            && mac_all_comp().worker_alive.load(Ordering::Acquire)
+            && !mac_capture_has_pending_stop()
+        {
+            let shared = mac_all_comp();
+            shared.target_fps.store(desired_fps, Ordering::Release);
+            shared.cv.notify_all();
             return true;
         }
-        let mons = list_monitors();
-        if let Some(first) = mons
-            .iter()
-            .find(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
-        {
-            let did = ensure_displays_awake_for_capture(first.native_id as u32);
-            if did == 0 {
-                return false;
-            }
-            set_active_mac_target(u64::from(did));
-            LAST_CAPTURE_SPEC.store(
-                (u64::from(did) << 32) | u64::from(desired_fps),
-                std::sync::atomic::Ordering::Release,
-            );
-            return unsafe { start_macos_capture_checked(did, 1920, 1200, desired_fps, 1) == 0 };
-        }
-        return false;
+        let outcome = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps: desired_fps,
+                force_resync: false,
+            },
+            Some(MAC_TARGET_ALL_DISPLAYS),
+        );
+        return !matches!(outcome, MacCaptureEnqueueOutcome::CooldownSuppressed);
     }
 
     let initial_did = if monitor.native_id != 0 {
@@ -4359,22 +4832,53 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     } else {
         unsafe { CGMainDisplayID() }
     };
-    let did = ensure_displays_awake_for_capture(initial_did);
-    if did == 0 {
+    if initial_did == 0 {
         return false;
     }
-    set_active_mac_target(u64::from(did));
+    let (eff_w, eff_h) = monitor.effective_pixel_resolution();
+    let packed_dims = (u64::from(eff_w) << 32) | u64::from(eff_h);
+    let prev_dims = LAST_CAPTURE_DIMS.load(Ordering::Acquire);
+    let prev_dims_did = LAST_CAPTURE_DIMS_DID.load(Ordering::Acquire);
+    let dims_changed =
+        prev_dims != 0 && prev_dims_did == initial_did && prev_dims != packed_dims;
+
+    let already_active = unsafe { kuku_macos_capture_is_active_for_display(initial_did) != 0 };
+    if already_active && !dims_changed && !mac_capture_has_pending_stop() {
+        let switched_display = current_active_mac_target() != u64::from(initial_did);
+        set_active_mac_target(u64::from(initial_did));
+        LAST_CAPTURE_SPEC.store(
+            (u64::from(initial_did) << 32) | u64::from(desired_fps),
+            Ordering::Release,
+        );
+        LAST_CAPTURE_DIMS.store(packed_dims, Ordering::Release);
+        LAST_CAPTURE_DIMS_DID.store(initial_did, Ordering::Release);
+        if switched_display {
+            unsafe { kuku_macos_capture_request_h264_keyframe_for_display(initial_did) };
+        }
+        return true;
+    }
+
     LAST_CAPTURE_SPEC.store(
-        (u64::from(did) << 32) | u64::from(desired_fps),
-        std::sync::atomic::Ordering::Release,
+        (u64::from(initial_did) << 32) | u64::from(desired_fps),
+        Ordering::Release,
     );
-    let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, desired_fps, 1) };
-    rc == 0
+    LAST_CAPTURE_DIMS.store(packed_dims, Ordering::Release);
+    LAST_CAPTURE_DIMS_DID.store(initial_did, Ordering::Release);
+    let outcome = schedule_mac_capture_start(
+        MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(initial_did),
+            fps: desired_fps,
+            force_resync: already_active && dims_changed,
+        },
+        Some(u64::from(initial_did)),
+    );
+    !matches!(outcome, MacCaptureEnqueueOutcome::CooldownSuppressed)
 }
 
 pub fn stop_capture() {
     use std::sync::atomic::Ordering;
-    set_active_mac_target(0);
+    LAST_CAPTURE_DIMS.store(0, Ordering::Release);
+    LAST_CAPTURE_DIMS_DID.store(0, Ordering::Release);
     if let Some(shared) = MAC_ALL_COMP.get() {
         shared.stop_requested.store(true, Ordering::Release);
         shared.latest_rgba_seq.store(0, Ordering::Release);
@@ -4395,7 +4899,11 @@ pub fn stop_capture() {
         st.diag.last_stage = 0;
         st.diag.last_poll_ms = 0;
     }
-    unsafe { kuku_macos_capture_stop() };
+    if cfg!(test) {
+        set_active_mac_target(0);
+        return;
+    }
+    schedule_mac_capture_stop();
 }
 
 pub fn take_user_stopped_capture() -> bool {
@@ -8501,5 +9009,174 @@ mod macos_host_tests {
         });
         assert_eq!(third, 200);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn mac_capture_start_state_coalesces_serializes_stop_start_and_cancels_stale_generations() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let req_d1 = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(1),
+            fps: 60,
+            force_resync: false,
+        };
+        let req_d2 = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(2),
+            fps: 60,
+            force_resync: false,
+        };
+        let req_d1_resync = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(1),
+            fps: 60,
+            force_resync: true,
+        };
+
+        // 1. Rapid stop -> start(d1) -> start(d2) -> stop before worker picks up work:
+        //    Only a single Stop runs; neither d1 nor d2 starts.
+        let mut st = MacCaptureStartState::default();
+        assert_eq!(st.request_stop(), MacCaptureEnqueueOutcome::SpawnWorker);
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(
+            st.request_stop(),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(st.take_next_work(), Some(MacCaptureWorkItem::Stop));
+        assert_eq!(st.take_next_work(), None);
+        assert!(!st.in_flight);
+
+        // 2. Strict FIFO: stop -> start(d1) -> start(d1) (coalesced) -> start(d2) (supersedes d1):
+        //    Worker executes Stop first, then ONLY Start(d2).
+        assert_eq!(st.request_stop(), MacCaptureEnqueueOutcome::SpawnWorker);
+        assert_eq!(st.take_next_work(), Some(MacCaptureWorkItem::Stop));
+        // Duplicate stop while Stop is already running with no pending start coalesces.
+        assert_eq!(st.request_stop(), MacCaptureEnqueueOutcome::Coalesced);
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::Coalesced
+        );
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        let gen_d2 = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, req }) => {
+                assert_eq!(req, req_d2);
+                generation
+            }
+            other => panic!("expected Start(d2), got {other:?}"),
+        };
+        assert!(st.is_generation_current(gen_d2));
+
+        // Polling the same in-flight start coalesces without bumping generation.
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::Coalesced
+        );
+        assert!(st.is_generation_current(gen_d2));
+
+        // 3. Disconnect while Start(d2) is in flight invalidates gen_d2 and queues Stop;
+        //    reconnecting to d2 right away queues Start(d2) strictly AFTER that Stop.
+        assert_eq!(
+            st.request_stop(),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert!(!st.is_generation_current(gen_d2));
+        // A stale failure from gen_d2 must NOT poison retry cooldown after stop().
+        st.finish_start_err(gen_d2, req_d2.target, "cancelled".into(), t0);
+        assert!(st.last_error.is_none());
+
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(st.take_next_work(), Some(MacCaptureWorkItem::Stop));
+        let gen_d2_reconnected = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, req }) => {
+                assert_eq!(req, req_d2);
+                assert_ne!(generation, gen_d2);
+                generation
+            }
+            other => panic!("expected reconnected Start(d2), got {other:?}"),
+        };
+        st.finish_start_ok(gen_d2_reconnected);
+        assert_eq!(st.take_next_work(), None);
+        assert!(!st.in_flight);
+
+        // 4. Transient failure enforces 1.5s retry cooldown on the same target,
+        //    allows immediate switch to another target or force_resync, and clears after cooldown
+        //    or stop().
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let gen_fail = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, .. }) => generation,
+            other => panic!("expected Start(d1), got {other:?}"),
+        };
+        st.finish_start_err(gen_fail, req_d1.target, "rc=-2".into(), t0);
+        assert_eq!(st.take_next_work(), None);
+        assert_eq!(st.last_error.as_deref(), Some("rc=-2"));
+
+        assert_eq!(
+            st.request_start(req_d1, t0 + Duration::from_millis(500)),
+            MacCaptureEnqueueOutcome::CooldownSuppressed
+        );
+        assert!(!st.in_flight);
+
+        // Explicit force_resync bypasses cooldown.
+        assert_eq!(
+            st.request_start(req_d1_resync, t0 + Duration::from_millis(500)),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let gen_resync = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, req }) => {
+                assert!(req.force_resync);
+                generation
+            }
+            other => panic!("expected Start(d1_resync), got {other:?}"),
+        };
+        st.finish_start_err(
+            gen_resync,
+            req_d1.target,
+            "rc=-5".into(),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(st.take_next_work(), None);
+
+        // Switching to a different display bypasses d1's cooldown immediately.
+        assert_eq!(
+            st.request_start(req_d2, t0 + Duration::from_millis(700)),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let gen_d2_ok = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, .. }) => generation,
+            other => panic!("expected Start(d2), got {other:?}"),
+        };
+        st.finish_start_ok(gen_d2_ok);
+        assert_eq!(st.take_next_work(), None);
+        assert!(st.last_error.is_none());
+
+        // After full cooldown expires, d1 retries cleanly.
+        assert_eq!(
+            st.request_start(req_d1, t0 + Duration::from_millis(2_100)),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        assert!(matches!(
+            st.take_next_work(),
+            Some(MacCaptureWorkItem::Start { req, .. }) if req == req_d1
+        ));
+        assert_eq!(st.take_next_work(), None);
     }
 }

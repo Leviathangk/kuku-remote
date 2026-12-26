@@ -1300,6 +1300,8 @@ static void kuku_ios_on_device_orientation_did_change_on_main(void);
 static void kuku_ios_reapply_display_state_on_main(void);
 static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void);
 static BOOL kuku_ios_configure_webview_full_bleed_on_main(void);
+static void kuku_ios_eval_js_on_main(NSString *js);
+static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs);
 
 static int gPipDesiredEligible = 0;
 static AVAudioPlayer *sSilentKeepalivePlayer = nil;
@@ -1789,22 +1791,40 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                 }
             );
         }
-        if (!kuku_ios_configure_webview_full_bleed_on_main()) {
+        void (^scheduleSettledFullBleed)(void) = ^{
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 600 * (int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    (void)kuku_ios_configure_webview_full_bleed_on_main();
+                    kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                }
+            );
+        };
+        if (kuku_ios_configure_webview_full_bleed_on_main()) {
+            scheduleSettledFullBleed();
+        } else {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
                 dispatch_get_main_queue(),
                 ^{
-                    if (!kuku_ios_configure_webview_full_bleed_on_main()) {
+                    if (kuku_ios_configure_webview_full_bleed_on_main()) {
+                        scheduleSettledFullBleed();
+                    } else {
                         dispatch_after(
                             dispatch_time(DISPATCH_TIME_NOW, 600 * (int64_t)NSEC_PER_MSEC),
                             dispatch_get_main_queue(),
                             ^{
-                                if (!kuku_ios_configure_webview_full_bleed_on_main()) {
+                                if (kuku_ios_configure_webview_full_bleed_on_main()) {
+                                    scheduleSettledFullBleed();
+                                } else {
                                     dispatch_after(
                                         dispatch_time(DISPATCH_TIME_NOW, 1500 * (int64_t)NSEC_PER_MSEC),
                                         dispatch_get_main_queue(),
                                         ^{
-                                            (void)kuku_ios_configure_webview_full_bleed_on_main();
+                                            if (kuku_ios_configure_webview_full_bleed_on_main()) {
+                                                scheduleSettledFullBleed();
+                                            }
                                         }
                                     );
                                 }
@@ -2755,6 +2775,7 @@ static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void) {
 static NSInteger s_kuku_orientation_mode = 0;
 static UIDeviceOrientation s_kuku_temp_initial_phys_orient = UIDeviceOrientationUnknown;
 static NSUInteger s_kuku_orient_generation = 0;
+static NSUInteger s_kuku_viewport_sync_generation = 0;
 static BOOL s_kuku_device_orient_active = NO;
 static UIInterfaceOrientation s_kuku_last_scene_orient = UIInterfaceOrientationUnknown;
 static BOOL s_kuku_immersive_bars = NO;
@@ -3270,7 +3291,7 @@ static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(UIWindo
 static void kuku_ios_schedule_restore_geometry_mask_on_main(NSUInteger gen) {
     if (@available(iOS 16.0, *)) {
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, 260 * (int64_t)NSEC_PER_MSEC),
+            dispatch_time(DISPATCH_TIME_NOW, 420 * (int64_t)NSEC_PER_MSEC),
             dispatch_get_main_queue(),
             ^{
                 if (gen != s_kuku_orient_generation) {
@@ -3297,6 +3318,7 @@ static void kuku_ios_schedule_restore_geometry_mask_on_main(NSUInteger gen) {
                                             errorHandler:^(NSError * _Nonnull error) {
                     (void)error;
                 }];
+                kuku_ios_schedule_webview_viewport_sync_on_main(YES);
             }
         );
     }
@@ -3422,11 +3444,11 @@ static void kuku_ios_on_device_orientation_did_change_on_main(void) {
         [UIViewController attemptRotationToDeviceOrientation];
 #pragma clang diagnostic pop
     }
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, 160 * (int64_t)NSEC_PER_MSEC),
         dispatch_get_main_queue(),
         ^{
-            (void)kuku_ios_configure_webview_full_bleed_on_main();
             kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('orientationchange'));");
         }
     );
@@ -3532,7 +3554,7 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                 // release `TEMP_PORTRAIT -> AUTO` and restore auto geometry preferences
                 // so subsequent `+90°` and `-90°` physical rotations work freely!
                 dispatch_after(
-                    dispatch_time(DISPATCH_TIME_NOW, 250 * (int64_t)NSEC_PER_MSEC),
+                    dispatch_time(DISPATCH_TIME_NOW, 420 * (int64_t)NSEC_PER_MSEC),
                     dispatch_get_main_queue(),
                     ^{
                         if (gen != s_kuku_orient_generation || s_kuku_orientation_mode != 4) {
@@ -3555,6 +3577,7 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                                                          errorHandler:^(NSError * _Nonnull error) {
                                 (void)error;
                             }];
+                            kuku_ios_schedule_webview_viewport_sync_on_main(YES);
                         }
                     }
                 );
@@ -3567,8 +3590,8 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                                             errorHandler:^(NSError * _Nonnull error) {
                     (void)error;
                 }];
-                // Clear iOS 16+ sticky `Portrait` geometry preference after 260ms so future
-                // physical `+90°` and `-90°` rotations are never blocked!
+                // Clear iOS 16+ sticky `Portrait` geometry preference after 420ms (post-animation)
+                // so future physical `+90°` and `-90°` rotations are never blocked!
                 kuku_ios_schedule_restore_geometry_mask_on_main(gen);
             } else if (physicallySideways) {
                 UIWindowSceneGeometryPreferencesIOS *prefs =
@@ -3620,7 +3643,7 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
         }
         if (s_kuku_orientation_mode == 4 && !physicallySideways) {
             dispatch_after(
-                dispatch_time(DISPATCH_TIME_NOW, 250 * (int64_t)NSEC_PER_MSEC),
+                dispatch_time(DISPATCH_TIME_NOW, 420 * (int64_t)NSEC_PER_MSEC),
                 dispatch_get_main_queue(),
                 ^{
                     if (gen != s_kuku_orient_generation || s_kuku_orientation_mode != 4) {
@@ -3632,16 +3655,19 @@ static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
                     if (!kuku_ios_is_ipad_multitasking_on_main(w2) &&
                         [UIDevice currentDevice].userInterfaceIdiom != UIUserInterfaceIdiomPad) {
                         [UIViewController attemptRotationToDeviceOrientation];
+                        kuku_ios_schedule_webview_viewport_sync_on_main(YES);
                     }
                 }
             );
         }
 #pragma clang diagnostic pop
     }
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
 }
 
 static void kuku_ios_apply_immersive_on_main(void) {
     (void)kuku_ios_suppress_wk_input_accessory_on_main();
+    (void)kuku_ios_configure_webview_full_bleed_on_main();
     UIWindow *win = kuku_ios_find_key_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
@@ -3651,6 +3677,7 @@ static void kuku_ios_apply_immersive_on_main(void) {
     [rootVC setNeedsStatusBarAppearanceUpdate];
     [rootVC setNeedsUpdateOfHomeIndicatorAutoHidden];
     [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
 }
 
 static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
@@ -3658,13 +3685,15 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
     if (!webView) {
         return NO;
     }
+    UIScrollView *scrollView = nil;
     SEL svSel = NSSelectorFromString(@"scrollView");
     if ([webView respondsToSelector:svSel]) {
         IMP imp = [webView methodForSelector:svSel];
         if (imp) {
             typedef UIScrollView *(*kuku_wk_scrollview_imp_t)(id, SEL);
-            UIScrollView *scrollView = ((kuku_wk_scrollview_imp_t)(void *)imp)(webView, svSel);
-            if (scrollView && [scrollView isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *candidate = ((kuku_wk_scrollview_imp_t)(void *)imp)(webView, svSel);
+            if (candidate && [candidate isKindOfClass:[UIScrollView class]]) {
+                scrollView = candidate;
                 if (@available(iOS 11.0, *)) {
                     scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
                 }
@@ -3673,12 +3702,15 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
                 if (@available(iOS 13.0, *)) {
                     scrollView.automaticallyAdjustsScrollIndicatorInsets = NO;
                 }
+                if (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0) {
+                    [scrollView setContentOffset:CGPointZero animated:NO];
+                }
             }
         }
     }
-    BOOL hasAutoLayoutConstraint = NO;
     UIView *superview = webView.superview;
     if (superview) {
+        BOOL hasAutoLayoutConstraint = NO;
         for (NSLayoutConstraint *c in superview.constraints) {
             if (c.firstItem == webView || c.secondItem == webView) {
                 hasAutoLayoutConstraint = YES;
@@ -3688,12 +3720,38 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
         if (!hasAutoLayoutConstraint) {
             webView.translatesAutoresizingMaskIntoConstraints = YES;
             webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            if (!CGRectEqualToRect(webView.frame, superview.bounds)) {
-                webView.frame = superview.bounds;
-            }
+        }
+        if (!CGRectEqualToRect(webView.frame, superview.bounds)) {
+            webView.frame = superview.bounds;
         }
     }
+    [webView setNeedsLayout];
+    [webView layoutIfNeeded];
+    if (scrollView && (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0)) {
+        [scrollView setContentOffset:CGPointZero animated:NO];
+    }
     return YES;
+}
+
+static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs) {
+    NSUInteger syncGen = ++s_kuku_viewport_sync_generation;
+    static const int64_t kSyncDelaysMs[2] = { 160, 450 };
+    for (size_t i = 0; i < 2; i++) {
+        int64_t delayMs = kSyncDelaysMs[i];
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, delayMs * (int64_t)NSEC_PER_MSEC),
+            dispatch_get_main_queue(),
+            ^{
+                if (syncGen != s_kuku_viewport_sync_generation) {
+                    return;
+                }
+                (void)kuku_ios_configure_webview_full_bleed_on_main();
+                if (dispatchResizeJs) {
+                    kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                }
+            }
+        );
+    }
 }
 
 static void kuku_ios_reapply_display_state_on_main(void) {
@@ -3705,6 +3763,7 @@ static void kuku_ios_reapply_display_state_on_main(void) {
     if (s_kuku_immersive_bars) {
         kuku_ios_apply_immersive_on_main();
     }
+    kuku_ios_schedule_webview_viewport_sync_on_main(YES);
 }
 
 bool kuku_ios_set_screen_orientation(const char *orientation_utf8) {

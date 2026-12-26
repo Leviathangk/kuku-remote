@@ -171,6 +171,29 @@ struct WinMouseKeys {
 }
 
 const SM_MOUSEPRESENT: i32 = 19;
+const SM_SWAPBUTTON: i32 = 23;
+
+/// Maps logical primary/secondary mouse buttons (KRP `0x01`/`0x02`) to Win32
+/// physical mouse button states for `SendInput`. When the Windows host is in
+/// left-handed mouse mode (`GetSystemMetrics(SM_SWAPBUTTON) != 0`), `win32k`
+/// swaps physical left/right events before delivering `WM_LBUTTON*`/`WM_RBUTTON*`,
+/// so pre-swapping here preserves logical primary/secondary click semantics.
+#[inline]
+fn map_logical_mouse_buttons_for_win32(left: bool, right: bool, swapped: bool) -> (bool, bool) {
+    if swapped {
+        (right, left)
+    } else {
+        (left, right)
+    }
+}
+
+#[inline]
+fn win_mouse_buttons_swapped() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
 const SPI_GETMOUSEKEYS: u32 = 0x0036;
 const SPI_SETMOUSEKEYS: u32 = 0x0037;
 const MKF_MOUSEKEYSON: u32 = 0x0000_0001;
@@ -16284,10 +16307,13 @@ fn dispatch_input_inner(
             let prev = state.last_buttons;
             let cur = *buttons;
             let changed = prev ^ cur;
-            let mut btn_flags = 0u32;
-            if (changed & 0x01) != 0 {
-                if (cur & 0x01) != 0 {
-                    btn_flags |= MOUSEEVENTF_LEFTDOWN;
+            let logical_left_changed = (changed & 0x01) != 0;
+            let logical_left_down = logical_left_changed && (cur & 0x01) != 0;
+            let logical_right_changed = (changed & 0x02) != 0;
+            // Keep drag-hold tracking strictly bound to logical primary button (KRP `0x01`),
+            // independent of whether the Windows host swaps physical mouse buttons (`SM_SWAPBUTTON`).
+            if logical_left_changed {
+                if logical_left_down {
                     if !cfg!(test) {
                         let down_pt = if !*relative {
                             let (mx, my) =
@@ -16308,12 +16334,30 @@ fn dispatch_input_inner(
                         WIN_DRAG_LEFT_HELD.store(true, Ordering::Relaxed);
                     }
                 } else {
-                    btn_flags |= MOUSEEVENTF_LEFTUP;
                     WIN_DRAG_LEFT_HELD.store(false, Ordering::Relaxed);
                 }
             }
-            if (changed & 0x02) != 0 {
-                btn_flags |= if (cur & 0x02) != 0 {
+            let swapped = win_mouse_buttons_swapped();
+            let (phys_left_changed, phys_right_changed) = map_logical_mouse_buttons_for_win32(
+                logical_left_changed,
+                logical_right_changed,
+                swapped,
+            );
+            let (phys_left_cur, phys_right_cur) = map_logical_mouse_buttons_for_win32(
+                (cur & 0x01) != 0,
+                (cur & 0x02) != 0,
+                swapped,
+            );
+            let mut btn_flags = 0u32;
+            if phys_left_changed {
+                btn_flags |= if phys_left_cur {
+                    MOUSEEVENTF_LEFTDOWN
+                } else {
+                    MOUSEEVENTF_LEFTUP
+                };
+            }
+            if phys_right_changed {
+                btn_flags |= if phys_right_cur {
                     MOUSEEVENTF_RIGHTDOWN
                 } else {
                     MOUSEEVENTF_RIGHTUP
@@ -16374,10 +16418,15 @@ fn dispatch_input_inner(
                         },
                     },
                 });
+                let logical_wake_btn_flags = if logical_left_down {
+                    MOUSEEVENTF_LEFTDOWN
+                } else {
+                    0
+                };
                 if super::should_emit_winlogon_click_wake_pulse(
                     IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed),
                     *relative,
-                    btn_flags,
+                    logical_wake_btn_flags,
                 ) {
                     batch.push(INPUT {
                         r#type: INPUT_MOUSE,
@@ -17285,7 +17334,7 @@ fn release_all_modifiers_with_state_ex(
     }
 
     const MOUSEEVENTF_XUP: u32 = 0x0100;
-    let held_btns = if let Some(st) = state {
+    let (phys_left_up, phys_right_up, held_btns) = if let Some(st) = state {
         let b = st.last_buttons;
         st.last_buttons = 0;
         WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
@@ -17294,15 +17343,26 @@ fn release_all_modifiers_with_state_ex(
         st.fn_globe_held = false;
         st.pinch_zoom_accum = 0.0;
         st.win_wheel_quantizer = super::WinWheelDetentQuantizer::default();
-        b
+        // `st.last_buttons` stores logical KRP buttons; translate primary/secondary back to the
+        // physical Win32 buttons that were pressed under `SM_SWAPBUTTON`.
+        let (phys_left, phys_right) = map_logical_mouse_buttons_for_win32(
+            (b & 0x01) != 0,
+            (b & 0x02) != 0,
+            win_mouse_buttons_swapped(),
+        );
+        (phys_left, phys_right, b)
     } else {
+        // Per MSDN, `GetAsyncKeyState(VK_LBUTTON/VK_RBUTTON)` reports *physical* mouse button
+        // state regardless of `SM_SWAPBUTTON`, so it maps 1:1 to `MOUSEEVENTF_LEFTUP/RIGHTUP`.
+        let mut phys_left = false;
+        let mut phys_right = false;
         let mut b = 0u8;
         unsafe {
             if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
-                b |= 0x01;
+                phys_left = true;
             }
             if (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0 {
-                b |= 0x02;
+                phys_right = true;
             }
             if (GetAsyncKeyState(0x04) as u16 & 0x8000) != 0 {
                 b |= 0x04;
@@ -17314,13 +17374,13 @@ fn release_all_modifiers_with_state_ex(
                 b |= 0x10;
             }
         }
-        b
+        (phys_left, phys_right, b)
     };
     let mut mouse_up_flags = 0u32;
-    if (held_btns & 0x01) != 0 {
+    if phys_left_up {
         mouse_up_flags |= MOUSEEVENTF_LEFTUP;
     }
-    if (held_btns & 0x02) != 0 {
+    if phys_right_up {
         mouse_up_flags |= MOUSEEVENTF_RIGHTUP;
     }
     if (held_btns & 0x04) != 0 {
@@ -23963,6 +24023,46 @@ mod win_unit_tests {
         assert_eq!(
             decide_win_clipboard_format(WinClipboardFormatProbe::default()),
             WinClipboardFormatDecision::Empty
+        );
+    }
+
+    #[test]
+    fn map_logical_mouse_buttons_for_win32_respects_sm_swapbutton() {
+        // Standard right-handed mouse (`SM_SWAPBUTTON == 0`): identity mapping.
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(false, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(true, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(false, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(true, true, false),
+            (true, true)
+        );
+
+        // Left-handed mouse (`SM_SWAPBUTTON != 0`): pre-swap logical primary/secondary
+        // so `SendInput` + win32k's `SM_SWAPBUTTON` inversion yields the intended logical click.
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(false, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(true, false, true),
+            (false, true)
+        );
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(false, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            map_logical_mouse_buttons_for_win32(true, true, true),
+            (true, true)
         );
     }
 }

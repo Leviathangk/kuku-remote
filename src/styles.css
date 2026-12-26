@@ -284,14 +284,13 @@ select {
   background: var(--bg-canvas);
 }
 
-/* iOS 17 WKWebView full-bleed: avoid 100dvh shrinking by safe-area inset (~81pt) */
+/* iOS WKWebView full-bleed: track exact WKWebView.bounds (100%) instead of 100dvh (~81pt inset shrink, fb_3f482f2a) or stale 100vh across programmatic rotation / suspend-resume (#111) */
 @supports (-webkit-touch-callout: none) {
   html,
   body,
   #root,
   .kr-shell {
     height: 100%;
-    height: 100vh;
   }
 }
 
@@ -1251,6 +1250,15 @@ canvas[data-crisp-webkit="1"] {
     flex-shrink: 0;
     z-index: 22;
     transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+/* iOS WKWebView immersive stage: pin to exact full-bleed WKWebView.bounds (100%) instead of stale 100lvh/100vw across rotation or resume (#111) */
+@supports (-webkit-touch-callout: none) {
+  .kr-shell.kr-is-mobile.kr-mobile-immersive-stage,
+  .kr-shell.kr-mobile-immersive-stage {
+    width: 100%;
+    height: 100%;
   }
 }
 
