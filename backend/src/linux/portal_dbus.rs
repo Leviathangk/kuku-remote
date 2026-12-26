@@ -159,6 +159,17 @@ fn should_clear_portal_restore_token(err: &str) -> bool {
         || lower.contains("canceled")
 }
 
+/// Returns `true` when a failed `CombinedRemoteDesktop` portal session should automatically fall
+/// back to a `ScreenCast`-only session. Only explicit user cancellation (`PORTAL_START_DECLINED:1`)
+/// aborts without falling back.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_fallback_combined_to_screencast(err: &str) -> bool {
+    let Some(rest) = err.strip_prefix("PORTAL_START_DECLINED:1") else {
+        return true;
+    };
+    !rest.is_empty() && rest.as_bytes()[0].is_ascii_digit()
+}
+
 #[cfg(target_os = "linux")]
 pub struct PortalNegotiatedSession {
     pub kind: PortalSessionKind,
@@ -330,8 +341,18 @@ async fn query_u32_prop(proxy: &zbus::Proxy<'_>, prop: &str) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_portal_probe_async() -> PortalProbeInfo {
-    let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(800), zbus::Connection::session()).await
+async fn run_portal_probe_async(interactive: bool) -> PortalProbeInfo {
+    let connect_timeout = if interactive {
+        Duration::from_millis(3_000)
+    } else {
+        Duration::from_millis(800)
+    };
+    let prop_timeout = if interactive {
+        Duration::from_millis(2_500)
+    } else {
+        Duration::from_millis(700)
+    };
+    let Ok(Ok(conn)) = tokio::time::timeout(connect_timeout, zbus::Connection::session()).await
     else {
         return PortalProbeInfo::default();
     };
@@ -344,26 +365,23 @@ async fn run_portal_probe_async() -> PortalProbeInfo {
         .ok();
 
     let (sc_ver, sc_cursor) = if let Some(ref sc) = sc_proxy {
-        let ver = tokio::time::timeout(Duration::from_millis(700), query_u32_prop(sc, "version"))
+        let ver = tokio::time::timeout(prop_timeout, query_u32_prop(sc, "version"))
             .await
             .ok()
             .flatten()
             .unwrap_or(0);
-        let curs = tokio::time::timeout(
-            Duration::from_millis(700),
-            query_u32_prop(sc, "AvailableCursorModes"),
-        )
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+        let curs = tokio::time::timeout(prop_timeout, query_u32_prop(sc, "AvailableCursorModes"))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         (ver, curs)
     } else {
         (0, 0)
     };
 
     let rd_ver = if let Some(ref rd) = rd_proxy {
-        tokio::time::timeout(Duration::from_millis(700), query_u32_prop(rd, "version"))
+        tokio::time::timeout(prop_timeout, query_u32_prop(rd, "version"))
             .await
             .ok()
             .flatten()
@@ -383,22 +401,36 @@ async fn run_portal_probe_async() -> PortalProbeInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn run_portal_probe_in_helper_thread() -> PortalProbeInfo {
+fn run_portal_probe_in_helper_thread(interactive: bool) -> PortalProbeInfo {
     let handle = std::thread::Builder::new()
         .name("kuku-portal-probe".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             else {
                 return PortalProbeInfo::default();
             };
-            rt.block_on(run_portal_probe_async())
+            rt.block_on(run_portal_probe_async(interactive))
         });
     match handle {
         Ok(jh) => jh.join().unwrap_or_default(),
         Err(_) => PortalProbeInfo::default(),
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_portal_desktop_available_interactive() -> PortalProbeInfo {
+    let cell = PORTAL_PROBE_CACHE.get_or_init(|| Mutex::new((None, PortalProbeInfo::default())));
+    let probed = if tokio::runtime::Handle::try_current().is_ok() {
+        run_portal_probe_in_helper_thread(true)
+    } else {
+        block_on_portal_safe(run_portal_probe_async(true))
+    };
+    if let Ok(mut g) = cell.lock() {
+        *g = (Some(Instant::now()), probed.clone());
+    }
+    probed
 }
 
 #[cfg(target_os = "linux")]
@@ -421,9 +453,9 @@ pub fn probe_portal_desktop_available() -> PortalProbeInfo {
     // Tokio thread (e.g. `spawn_blocking` or async worker) so cold/expired probes never return
     // stale defaults and never panic with "Cannot start a runtime from within a runtime".
     let probed = if tokio::runtime::Handle::try_current().is_ok() {
-        run_portal_probe_in_helper_thread()
+        run_portal_probe_in_helper_thread(false)
     } else {
-        block_on_portal_safe(run_portal_probe_async())
+        block_on_portal_safe(run_portal_probe_async(false))
     };
     if let Ok(mut g) = cell.lock() {
         *g = (Some(Instant::now()), probed.clone());
@@ -600,6 +632,7 @@ fn spawn_session_closed_watcher(
 async fn negotiate_combined_session_once(
     conn: &zbus::Connection,
     cursor_mode: u32,
+    available_cursor_modes: u32,
     remote_desktop_version: u32,
     restore_token: Option<&str>,
     interactive: bool,
@@ -653,7 +686,8 @@ async fn negotiate_combined_session_once(
 
     let outcome: Result<(PortalNegotiatedSession, Option<String>), String> = async {
         let h2 = next_token("kuku_sd");
-        let (code2, _) = call_portal_request(
+        let sent_persist = remote_desktop_version >= 2;
+        let sd_res = call_portal_request(
             conn,
             &rd_proxy,
             "SelectDevices",
@@ -664,7 +698,7 @@ async fn negotiate_combined_session_once(
                     "types",
                     Value::U32(PORTAL_DEVICE_KEYBOARD | PORTAL_DEVICE_POINTER),
                 );
-                if remote_desktop_version >= 2 {
+                if sent_persist {
                     opts.insert("persist_mode", Value::U32(PORTAL_PERSIST_PERSISTENT));
                     if let Some(tok) = restore_token {
                         opts.insert("restore_token", Value::from(tok));
@@ -675,13 +709,52 @@ async fn negotiate_combined_session_once(
             &h2,
             Duration::from_secs(8),
         )
-        .await?;
-        if code2 != 0 {
-            return Err(format!("RemoteDesktop.SelectDevices failed with response={code2}"));
+        .await;
+        let sd_first_err = match sd_res {
+            Ok((0, _)) => None,
+            Ok((1, _)) => return Err("RemoteDesktop.SelectDevices failed with response=1".to_owned()),
+            Ok((code2, _)) => Some(format!("RemoteDesktop.SelectDevices failed with response={code2}")),
+            Err(e) if e.starts_with("PORTAL_UNSUPPORTED:") => return Err(e),
+            Err(e) => Some(e),
+        };
+        if let Some(first_err) = sd_first_err {
+            if sent_persist && (interactive || restore_token.is_none()) {
+                let msg = format!(
+                    "RemoteDesktop.SelectDevices with persist_mode=2 failed ({first_err}); retrying without persist_mode/restore_token"
+                );
+                tracing::warn!("{msg}");
+                kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                let h2_retry = next_token("kuku_sd_r");
+                let (code2_retry, _) = call_portal_request(
+                    conn,
+                    &rd_proxy,
+                    "SelectDevices",
+                    |ht| {
+                        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                        opts.insert("handle_token", Value::from(ht.to_owned()));
+                        opts.insert(
+                            "types",
+                            Value::U32(PORTAL_DEVICE_KEYBOARD | PORTAL_DEVICE_POINTER),
+                        );
+                        (sess_obj_path.clone(), opts)
+                    },
+                    &h2_retry,
+                    Duration::from_secs(8),
+                )
+                .await?;
+                if code2_retry != 0 {
+                    return Err(format!(
+                        "RemoteDesktop.SelectDevices retry failed with response={code2_retry} (first={first_err})"
+                    ));
+                }
+            } else {
+                return Err(first_err);
+            }
         }
 
+        let mut actual_cursor_mode = cursor_mode;
         let h3 = next_token("kuku_ss");
-        let (code3, _) = call_portal_request(
+        let ss_res = call_portal_request(
             conn,
             &sc_proxy,
             "SelectSources",
@@ -698,9 +771,50 @@ async fn negotiate_combined_session_once(
             &h3,
             Duration::from_secs(8),
         )
-        .await?;
-        if code3 != 0 {
-            return Err(format!("ScreenCast.SelectSources failed with response={code3}"));
+        .await;
+        let ss_first_err = match ss_res {
+            Ok((0, _)) => None,
+            Ok((1, _)) => return Err("ScreenCast.SelectSources failed with response=1".to_owned()),
+            Ok((code3, _)) => Some(format!("ScreenCast.SelectSources failed with response={code3}")),
+            Err(e) if e.starts_with("PORTAL_UNSUPPORTED:") => return Err(e),
+            Err(e) => Some(e),
+        };
+        if let Some(first_err) = ss_first_err {
+            let fallback_cursor_mode = if (available_cursor_modes & PORTAL_CURSOR_EMBEDDED) != 0 {
+                PORTAL_CURSOR_EMBEDDED
+            } else {
+                0
+            };
+            let msg = format!(
+                "ScreenCast.SelectSources (combined) failed ({first_err}); retrying with multiple=false cursor_mode={fallback_cursor_mode}"
+            );
+            tracing::warn!("{msg}");
+            kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+            let h3_retry = next_token("kuku_ss_r");
+            let (code3_retry, _) = call_portal_request(
+                conn,
+                &sc_proxy,
+                "SelectSources",
+                |ht| {
+                    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                    opts.insert("handle_token", Value::from(ht.to_owned()));
+                    opts.insert("types", Value::U32(PORTAL_SOURCE_MONITOR));
+                    opts.insert("multiple", Value::Bool(false));
+                    if fallback_cursor_mode != 0 {
+                        opts.insert("cursor_mode", Value::U32(fallback_cursor_mode));
+                    }
+                    (sess_obj_path.clone(), opts)
+                },
+                &h3_retry,
+                Duration::from_secs(8),
+            )
+            .await?;
+            if code3_retry != 0 {
+                return Err(format!(
+                    "ScreenCast.SelectSources retry failed with response={code3_retry} (first={first_err})"
+                ));
+            }
+            actual_cursor_mode = fallback_cursor_mode;
         }
 
         let h4 = next_token("kuku_st");
@@ -776,7 +890,7 @@ async fn negotiate_combined_session_once(
                 pipewire_fd,
                 eis_fd,
                 eis_connected,
-                cursor_mode_used: cursor_mode,
+                cursor_mode_used: actual_cursor_mode,
                 has_rotated_restore_token: new_token.is_some(),
                 session_alive: Arc::clone(&alive),
                 conn: conn.clone(),
@@ -797,6 +911,7 @@ async fn negotiate_combined_session_once(
 async fn negotiate_screencast_only_once(
     conn: &zbus::Connection,
     cursor_mode: u32,
+    available_cursor_modes: u32,
     screencast_version: u32,
     restore_token: Option<&str>,
     interactive: bool,
@@ -846,8 +961,9 @@ async fn negotiate_screencast_only_once(
     };
 
     let outcome: Result<(PortalNegotiatedSession, Option<String>), String> = async {
+        let mut actual_cursor_mode = cursor_mode;
         let h2 = next_token("kuku_sc_ss");
-        let (code2, _) = call_portal_request(
+        let ss_res = call_portal_request(
             conn,
             &sc_proxy,
             "SelectSources",
@@ -870,9 +986,56 @@ async fn negotiate_screencast_only_once(
             &h2,
             Duration::from_secs(8),
         )
-        .await?;
-        if code2 != 0 {
-            return Err(format!("ScreenCast.SelectSources failed with response={code2}"));
+        .await;
+        let ss_first_err = match ss_res {
+            Ok((0, _)) => None,
+            Ok((1, _)) => return Err("ScreenCast.SelectSources failed with response=1".to_owned()),
+            Ok((code2, _)) => Some(format!("ScreenCast.SelectSources failed with response={code2}")),
+            Err(e) if e.starts_with("PORTAL_UNSUPPORTED:") => return Err(e),
+            Err(e) => Some(e),
+        };
+        if let Some(first_err) = ss_first_err {
+            let fallback_cursor_mode = if (available_cursor_modes & PORTAL_CURSOR_EMBEDDED) != 0 {
+                PORTAL_CURSOR_EMBEDDED
+            } else {
+                0
+            };
+            let msg = format!(
+                "ScreenCast.SelectSources (screencast-only) failed ({first_err}); retrying with multiple=false cursor_mode={fallback_cursor_mode}"
+            );
+            tracing::warn!("{msg}");
+            kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+            let h2_retry = next_token("kuku_sc_ss_r");
+            let (code2_retry, _) = call_portal_request(
+                conn,
+                &sc_proxy,
+                "SelectSources",
+                |ht| {
+                    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                    opts.insert("handle_token", Value::from(ht.to_owned()));
+                    opts.insert("types", Value::U32(PORTAL_SOURCE_MONITOR));
+                    opts.insert("multiple", Value::Bool(false));
+                    if fallback_cursor_mode != 0 {
+                        opts.insert("cursor_mode", Value::U32(fallback_cursor_mode));
+                    }
+                    if screencast_version >= 4 {
+                        opts.insert("persist_mode", Value::U32(PORTAL_PERSIST_PERSISTENT));
+                        if let Some(tok) = restore_token {
+                            opts.insert("restore_token", Value::from(tok));
+                        }
+                    }
+                    (sess_obj_path.clone(), opts)
+                },
+                &h2_retry,
+                Duration::from_secs(8),
+            )
+            .await?;
+            if code2_retry != 0 {
+                return Err(format!(
+                    "ScreenCast.SelectSources retry failed with response={code2_retry} (first={first_err})"
+                ));
+            }
+            actual_cursor_mode = fallback_cursor_mode;
         }
 
         let h3 = next_token("kuku_sc_st");
@@ -926,7 +1089,7 @@ async fn negotiate_screencast_only_once(
                 pipewire_fd: OwnedFd::from(pw_zv_fd),
                 eis_fd: None,
                 eis_connected: false,
-                cursor_mode_used: cursor_mode,
+                cursor_mode_used: actual_cursor_mode,
                 has_rotated_restore_token: new_token.is_some(),
                 session_alive: Arc::clone(&alive),
                 conn: conn.clone(),
@@ -961,8 +1124,15 @@ pub fn open_portal_session_blocking(
         return Err("portal_no_restore_token_for_silent_start".to_owned());
     }
 
-    let probe = probe_portal_desktop_available();
-    if !probe.dbus_reachable || !probe.screencast_available {
+    let probe = if interactive {
+        probe_portal_desktop_available_interactive()
+    } else {
+        probe_portal_desktop_available()
+    };
+    if !probe.dbus_reachable {
+        return Err("portal_dbus_session_unreachable".to_owned());
+    }
+    if !interactive && !probe.screencast_available {
         return Err("portal_screencast_unavailable".to_owned());
     }
     let cursor_mode = if probe.available_cursor_modes == 0 {
@@ -982,6 +1152,8 @@ pub fn open_portal_session_blocking(
             Some((t, c)) => (Some(t), c),
             None => (None, true),
         };
+        let mut sc_restore_token = saved_tok.clone();
+        let mut combined_fallback_err: Option<String> = None;
 
         let try_combined =
             probe.remote_desktop_available && (saved_was_combined || (interactive && saved_tok.is_none()));
@@ -989,6 +1161,7 @@ pub fn open_portal_session_blocking(
             match negotiate_combined_session_once(
                 &conn,
                 cursor_mode,
+                probe.available_cursor_modes,
                 probe.remote_desktop_version,
                 saved_tok.as_deref(),
                 interactive,
@@ -1021,11 +1194,8 @@ pub fn open_portal_session_blocking(
                     }
                     return Ok(sess);
                 }
-                Err(err) if err.starts_with("PORTAL_UNSUPPORTED:") => {
-                    tracing::info!("RemoteDesktop portal unsupported; falling back to ScreenCast-only");
-                }
                 Err(err) => {
-                    if err == "PORTAL_START_DECLINED:1" {
+                    if !should_fallback_combined_to_screencast(&err) {
                         if !interactive && saved_tok.is_some() {
                             if !session_locked && should_clear_portal_restore_token(&err) {
                                 let (fails, should_clear) = record_silent_restore_outcome(true);
@@ -1049,60 +1219,83 @@ pub fn open_portal_session_blocking(
                         }
                         return Err(err);
                     }
-                    if saved_tok.is_some() {
-                        let explicit_reject =
-                            !session_locked && should_clear_portal_restore_token(&err);
-                        if interactive {
-                            if !explicit_reject {
-                                tracing::warn!(
-                                    session_locked,
-                                    error = %err,
-                                    "transient Wayland portal error during interactive restore; preserving restore_token"
-                                );
-                                return Err(err);
-                            }
+                    if interactive {
+                        let mut fallback_err = err;
+                        if saved_tok.is_some()
+                            && !fallback_err.starts_with("PORTAL_UNSUPPORTED:")
+                            && !session_locked
+                            && should_clear_portal_restore_token(&fallback_err)
+                        {
                             let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
-                            let (sess, new_tok) = negotiate_combined_session_once(
+                            match negotiate_combined_session_once(
                                 &conn,
                                 cursor_mode,
+                                probe.available_cursor_modes,
                                 probe.remote_desktop_version,
                                 None,
                                 true,
                             )
-                            .await?;
-                            CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
-                            if let Some(nt) = new_tok {
-                                if let Err(e) = portal_token_store::save_restore_token(
-                                    &data_dir,
-                                    &tok_key,
-                                    "combined",
-                                    &nt,
-                                ) {
-                                    let msg = format!(
-                                        "failed to persist Wayland portal restore_token (combined-reauth, rd_ver={}, sc_ver={}): {e}",
-                                        probe.remote_desktop_version, probe.screencast_version
-                                    );
-                                    tracing::warn!("{msg}");
-                                    kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Warn,
-                                        "host.perm",
-                                        &msg,
-                                    );
+                            .await
+                            {
+                                Ok((sess, new_tok)) => {
+                                    CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
+                                    if let Some(nt) = new_tok {
+                                        if let Err(e) = portal_token_store::save_restore_token(
+                                            &data_dir,
+                                            &tok_key,
+                                            "combined",
+                                            &nt,
+                                        ) {
+                                            let msg = format!(
+                                                "failed to persist Wayland portal restore_token (combined-reauth, rd_ver={}, sc_ver={}): {e}",
+                                                probe.remote_desktop_version, probe.screencast_version
+                                            );
+                                            tracing::warn!("{msg}");
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "host.perm",
+                                                &msg,
+                                            );
+                                        }
+                                    } else {
+                                        let msg = format!(
+                                            "Wayland portal Start succeeded without restore_token (kind=combined-reauth, rd_ver={}, sc_ver={})",
+                                            probe.remote_desktop_version, probe.screencast_version
+                                        );
+                                        tracing::warn!("{msg}");
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "host.perm",
+                                            &msg,
+                                        );
+                                    }
+                                    return Ok(sess);
                                 }
-                            } else {
-                                let msg = format!(
-                                    "Wayland portal Start succeeded without restore_token (kind=combined-reauth, rd_ver={}, sc_ver={})",
-                                    probe.remote_desktop_version, probe.screencast_version
-                                );
-                                tracing::warn!("{msg}");
-                                kuku_proto::record_diag(
-                                    kuku_proto::DiagLevel::Warn,
-                                    "host.perm",
-                                    &msg,
-                                );
+                                Err(err2) => {
+                                    if !should_fallback_combined_to_screencast(&err2) {
+                                        return Err(err2);
+                                    }
+                                    fallback_err = err2;
+                                }
                             }
-                            return Ok(sess);
                         }
+                        let msg = format!(
+                            "Wayland CombinedRemoteDesktop portal failed ({fallback_err}); falling back to ScreenCast-only (rd_ver={}, sc_ver={})",
+                            probe.remote_desktop_version, probe.screencast_version
+                        );
+                        tracing::warn!("{msg}");
+                        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                        combined_fallback_err = Some(fallback_err);
+                        sc_restore_token = None;
+                    } else if err.starts_with("PORTAL_UNSUPPORTED:") {
+                        let msg = format!(
+                            "RemoteDesktop portal unsupported during silent restore ({err}); falling back to ScreenCast-only"
+                        );
+                        tracing::info!("{msg}");
+                        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                    } else if saved_tok.is_some() {
+                        let explicit_reject =
+                            !session_locked && should_clear_portal_restore_token(&err);
                         let (fails, should_clear) = record_silent_restore_outcome(explicit_reject);
                         if should_clear {
                             tracing::warn!(
@@ -1129,18 +1322,21 @@ pub fn open_portal_session_blocking(
                         } else {
                             err
                         });
+                    } else {
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             }
         }
 
-        // ScreenCast-only fallback (e.g. Hyprland / Sway or saved ScreenCast-only token)
+        // ScreenCast-only fallback (e.g. Hyprland / Sway, KDE Plasma 6 RemoteDesktop quirks, or
+        // saved ScreenCast-only token)
         match negotiate_screencast_only_once(
             &conn,
             cursor_mode,
+            probe.available_cursor_modes,
             probe.screencast_version,
-            saved_tok.as_deref(),
+            sc_restore_token.as_deref(),
             interactive,
         )
         .await
@@ -1172,8 +1368,8 @@ pub fn open_portal_session_blocking(
                 Ok(sess)
             }
             Err(err) => {
-                if err == "PORTAL_START_DECLINED:1" {
-                    if !interactive && saved_tok.is_some() {
+                if !should_fallback_combined_to_screencast(&err) {
+                    if !interactive && sc_restore_token.is_some() {
                         if !session_locked && should_clear_portal_restore_token(&err) {
                             let (fails, should_clear) = record_silent_restore_outcome(true);
                             if should_clear {
@@ -1195,7 +1391,7 @@ pub fn open_portal_session_blocking(
                     }
                     return Err(err);
                 }
-                if saved_tok.is_some() {
+                if sc_restore_token.is_some() {
                     let explicit_reject =
                         !session_locked && should_clear_portal_restore_token(&err);
                     if interactive {
@@ -1211,6 +1407,7 @@ pub fn open_portal_session_blocking(
                         let (sess, new_tok) = negotiate_screencast_only_once(
                             &conn,
                             cursor_mode,
+                            probe.available_cursor_modes,
                             probe.screencast_version,
                             None,
                             true,
@@ -1276,7 +1473,11 @@ pub fn open_portal_session_blocking(
                         err
                     });
                 }
-                Err(err)
+                if let Some(ce) = combined_fallback_err {
+                    Err(format!("combined={ce}; screencast={err}"))
+                } else {
+                    Err(err)
+                }
             }
         }
     })
@@ -1388,5 +1589,39 @@ mod tests {
         assert_eq!(next_silent_restore_fail_state(1, false), (0, false));
         assert_eq!(next_silent_restore_fail_state(0, true), (1, false));
         assert_eq!(next_silent_restore_fail_state(1, true), (2, true));
+    }
+
+    #[test]
+    fn should_fallback_combined_to_screencast_only_blocks_user_cancel() {
+        // Explicit user cancellation (`response=1`) must NOT pop up a second ScreenCast dialog.
+        assert!(!should_fallback_combined_to_screencast(
+            "PORTAL_START_DECLINED:1"
+        ));
+        assert!(!should_fallback_combined_to_screencast(
+            "PORTAL_START_DECLINED:1 (user cancelled)"
+        ));
+
+        // Any other combined-session failure must fall back to ScreenCast-only.
+        assert!(should_fallback_combined_to_screencast(
+            "PORTAL_UNSUPPORTED: org.freedesktop.DBus.Error.UnknownMethod"
+        ));
+        assert!(should_fallback_combined_to_screencast(
+            "PORTAL_START_DECLINED:2"
+        ));
+        assert!(should_fallback_combined_to_screencast(
+            "PORTAL_START_DECLINED:10"
+        ));
+        assert!(should_fallback_combined_to_screencast(
+            "RemoteDesktop.Start returned zero streams"
+        ));
+        assert!(should_fallback_combined_to_screencast(
+            "RemoteDesktop.SelectDevices failed with response=2"
+        ));
+        assert!(should_fallback_combined_to_screencast(
+            "ScreenCast.SelectSources failed with response=2"
+        ));
+        assert!(should_fallback_combined_to_screencast(
+            "Portal SelectDevices call failed: org.freedesktop.DBus.Error.InvalidArgs"
+        ));
     }
 }

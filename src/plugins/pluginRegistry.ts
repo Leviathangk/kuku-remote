@@ -779,7 +779,7 @@ export function createPluginRegistryStore(
       const officialIds = new Set<string>(OFFICIAL_PLUGIN_CATALOG.map((d) => d.id));
       const nextPlugins: Record<string, PluginRuntimeState> = {};
       const nextCustomManifests: Record<string, InstalledCustomPluginManifest> =
-        profile === "store" ? {} : { ...(snapshot.customManifests ?? {}) };
+        profile === "store" ? {} : { ...snapshot.customManifests };
       let changed = false;
       let pkgChanged = false;
       const nextInstalledPackageVersions: Record<string, string> = {};
@@ -1058,7 +1058,7 @@ export function createPluginRegistryStore(
         }
         const nextPlugins = { ...snapshot.plugins };
         delete nextPlugins[id];
-        const nextCustomManifests = { ...(snapshot.customManifests ?? {}) };
+        const nextCustomManifests = { ...snapshot.customManifests };
         delete nextCustomManifests[id];
         delete installedPackageVersions[id];
         persistState({
@@ -1263,7 +1263,7 @@ export function createPluginRegistryStore(
       );
     },
     readRawPlainConfig: (id) => readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
-    readRawSecretConfig: (id) => ({ ...(memorySecrets.get(id) ?? {}) }),
+    readRawSecretConfig: (id) => ({ ...memorySecrets.get(id) }),
     hydratePluginConfig: (id, plain, secrets) => {
       if (plain && typeof plain === "object" && !Array.isArray(plain)) {
         const cleanPlain: Record<string, unknown> = {};
@@ -1295,7 +1295,7 @@ export function createPluginRegistryStore(
       if (!desc) {
         if (profile === "store" || !snapshot.plugins[id]) return {};
         const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
-        const curSecret: Record<string, string> = { ...(memorySecrets.get(id) ?? {}) };
+        const curSecret: Record<string, string> = { ...memorySecrets.get(id) };
         const schemaMap = new Map(
           (snapshot.customManifests?.[id]?.settingsSchema ?? []).map((f) => [f.key, f])
         );
@@ -1327,7 +1327,7 @@ export function createPluginRegistryStore(
         return { ...curPlain, ...curSecret } as Record<string, boolean | number | string>;
       }
       const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
-      const curSecret: Record<string, unknown> = { ...(memorySecrets.get(id) ?? {}) };
+      const curSecret: Record<string, unknown> = { ...memorySecrets.get(id) };
       const fieldMap = new Map(desc.settingsSchema.map((f) => [f.key, f]));
       for (const [k, v] of Object.entries(patch)) {
         const field = fieldMap.get(k);

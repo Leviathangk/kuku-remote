@@ -58,7 +58,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.1.9
-        CFBundleVersion: "1090045"
+        CFBundleVersion: "1090046"
         ITSAppUsesNonExemptEncryption: false
         UIApplicationSupportsIndirectInputEvents: true
         KukuAppGroupIdentifier: group.com.kukuvm.remote

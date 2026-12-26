@@ -521,11 +521,7 @@ async fn handle_ws_client(
                     active_frames.next_magic_h264_parts(last_seq);
                 if needs_kf {
                     if last_kf_req.elapsed() >= Duration::from_millis(180) {
-                        if last_seq == 0 {
-                            let _ = client.request_keyframe();
-                        } else {
-                            let _ = client.request_keyframe_with_loss_hint();
-                        }
+                        let _ = client.request_keyframe();
                         last_kf_req = std::time::Instant::now();
                     }
                     break;

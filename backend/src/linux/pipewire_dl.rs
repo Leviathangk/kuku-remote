@@ -6,9 +6,9 @@
 //! `DT_NEEDED` ELF entries.
 
 #[cfg(target_os = "linux")]
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(target_os = "linux")]
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 // ============================================================================
 // Pure-Rust SPA Type & Video Constants (`linux` + `test`)
@@ -984,65 +984,151 @@ pub struct PipeWireLib {
 }
 
 #[cfg(target_os = "linux")]
-static PIPEWIRE_LIB: OnceLock<Option<PipeWireLib>> = OnceLock::new();
+static PIPEWIRE_LIB: OnceLock<PipeWireLib> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static PIPEWIRE_LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static LAST_PIPEWIRE_LOAD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
 static PW_INIT_DONE: OnceLock<()> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
+const PIPEWIRE_CANDIDATES: &[&CStr] = &[
+    c"libpipewire-0.3.so.0",
+    c"libpipewire-0.3.so",
+    c"/usr/lib64/libpipewire-0.3.so.0",
+    c"/usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0",
+    c"/usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0",
+    c"/lib64/libpipewire-0.3.so.0",
+];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn last_pipewire_load_error() -> Option<String> {
+    LAST_PIPEWIRE_LOAD_ERROR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn set_last_pipewire_load_error(err: Option<String>) -> bool {
+    let cell = LAST_PIPEWIRE_LOAD_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        let changed = *g != err;
+        *g = err;
+        changed
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl PipeWireLib {
+    fn try_load_uncached() -> Result<Self, String> {
+        let lib = unsafe {
+            let h = super::sys_dl::open_any_with_errors(PIPEWIRE_CANDIDATES)?;
+            let pw_init: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) =
+                super::sys_dl::load_sym_with_error(h, c"pw_init")?;
+            Self {
+                pw_init,
+                pw_thread_loop_new: super::sys_dl::load_sym_with_error(h, c"pw_thread_loop_new")?,
+                pw_thread_loop_start: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_thread_loop_start",
+                )?,
+                pw_thread_loop_stop: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_thread_loop_stop",
+                )?,
+                pw_thread_loop_destroy: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_thread_loop_destroy",
+                )?,
+                pw_thread_loop_lock: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_thread_loop_lock",
+                )?,
+                pw_thread_loop_unlock: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_thread_loop_unlock",
+                )?,
+                pw_thread_loop_get_loop: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_thread_loop_get_loop",
+                )?,
+                pw_context_new: super::sys_dl::load_sym_with_error(h, c"pw_context_new")?,
+                pw_context_connect: super::sys_dl::load_sym(h, c"pw_context_connect"),
+                pw_context_connect_fd: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_context_connect_fd",
+                )?,
+                pw_context_destroy: super::sys_dl::load_sym_with_error(h, c"pw_context_destroy")?,
+                pw_core_disconnect: super::sys_dl::load_sym_with_error(h, c"pw_core_disconnect")?,
+                pw_properties_new: super::sys_dl::load_sym_with_error(h, c"pw_properties_new")?,
+                pw_stream_new: super::sys_dl::load_sym_with_error(h, c"pw_stream_new")?,
+                pw_stream_add_listener: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_stream_add_listener",
+                )?,
+                pw_stream_connect: super::sys_dl::load_sym_with_error(h, c"pw_stream_connect")?,
+                pw_stream_update_params: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_stream_update_params",
+                )?,
+                pw_stream_dequeue_buffer: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_stream_dequeue_buffer",
+                )?,
+                pw_stream_queue_buffer: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_stream_queue_buffer",
+                )?,
+                pw_stream_disconnect: super::sys_dl::load_sym_with_error(
+                    h,
+                    c"pw_stream_disconnect",
+                )?,
+                pw_stream_destroy: super::sys_dl::load_sym_with_error(h, c"pw_stream_destroy")?,
+                pw_stream_set_active: super::sys_dl::load_sym(h, c"pw_stream_set_active"),
+            }
+        };
+        PW_INIT_DONE.get_or_init(|| unsafe {
+            (lib.pw_init)(std::ptr::null_mut(), std::ptr::null_mut());
+        });
+        Ok(lib)
+    }
+
     pub fn load() -> Option<&'static Self> {
-        PIPEWIRE_LIB
-            .get_or_init(|| unsafe {
-                let h = super::sys_dl::open_any(&[
-                    c"libpipewire-0.3.so.0",
-                    c"libpipewire-0.3.so",
-                ]);
-                if h.is_null() {
-                    return None;
+        if let Some(lib) = PIPEWIRE_LIB.get() {
+            return Some(lib);
+        }
+        let _guard = PIPEWIRE_LOAD_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .ok();
+        if let Some(lib) = PIPEWIRE_LIB.get() {
+            return Some(lib);
+        }
+        match Self::try_load_uncached() {
+            Ok(lib) => {
+                set_last_pipewire_load_error(None);
+                let _ = PIPEWIRE_LIB.set(lib);
+                PIPEWIRE_LIB.get()
+            }
+            Err(err) => {
+                if set_last_pipewire_load_error(Some(err.clone())) {
+                    tracing::warn!(error = %err, "Failed to dynamically load libpipewire-0.3");
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.perm",
+                        &format!("libpipewire-0.3 load failed: {err}"),
+                    );
                 }
-                let pw_init: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) =
-                    super::sys_dl::load_sym(h, c"pw_init")?;
-                let lib = Self {
-                    pw_init,
-                    pw_thread_loop_new: super::sys_dl::load_sym(h, c"pw_thread_loop_new")?,
-                    pw_thread_loop_start: super::sys_dl::load_sym(h, c"pw_thread_loop_start")?,
-                    pw_thread_loop_stop: super::sys_dl::load_sym(h, c"pw_thread_loop_stop")?,
-                    pw_thread_loop_destroy: super::sys_dl::load_sym(h, c"pw_thread_loop_destroy")?,
-                    pw_thread_loop_lock: super::sys_dl::load_sym(h, c"pw_thread_loop_lock")?,
-                    pw_thread_loop_unlock: super::sys_dl::load_sym(h, c"pw_thread_loop_unlock")?,
-                    pw_thread_loop_get_loop: super::sys_dl::load_sym(
-                        h,
-                        c"pw_thread_loop_get_loop",
-                    )?,
-                    pw_context_new: super::sys_dl::load_sym(h, c"pw_context_new")?,
-                    pw_context_connect: super::sys_dl::load_sym(h, c"pw_context_connect"),
-                    pw_context_connect_fd: super::sys_dl::load_sym(h, c"pw_context_connect_fd")?,
-                    pw_context_destroy: super::sys_dl::load_sym(h, c"pw_context_destroy")?,
-                    pw_core_disconnect: super::sys_dl::load_sym(h, c"pw_core_disconnect")?,
-                    pw_properties_new: super::sys_dl::load_sym(h, c"pw_properties_new")?,
-                    pw_stream_new: super::sys_dl::load_sym(h, c"pw_stream_new")?,
-                    pw_stream_add_listener: super::sys_dl::load_sym(h, c"pw_stream_add_listener")?,
-                    pw_stream_connect: super::sys_dl::load_sym(h, c"pw_stream_connect")?,
-                    pw_stream_update_params: super::sys_dl::load_sym(
-                        h,
-                        c"pw_stream_update_params",
-                    )?,
-                    pw_stream_dequeue_buffer: super::sys_dl::load_sym(
-                        h,
-                        c"pw_stream_dequeue_buffer",
-                    )?,
-                    pw_stream_queue_buffer: super::sys_dl::load_sym(h, c"pw_stream_queue_buffer")?,
-                    pw_stream_disconnect: super::sys_dl::load_sym(h, c"pw_stream_disconnect")?,
-                    pw_stream_destroy: super::sys_dl::load_sym(h, c"pw_stream_destroy")?,
-                    pw_stream_set_active: super::sys_dl::load_sym(h, c"pw_stream_set_active"),
-                };
-                PW_INIT_DONE.get_or_init(|| {
-                    (lib.pw_init)(std::ptr::null_mut(), std::ptr::null_mut());
-                });
-                Some(lib)
-            })
-            .as_ref()
+                None
+            }
+        }
     }
 
     pub fn is_available() -> bool {

@@ -2106,6 +2106,7 @@ enum OutboundItem {
     /// All other JSON RPCs use `Text`, which ALWAYS seals under `0x7F` Full AEAD.
     BulkText(String),
     Binary(Vec<u8>),
+    Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close,
 }
@@ -2839,6 +2840,7 @@ pub struct KrpRemoteClient {
     term_notify: watch::Sender<u64>,
     audio_rx_ring: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
     audio_notify: watch::Sender<u64>,
+    ws_pong_notify: watch::Sender<(u64, u32)>,
     next_audio_consumer_id: AtomicU64,
     audio_consumers: Mutex<Vec<(u64, u16)>>,
     loopback_tunnel_rx: Mutex<HashMap<String, Vec<u8>>>,
@@ -2965,9 +2967,26 @@ fn is_reliable_stream_video_active(now_ms: u64, last_v_ms: u64, last_tcp_v_ms: u
 }
 
 #[inline]
-fn should_clear_udp_active_on_reliable_video(now_ms: u64, act_ms: u64, last_v_ms: u64) -> bool {
-    let baseline_ms = last_v_ms.max(act_ms);
-    baseline_ms > 0 && now_ms.saturating_sub(baseline_ms) >= 1_000
+fn should_clear_udp_active_on_reliable_video(
+    now_ms: u64,
+    act_ms: u64,
+    sub_ms: u64,
+    last_v_ms: u64,
+    via_relay: bool,
+    tcp_frames_rx: u64,
+) -> bool {
+    let base_ms = last_v_ms.max(act_ms).max(sub_ms);
+    if base_ms == 0 {
+        return false;
+    }
+    if via_relay && last_v_ms == 0 {
+        // On OfficialRelay, Host intentionally delivers Frame-0 and all pre-ACK frames over
+        // TCP/WS until the first video frame is ACKed (`should_allow_relay_udp_video`).
+        // Avoid falsely clearing `udp_active` or bumping `udp_demote_round` during bootstrap.
+        tcp_frames_rx >= 4 && now_ms.saturating_sub(base_ms) >= 2_500
+    } else {
+        now_ms.saturating_sub(base_ms) >= 1_000
+    }
 }
 
 /// Strict single-writer ownership gate for `live_rtt_ms`:
@@ -3052,13 +3071,25 @@ fn should_send_recovery_udp_probe(
 #[inline]
 fn should_send_probe_ack_rx_confirm(
     udp_active: bool,
+    reliable_active: bool,
     is_demoted: bool,
     now_ms: u64,
     last_confirm_ms: u64,
 ) -> bool {
-    udp_active
-        && !is_demoted
-        && (last_confirm_ms == 0 || now_ms.saturating_sub(last_confirm_ms) >= 1_000)
+    if is_demoted {
+        return false;
+    }
+    if udp_active {
+        last_confirm_ms == 0 || now_ms.saturating_sub(last_confirm_ms) >= 1_000
+    } else if reliable_active {
+        // When the host demotes UDP -> TCP while the client's own demotion cooldown is clear,
+        // periodic 2s recovery probes send `rx_ok=0` so the host clears `rx_confirmed=false`.
+        // Echoing `plain[8]=1` on `PROBE_ACK` (throttled `>= 2_000ms`) breaks that circular
+        // deadlock without flipping `udp_active=true` or overwriting `live_rtt_ms`.
+        last_confirm_ms == 0 || now_ms.saturating_sub(last_confirm_ms) >= 2_000
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -3274,6 +3305,20 @@ fn should_skip_pre_first_frame_stall_tick(
 }
 
 #[inline]
+fn should_suppress_relay_pre_frame0_udp_blackhole_demote(
+    via_relay: bool,
+    last_frag_ms: u64,
+    tcp_frames_rx: u64,
+) -> bool {
+    via_relay && last_frag_ms == 0 && tcp_frames_rx == 0
+}
+
+#[inline]
+fn should_enable_striped_tcp_mode(via_relay: bool, opened_media_lanes: u8) -> bool {
+    via_relay && opened_media_lanes > 1
+}
+
+#[inline]
 fn pre_first_frame_stall_tick_limit(
     via_relay: bool,
     current_demote_round: u8,
@@ -3479,13 +3524,28 @@ fn should_attach_udp_loss_hint_for_keyframe(
     act_ms: u64,
     baseline_ms: u64,
     last_v_ms: u64,
+    last_frag_ms: u64,
     now_ms: u64,
 ) -> bool {
     if !udp_active || should_skip_udp_rebind(demoted_until_ms, now_ms) {
         return false;
     }
-    (act_ms > 0 && last_v_ms < baseline_ms && now_ms.saturating_sub(baseline_ms) >= 250)
-        || (last_v_ms > 0 && now_ms.saturating_sub(last_v_ms) >= 1_500)
+    let pre_first_frame_loss = act_ms > 0
+        && last_v_ms < baseline_ms
+        && ((last_frag_ms >= baseline_ms && now_ms.saturating_sub(baseline_ms) >= 1_200)
+            || now_ms.saturating_sub(baseline_ms) >= 2_200);
+    let mid_stream_stall =
+        last_v_ms >= baseline_ms && last_v_ms > 0 && now_ms.saturating_sub(last_v_ms) >= 1_500;
+    pre_first_frame_loss || mid_stream_stall
+}
+
+#[inline]
+fn should_attach_preconfirm_pli_loss_hint(
+    is_shared_udp_session: bool,
+    last_frag_ms: u64,
+    baseline_ms: u64,
+) -> bool {
+    is_shared_udp_session && last_frag_ms > 0 && last_frag_ms >= baseline_ms
 }
 
 impl KrpRemoteClient {
@@ -4769,6 +4829,7 @@ impl KrpRemoteClient {
                                 write_ws_frame(&mut writer, 0x2, &b, true).await
                             }
                         }
+                        OutboundItem::Ping(p) => write_ws_frame(&mut writer, 0x9, &p, true).await,
                         OutboundItem::Pong(p) => write_ws_frame(&mut writer, 0xA, &p, true).await,
                         OutboundItem::Close => {
                             let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
@@ -4897,7 +4958,12 @@ impl KrpRemoteClient {
         } else {
             1
         };
-        let multi_lane_relay = via_relay && effective_relay_lanes > 1;
+        let initial_relay_lanes = if via_relay && e2ee_tid.is_some() {
+            effective_relay_lanes.min(1)
+        } else {
+            0
+        };
+        let multi_lane_relay = should_enable_striped_tcp_mode(via_relay, initial_relay_lanes);
         frames.set_striped_tcp_mode(multi_lane_relay);
 
         let (term_notify_tx, _) = watch::channel(0u64);
@@ -4934,6 +5000,7 @@ impl KrpRemoteClient {
             term_notify: term_notify_tx,
             audio_rx_ring: Mutex::new(VecDeque::with_capacity(24)),
             audio_notify: watch::channel(0u64).0,
+            ws_pong_notify: watch::channel((0u64, 0u32)).0,
             next_audio_consumer_id: AtomicU64::new(0),
             audio_consumers: Mutex::new(Vec::new()),
             loopback_tunnel_rx: Mutex::new(HashMap::new()),
@@ -5118,12 +5185,27 @@ impl KrpRemoteClient {
                                             }
                                         }
                                         if sub_track.udp_video_stall_ticks >= required_ticks {
-                                            let msg = if tcp_frames_rx > 0 {
-                                                "mid-session UDP recovery blackhole"
+                                            if should_suppress_relay_pre_frame0_udp_blackhole_demote(
+                                                cli_bh.via_relay,
+                                                last_frag_ms,
+                                                tcp_frames_rx,
+                                            ) {
+                                                // On Relay, Host intentionally sends Frame-0 over
+                                                // TCP/WS before enabling UDP video. While zero TCP
+                                                // frames and zero UDP fragments have arrived yet,
+                                                // do NOT demote UDP or send `explicit_client_demote`;
+                                                // keep requesting a non-loss-hint keyframe so TCP
+                                                // Frame-0 can arrive cleanly on high-RTT links.
+                                                sub_track.udp_video_stall_ticks = 0;
+                                                let _ = cli_bh.request_keyframe_with_flags(0);
                                             } else {
-                                                "pre-first-frame UDP blackhole"
-                                            };
-                                            demote_reason = Some(msg.to_owned());
+                                                let msg = if tcp_frames_rx > 0 {
+                                                    "mid-session UDP recovery blackhole"
+                                                } else {
+                                                    "pre-first-frame UDP blackhole"
+                                                };
+                                                demote_reason = Some(msg.to_owned());
+                                            }
                                         }
                                     }
                                 } else if !cli_bh.pure_tile_lite_active.load(Ordering::Relaxed)
@@ -5240,7 +5322,13 @@ impl KrpRemoteClient {
                                     last_frag_ms,
                                     tcp_frames_rx,
                                 );
-                                if preconfirm_no_idr_ticks >= required_ticks {
+                                if preconfirm_no_idr_ticks >= required_ticks
+                                    && !should_suppress_relay_pre_frame0_udp_blackhole_demote(
+                                        cli_bh.via_relay,
+                                        last_frag_ms,
+                                        tcp_frames_rx,
+                                    )
+                                {
                                     preconfirm_demoted = true;
                                     let now_ms =
                                         session_started_at.elapsed().as_millis().max(1) as u64;
@@ -5279,7 +5367,19 @@ impl KrpRemoteClient {
                                 // Throttle pre-first-frame PLI on relays to ~1.0s instead of 330ms
                                 // so Frame-0 IDR isn't multiplied across 3M–5M pipes (`docs/33` §4).
                                 if !cli_bh.via_relay || sub_track.strikes_for_sub % 3 == 0 {
-                                    let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    let act_ms = cli_bh.udp_activated_at_ms.load(Ordering::Relaxed);
+                                    let baseline_ms = act_ms.max(sub_ms);
+                                    let last_frag_ms =
+                                        cli_bh.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
+                                    if should_attach_preconfirm_pli_loss_hint(
+                                        is_shared_udp_session,
+                                        last_frag_ms,
+                                        baseline_ms,
+                                    ) {
+                                        let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    } else {
+                                        let _ = cli_bh.request_keyframe_with_flags(0);
+                                    }
                                 }
                             }
                         }
@@ -5757,23 +5857,34 @@ impl KrpRemoteClient {
                             if let Ok(raw8) = plain[..8].try_into() {
                                 let sent_us = u64::from_le_bytes(raw8);
                                 let cur_us = session_started_at.elapsed().as_micros() as u64;
+                                let udp_active_now = cli_udp.udp_active.load(Ordering::Relaxed);
+                                let last_udp_v_ms =
+                                    cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                                let last_tcp_v_ms =
+                                    cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed);
                                 if cur_us >= sent_us {
                                     let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
                                     if should_udp_probe_ack_write_live_rtt(
-                                        cli_udp.udp_active.load(Ordering::Relaxed),
+                                        udp_active_now,
                                         cli_udp.via_relay,
                                         demoted_until,
                                         cur_mono_ms,
-                                        cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed),
-                                        cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed),
+                                        last_udp_v_ms,
+                                        last_tcp_v_ms,
                                     ) {
                                         cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
                                     }
                                 }
                                 let prev_confirm =
                                     last_probe_ack_confirm_ms.load(Ordering::Relaxed);
+                                let reliable_active = is_reliable_stream_video_active(
+                                    cur_mono_ms,
+                                    last_udp_v_ms,
+                                    last_tcp_v_ms,
+                                );
                                 if should_send_probe_ack_rx_confirm(
-                                    cli_udp.udp_active.load(Ordering::Relaxed),
+                                    udp_active_now,
+                                    reliable_active,
                                     is_udp_video_demoted_at(demoted_until, cur_mono_ms),
                                     cur_mono_ms,
                                     prev_confirm,
@@ -6268,8 +6379,7 @@ impl KrpRemoteClient {
         if via_relay
             && let Some(tid) = e2ee_tid
         {
-            let initial_lanes = effective_relay_lanes.min(1);
-            for lane_idx in 0..initial_lanes {
+            for lane_idx in 0..initial_relay_lanes {
                 let Some(media_url) =
                     crate::e2ee::derive_media_relay_lane_ws_url(endpoint, lane_idx)
                 else {
@@ -6314,7 +6424,12 @@ impl KrpRemoteClient {
                                         );
                                     }
                                     WsFrame::Ping(p) => {
-                                        let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                        if write_ws_frame(&mut m_writer, 0xA, &p, true)
+                                            .await
+                                            .is_err()
+                                        {
+                                            return false;
+                                        }
                                     }
                                     WsFrame::Close(_) => return false,
                                     _ => {}
@@ -6335,6 +6450,7 @@ impl KrpRemoteClient {
                         return;
                     }
 
+                    let mut saw_host_ping = false;
                     loop {
                         loop {
                             let raw_f = match try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag) {
@@ -6349,7 +6465,16 @@ impl KrpRemoteClient {
                             match raw_f {
                                 WsFrame::Close(_) => return,
                                 WsFrame::Ping(p) => {
-                                    let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                    saw_host_ping = true;
+                                    let pong_ok = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        write_ws_frame(&mut m_writer, 0xA, &p, true),
+                                    )
+                                    .await
+                                    .is_ok_and(|res| res.is_ok());
+                                    if !pong_ok {
+                                        return;
+                                    }
                                 }
                                 WsFrame::Binary(mut sealed) => {
                                     let Ok((inner_op, plain)) =
@@ -6371,16 +6496,42 @@ impl KrpRemoteClient {
                             biased;
                             _ = dead_rx_media.changed() => {
                                 if *dead_rx_media.borrow() {
-                                    let _ = write_ws_frame(&mut m_writer, 0x8, &[], true).await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
-                            r = m_reader.read(&mut m_chunk) => {
+                            r = tokio::time::timeout(
+                                Duration::from_secs(20),
+                                m_reader.read(&mut m_chunk),
+                            ) => {
                                 match r {
-                                    Ok(n) if n > 0 => {
+                                    Ok(Ok(n)) if n > 0 => {
                                         m_rx_buf.extend_from_slice(&m_chunk[..n]);
                                     }
-                                    _ => break,
+                                    Ok(_) => break,
+                                    Err(_) => {
+                                        // Host's 5s `__media` Ping/Pong watchdog has been seen;
+                                        // 20s with zero incoming frames means the media lane is
+                                        // dead/stalled — close cleanly without hanging.
+                                        if saw_host_ping || !cli_media.is_connected() {
+                                            break;
+                                        }
+                                        // Older host without 5s Ping: probe TCP liveness with a
+                                        // bounded empty Ping so a half-open socket errors out cleanly.
+                                        let probe_ok = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            write_ws_frame(&mut m_writer, 0x9, &[], true),
+                                        )
+                                        .await
+                                        .is_ok_and(|res| res.is_ok());
+                                        if !probe_ok {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6437,25 +6588,29 @@ impl KrpRemoteClient {
                         WsFrame::Pong(payload) => {
                             let now_ms = session_started_at.elapsed().as_millis() as u64;
                             last_pong_or_ctrl_r.store(now_ms, Ordering::Relaxed);
-                            let demoted_until_ms = client_reader
-                                .udp_video_demoted_until_ms
-                                .load(Ordering::Relaxed);
-                            let ws_owns_live_rtt = !should_udp_probe_ack_write_live_rtt(
-                                client_reader.udp_active.load(Ordering::Relaxed),
-                                client_reader.via_relay,
-                                demoted_until_ms,
-                                now_ms,
-                                client_reader.last_udp_video_rx_ms.load(Ordering::Relaxed),
-                                client_reader.last_tcp_video_rx_ms.load(Ordering::Relaxed),
-                            );
-                            if ws_owns_live_rtt
-                                && let Some(rtt_ms) = decode_ws_pong_rtt_ms(&payload, now_ms)
-                            {
-                                let prev = client_reader.live_rtt_ms.load(Ordering::Relaxed);
-                                let smoothed = smooth_ws_pong_rtt_ms(prev, rtt_ms);
-                                client_reader
-                                    .live_rtt_ms
-                                    .store(smoothed, Ordering::Relaxed);
+                            if let Some(rtt_ms) = decode_ws_pong_rtt_ms(&payload, now_ms) {
+                                let demoted_until_ms = client_reader
+                                    .udp_video_demoted_until_ms
+                                    .load(Ordering::Relaxed);
+                                let ws_owns_live_rtt = !should_udp_probe_ack_write_live_rtt(
+                                    client_reader.udp_active.load(Ordering::Relaxed),
+                                    client_reader.via_relay,
+                                    demoted_until_ms,
+                                    now_ms,
+                                    client_reader.last_udp_video_rx_ms.load(Ordering::Relaxed),
+                                    client_reader.last_tcp_video_rx_ms.load(Ordering::Relaxed),
+                                );
+                                if ws_owns_live_rtt {
+                                    let prev = client_reader.live_rtt_ms.load(Ordering::Relaxed);
+                                    let smoothed = smooth_ws_pong_rtt_ms(prev, rtt_ms);
+                                    client_reader
+                                        .live_rtt_ms
+                                        .store(smoothed, Ordering::Relaxed);
+                                }
+                                let (prev_seq, _) = *client_reader.ws_pong_notify.borrow();
+                                let _ = client_reader
+                                    .ws_pong_notify
+                                    .send((prev_seq.wrapping_add(1), rtt_ms));
                             }
                             continue;
                         }
@@ -7663,6 +7818,58 @@ impl KrpRemoteClient {
         if r > 0 { r } else { self.handshake_rtt_ms }
     }
 
+    /// Sends a lightweight WebSocket Ping and awaits a fresh steady-state Pong RTT sample
+    /// (bounded by `max_wait`), falling back to `live_rtt_ms()` if the probe fails or times out.
+    /// Avoids cold `handshake_rtt_ms` (E2EE/Hello/Welcome + NAT punch wakeup) causing false
+    /// silent P2P upgrade rejections right after `smart_connect`.
+    pub async fn probe_steady_rtt_ms(&self, max_wait: Duration) -> Option<u32> {
+        let fallback = || {
+            let r = self.live_rtt_ms();
+            (r > 0).then_some(r)
+        };
+        if !self.is_connected() || max_wait.is_zero() {
+            return fallback();
+        }
+        let mut rx = self.ws_pong_notify.subscribe();
+        let start_seq = rx.borrow_and_update().0;
+        let sent_ms = self.session_started_at.elapsed().as_millis() as u64;
+        let ping_ts = encode_ws_ping_timestamp_ms(sent_ms).to_vec();
+        if self.high_tx.send(OutboundItem::Ping(ping_ts)).is_err() {
+            return fallback();
+        }
+        let mut dead_rx = self.dead_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if *dead_rx.borrow() || !self.is_connected() {
+                return fallback();
+            }
+            tokio::select! {
+                biased;
+                _ = dead_rx.changed() => {
+                    if *dead_rx.borrow() {
+                        return fallback();
+                    }
+                }
+                res = tokio::time::timeout_at(deadline, rx.changed()) => {
+                    match res {
+                        Ok(Ok(())) => {
+                            let (seq, sample_ms) = *rx.borrow_and_update();
+                            if seq != start_seq && sample_ms > 0 {
+                                if self.last_udp_video_rx_ms.load(Ordering::Relaxed) == 0
+                                    && self.last_tcp_video_rx_ms.load(Ordering::Relaxed) == 0
+                                {
+                                    self.live_rtt_ms.store(sample_ms, Ordering::Relaxed);
+                                }
+                                return Some(sample_ms);
+                            }
+                        }
+                        _ => return fallback(),
+                    }
+                }
+            }
+        }
+    }
+
     pub fn is_udp_active(&self) -> bool {
         self.udp_active.load(Ordering::Relaxed)
     }
@@ -8113,19 +8320,37 @@ impl KrpRemoteClient {
     /// emits a fresh IDR/keyframe immediately (zero RPC latency).
     fn record_reliable_stream_video_frame(&self) {
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
-        self.tcp_video_frames_rx.fetch_add(1, Ordering::Relaxed);
+        let tcp_frames_rx = self.tcp_video_frames_rx.fetch_add(1, Ordering::Relaxed) + 1;
         self.last_tcp_video_rx_ms.store(now_ms, Ordering::Relaxed);
         if self.udp_active.load(Ordering::Relaxed) {
             let act_ms = self.udp_activated_at_ms.load(Ordering::Relaxed);
+            let sub_ms = self.last_stream_sub_ms.load(Ordering::Relaxed);
             let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
-            if should_clear_udp_active_on_reliable_video(now_ms, act_ms, last_v_ms) {
-                self.udp_active.store(false, Ordering::Relaxed);
-                let _ = self.udp_demote_round.compare_exchange(
-                    0,
-                    1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
+            if should_clear_udp_active_on_reliable_video(
+                now_ms,
+                act_ms,
+                sub_ms,
+                last_v_ms,
+                self.via_relay,
+                tcp_frames_rx,
+            ) {
+                let was_active = self.udp_active.swap(false, Ordering::Relaxed);
+                let prev_round = self
+                    .udp_demote_round
+                    .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                    .unwrap_or_else(|v| v);
+                if was_active {
+                    let round = self.udp_demote_round.load(Ordering::Relaxed);
+                    let demoted_until = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "net.udp",
+                        &format!(
+                            "reliable TCP video took over stream; clearing udp_active (prev_round={prev_round} round={round} now_ms={now_ms} act_ms={act_ms} sub_ms={sub_ms} last_udp_v_ms={last_v_ms} tcp_frames_rx={tcp_frames_rx} demoted_until_ms={demoted_until} via_relay={})",
+                            self.via_relay,
+                        ),
+                    );
+                }
                 self.set_all_stores_striped_tcp_mode(self.multi_lane_relay);
                 self.clear_all_stores_reasm_inflight();
             }
@@ -8138,6 +8363,7 @@ impl KrpRemoteClient {
         let sub_ms = self.last_stream_sub_ms.load(Ordering::Relaxed);
         let baseline_ms = act_ms.max(sub_ms);
         let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
+        let last_frag_ms = self.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
         let last_tcp_v_ms = self.last_tcp_video_rx_ms.load(Ordering::Relaxed);
         let demoted_ms = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
         let flags = if !is_reliable_stream_video_active(now_ms, last_v_ms, last_tcp_v_ms)
@@ -8147,6 +8373,7 @@ impl KrpRemoteClient {
                 act_ms,
                 baseline_ms,
                 last_v_ms,
+                last_frag_ms,
                 now_ms,
             ) {
             VIDEO_ACK_FLAG_UDP_LOSS_HINT
@@ -14120,9 +14347,15 @@ mod tests {
             4_100, 500, 500, 1_000, 1_000, 0, 2_200, 4_050
         ));
         // Once reliable-stream frames arrive while UDP video has been silent >= 1s, clear `udp_active`.
-        assert!(!should_clear_udp_active_on_reliable_video(1_500, 500, 1_000));
-        assert!(should_clear_udp_active_on_reliable_video(2_000, 500, 1_000));
-        assert!(should_clear_udp_active_on_reliable_video(2_000, 500, 0));
+        assert!(!should_clear_udp_active_on_reliable_video(
+            1_500, 500, 0, 1_000, false, 1
+        ));
+        assert!(should_clear_udp_active_on_reliable_video(
+            2_000, 500, 0, 1_000, false, 1
+        ));
+        assert!(should_clear_udp_active_on_reliable_video(
+            2_000, 500, 0, 0, false, 1
+        ));
         // `UDP_PKT_PROBE_ACK` must NOT flip `udp_active` back to `true` while reliable-stream
         // video is active or after a prior demote while TCP has delivered frames and UDP has not;
         // real UDP video packets or initial connect (`demote_round == 0 && last_tcp_v_ms == 0`) do.
@@ -14147,14 +14380,21 @@ mod tests {
         assert!(should_send_recovery_udp_probe(false, false, 1, 0, 4_000));
         assert!(!should_send_recovery_udp_probe(false, false, 2, 0, 4_000));
 
-        // Receiving `UDP_PKT_PROBE_ACK` sends periodic `plain[8]=1` keepalive confirms ONLY while
-        // `udp_active && !is_demoted` (initial activation already sends `confirm_pkt`).
-        assert!(should_send_probe_ack_rx_confirm(true, false, 2_000, 0));
-        assert!(!should_send_probe_ack_rx_confirm(true, false, 2_500, 2_000));
-        assert!(should_send_probe_ack_rx_confirm(true, false, 3_000, 2_000));
-        assert!(!should_send_probe_ack_rx_confirm(false, false, 3_000, 0));
-        assert!(!should_send_probe_ack_rx_confirm(true, true, 3_000, 0));
-        assert!(!should_send_probe_ack_rx_confirm(false, true, 3_000, 0));
+        // Receiving `UDP_PKT_PROBE_ACK` sends periodic `plain[8]=1` keepalive confirms while
+        // `udp_active && !is_demoted` (>= 1s throttle), and also sends throttled (>= 2s)
+        // recovery confirms while `!udp_active && reliable_active && !is_demoted` so a
+        // host-initiated UDP demotion can recover after cooldown without deadlocking on
+        // `slot.rx_confirmed = false`.
+        assert!(should_send_probe_ack_rx_confirm(true, false, false, 2_000, 0));
+        assert!(!should_send_probe_ack_rx_confirm(true, false, false, 2_500, 2_000));
+        assert!(should_send_probe_ack_rx_confirm(true, false, false, 3_000, 2_000));
+        assert!(!should_send_probe_ack_rx_confirm(false, false, false, 3_000, 0));
+        assert!(should_send_probe_ack_rx_confirm(false, true, false, 3_000, 0));
+        assert!(!should_send_probe_ack_rx_confirm(false, true, false, 4_500, 3_000));
+        assert!(should_send_probe_ack_rx_confirm(false, true, false, 5_000, 3_000));
+        assert!(!should_send_probe_ack_rx_confirm(true, false, true, 3_000, 0));
+        assert!(!should_send_probe_ack_rx_confirm(false, true, true, 3_000, 0));
+        assert!(!should_send_probe_ack_rx_confirm(false, false, true, 3_000, 0));
     }
 
     #[test]
@@ -14438,27 +14678,37 @@ mod tests {
     fn udp_demoted_to_tcp_never_sets_udp_loss_hint_on_keyframe_and_arrival_ignores_idle_pauses() {
         // 1. Demoted / inactive UDP must NEVER attach VIDEO_ACK_FLAG_UDP_LOSS_HINT
         assert!(!should_attach_udp_loss_hint_for_keyframe(
-            false, 0, 1_000, 1_000, 500, 3_000
+            false, 0, 1_000, 1_000, 500, 1_200, 3_000
         ));
         assert!(!should_attach_udp_loss_hint_for_keyframe(
-            false, 31_000, 1_000, 1_000, 500, 3_000
+            false, 31_000, 1_000, 1_000, 500, 1_200, 3_000
         ));
         assert!(!should_attach_udp_loss_hint_for_keyframe(
-            false, u64::MAX, 1_000, 1_000, 500, 50_000
+            false, u64::MAX, 1_000, 1_000, 500, 1_200, 50_000
         ));
         assert!(!should_attach_udp_loss_hint_for_keyframe(
-            true, 31_000, 1_000, 1_000, 500, 3_000
+            true, 31_000, 1_000, 1_000, 500, 1_200, 3_000
         ));
         assert!(!should_attach_udp_loss_hint_for_keyframe(
-            true, u64::MAX, 1_000, 1_000, 500, 50_000
+            true, u64::MAX, 1_000, 1_000, 500, 1_200, 50_000
         ));
 
-        // Genuinely active non-demoted UDP with stalled video DOES attach loss hint
-        assert!(should_attach_udp_loss_hint_for_keyframe(
-            true, 0, 1_000, 1_000, 500, 1_300
+        // Normal async capture warmup (< 1200ms) must NOT attach loss hint even if fragments started;
+        // once fragments are observed >= 1200ms or after a 2200ms blackhole window, loss hint attaches.
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 500, 1_200, 1_300
         ));
         assert!(should_attach_udp_loss_hint_for_keyframe(
-            true, 0, 1_000, 1_000, 2_000, 3_600
+            true, 0, 1_000, 1_000, 500, 1_200, 2_200
+        ));
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 500, 0, 2_200
+        ));
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 500, 0, 3_200
+        ));
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 2_000, 2_000, 3_600
         ));
 
         // 2. ClientRxArrivalStats accumulates bounded active inter-frame intervals (`gap_ms.min(80.0)`)
@@ -15611,5 +15861,176 @@ mod tests {
         assert_eq!(smooth_ws_pong_rtt_ms(10, 180), 44);
         assert_eq!(smooth_ws_pong_rtt_ms(44, 12), 36);
         assert_eq!(smooth_ws_pong_rtt_ms(1, 0), 1);
+    }
+
+    #[test]
+    fn pre_frame0_loss_hint_requires_fragments_or_blackhole_and_preconfirm_pli_gate() {
+        // Pre-Frame-0 (`last_v_ms == 0`) during capture warmup (0..1199ms) never sets loss hint.
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 0, 0, 1_250
+        ));
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 0, 1_500, 2_199
+        ));
+        // With observed post-baseline UDP fragments, >= 1200ms attaches loss hint.
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 0, 1_500, 2_200
+        ));
+        // Without observed post-baseline UDP fragments (stale or 0), wait for 2200ms blackhole.
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 0, 900, 3_199
+        ));
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 0, 900, 3_200
+        ));
+        // Monitor resubscribe (`last_v_ms < baseline_ms`) does not falsely trigger mid-stream stall.
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 10_000, 5_000, 0, 10_300
+        ));
+        // Once a post-baseline frame is received, 1500ms stall attaches loss hint.
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 10_000, 10_200, 10_200, 11_699
+        ));
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 10_000, 10_200, 10_200, 11_700
+        ));
+
+        // Pre-confirm (`udp_active == false`) PLI loop only attaches loss hint when shared UDP
+        // session has observed fragments at or after baseline.
+        assert!(!should_attach_preconfirm_pli_loss_hint(false, 2_000, 1_000));
+        assert!(!should_attach_preconfirm_pli_loss_hint(true, 0, 0));
+        assert!(!should_attach_preconfirm_pli_loss_hint(true, 900, 1_000));
+        assert!(should_attach_preconfirm_pli_loss_hint(true, 1_000, 1_000));
+        assert!(should_attach_preconfirm_pli_loss_hint(true, 1_500, 1_000));
+    }
+
+    #[test]
+    fn host_demoted_tcp_probe_ack_breaks_rx_confirmed_deadlock_without_activating_udp() {
+        let now_ms = 10_500;
+        let act_ms = 1_000;
+        let last_udp_v_ms = 5_000;
+        let last_tcp_v_ms = 10_000;
+        let demoted_until_ms = 0; // host-initiated demotion; client cooldown is clear
+        let demote_round = 1;
+
+        let reliable_active =
+            is_reliable_stream_video_active(now_ms, last_udp_v_ms, last_tcp_v_ms);
+        assert!(reliable_active);
+
+        // 1. PROBE_ACK must NOT prematurely flip `udp_active = true`.
+        assert!(!can_activate_udp_on_packet(
+            false,
+            now_ms,
+            demoted_until_ms,
+            act_ms,
+            last_udp_v_ms,
+            last_tcp_v_ms,
+            demote_round,
+        ));
+        // 2. PROBE_ACK must NOT overwrite `live_rtt_ms` while TCP owns the video stream.
+        assert!(!should_udp_probe_ack_write_live_rtt(
+            false,
+            false,
+            demoted_until_ms,
+            now_ms,
+            last_udp_v_ms,
+            last_tcp_v_ms,
+        ));
+        // 3. PROBE_ACK DOES send throttled (>= 2000ms) `plain[8] = 1` confirm so host keeps
+        //    `slot.rx_confirmed = true` and can resume UDP immediately when host cooldown expires.
+        assert!(should_send_probe_ack_rx_confirm(
+            false,
+            reliable_active,
+            false,
+            now_ms,
+            0,
+        ));
+        assert!(!should_send_probe_ack_rx_confirm(
+            false,
+            reliable_active,
+            false,
+            now_ms + 1_999,
+            now_ms,
+        ));
+        assert!(should_send_probe_ack_rx_confirm(
+            false,
+            reliable_active,
+            false,
+            now_ms + 2_000,
+            now_ms,
+        ));
+        // 4. Client's own active demotion cooldown suppresses `rx_confirm`.
+        assert!(!should_send_probe_ack_rx_confirm(
+            false,
+            reliable_active,
+            true,
+            now_ms + 2_000,
+            0,
+        ));
+    }
+
+    #[test]
+    fn relay_frame0_bootstrap_does_not_clear_udp_active_prematurely() {
+        // Relay Frame-0 bootstrap (`via_relay=true`, `last_v_ms=0`):
+        // Anchored to `max(last_v_ms, act_ms, sub_ms) = sub_ms (1_200)`.
+        // Frames 1..3 MUST NOT clear `udp_active` even after >= 2.5s.
+        assert!(!should_clear_udp_active_on_reliable_video(
+            5_000, 150, 1_200, 0, true, 1
+        ));
+        assert!(!should_clear_udp_active_on_reliable_video(
+            5_000, 150, 1_200, 0, true, 3
+        ));
+        // Frame 4 arriving < 2.5s after `sub_ms` MUST NOT clear `udp_active`.
+        assert!(!should_clear_udp_active_on_reliable_video(
+            3_699, 150, 1_200, 0, true, 4
+        ));
+        // Frame 4 arriving >= 2.5s after `sub_ms` DOES clear `udp_active`.
+        assert!(should_clear_udp_active_on_reliable_video(
+            3_700, 150, 1_200, 0, true, 4
+        ));
+        // Once UDP has actually delivered at least one frame (`last_v_ms > 0`), Relay keeps
+        // the normal >= 1.0s takeover threshold.
+        assert!(!should_clear_udp_active_on_reliable_video(
+            2_999, 150, 1_200, 2_000, true, 1
+        ));
+        assert!(should_clear_udp_active_on_reliable_video(
+            3_000, 150, 1_200, 2_000, true, 1
+        ));
+        // Direct P2P preserves the >= 1.0s threshold anchored to `max(act_ms, sub_ms, last_v_ms)`.
+        assert!(!should_clear_udp_active_on_reliable_video(
+            2_199, 150, 1_200, 0, false, 1
+        ));
+        assert!(should_clear_udp_active_on_reliable_video(
+            2_200, 150, 1_200, 0, false, 1
+        ));
+    }
+
+    #[test]
+    fn relay_pre_frame0_guard_suppresses_false_udp_blackhole_demotion() {
+        // Relay waiting for TCP Frame-0 (`last_frag_ms == 0 && tcp_frames_rx == 0`) must NOT
+        // demote UDP as a pre-first-frame UDP blackhole.
+        assert!(should_suppress_relay_pre_frame0_udp_blackhole_demote(
+            true, 0, 0
+        ));
+        // Once Host actually sends UDP fragments (`last_frag_ms > 0`) or has delivered TCP
+        // Frame-0 (`tcp_frames_rx > 0`), normal blackhole detection applies.
+        assert!(!should_suppress_relay_pre_frame0_udp_blackhole_demote(
+            true, 1_500, 0
+        ));
+        assert!(!should_suppress_relay_pre_frame0_udp_blackhole_demote(
+            true, 0, 1
+        ));
+        // Direct P2P keeps normal pre-first-frame UDP blackhole demotion.
+        assert!(!should_suppress_relay_pre_frame0_udp_blackhole_demote(
+            false, 0, 0
+        ));
+    }
+
+    #[test]
+    fn single_lane_relay_disables_striped_tcp_mode() {
+        assert!(!should_enable_striped_tcp_mode(true, 0));
+        assert!(!should_enable_striped_tcp_mode(true, 1));
+        assert!(should_enable_striped_tcp_mode(true, 2));
+        assert!(!should_enable_striped_tcp_mode(false, 4));
     }
 }

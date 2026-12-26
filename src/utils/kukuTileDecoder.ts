@@ -40,7 +40,10 @@ export function fnv1a64Slot10(bytes: Uint8Array): number {
  * Synchronized 1024-slot direct-mapped cross-frame tile payload cache (`docs/34` §12.2).
  */
 export class KukuTileHistoryCache {
-  private readonly slots: Array<Uint8Array | null> = new Array(TILE_PATCH_HISTORY_CACHE_SLOTS).fill(null);
+  private readonly slots: Array<Uint8Array | null> = Array.from(
+    { length: TILE_PATCH_HISTORY_CACHE_SLOTS },
+    () => null
+  );
 
   public clear(): void {
     this.slots.fill(null);
@@ -243,7 +246,7 @@ export function parseTilePatchBatchV2Payload(
   if (moveCount > 256) return failTileBatch("move_count");
   if (pos + moveCount * 12 + 2 > body.byteLength) return failTileBatch("truncated");
 
-  const moveRects: MoveRectOp[] = new Array(moveCount);
+  const moveRects: MoveRectOp[] = Array.from({ length: moveCount });
   for (let i = 0; i < moveCount; i++) {
     moveRects[i] = {
       srcX: dv.getUint16(pos, true),
@@ -334,7 +337,7 @@ export function parseTilePatchBatchPayload(payload: Uint8Array): ParsedTilePatch
   if (moveCount > 256) return failTileBatch("move_count");
   if (pos + moveCount * 12 + 2 > payload.byteLength) return failTileBatch("truncated");
 
-  const moveRects: MoveRectOp[] = new Array(moveCount);
+  const moveRects: MoveRectOp[] = Array.from({ length: moveCount });
   for (let i = 0; i < moveCount; i++) {
     moveRects[i] = {
       srcX: dv.getUint16(pos, true),
@@ -351,7 +354,7 @@ export function parseTilePatchBatchPayload(payload: Uint8Array): ParsedTilePatch
   pos += 2;
   if (patchCount > 4096) return failTileBatch("invalid_format");
 
-  const patches: TilePatchItem[] = new Array(patchCount);
+  const patches: TilePatchItem[] = Array.from({ length: patchCount });
   for (let i = 0; i < patchCount; i++) {
     if (pos + 4 > payload.byteLength) return failTileBatch("truncated");
     const gridX = payload[pos];

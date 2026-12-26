@@ -205,8 +205,27 @@ object KukuNativeBridge {
         body: String,
         requireAck: Boolean,
     ) {
+        showSessionSafetyNoticeFromNative(level, title, body, requireAck, false, "")
+    }
+
+    @JvmStatic
+    fun showSessionSafetyNoticeFromNative(
+        level: String,
+        title: String,
+        body: String,
+        requireAck: Boolean,
+        allowDontRemind: Boolean,
+        peerKey: String,
+    ) {
         runCatching {
-            KukuAccessibilityService.showSessionSafetyNotice(level, title, body, requireAck)
+            KukuAccessibilityService.showSessionSafetyNotice(
+                level,
+                title,
+                body,
+                requireAck,
+                allowDontRemind,
+                peerKey,
+            )
         }
     }
 

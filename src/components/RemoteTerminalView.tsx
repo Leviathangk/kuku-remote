@@ -116,11 +116,20 @@ const COMMON_LISTEN_PORTS = new Set([
 ]);
 const LISTEN_PORT_RE = /(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d{2,5})\b/g;
 
+const ANSI_ESC = String.fromCharCode(0x1b);
+const ANSI_BEL = String.fromCharCode(0x07);
+const ANSI_OSC_RE = new RegExp(
+  `${ANSI_ESC}\\][^${ANSI_BEL}${ANSI_ESC}]*(?:${ANSI_BEL}|${ANSI_ESC}\\\\)`,
+  "g"
+);
+const ANSI_CSI_RE = new RegExp(`${ANSI_ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
+const ANSI_SINGLE_RE = new RegExp(`${ANSI_ESC}[@-Z\\\\-_]`, "g");
+
 function stripAnsiForPortScan(raw: string): string {
   return raw
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-Z\\-_]/g, "");
+    .replace(ANSI_OSC_RE, "")
+    .replace(ANSI_CSI_RE, "")
+    .replace(ANSI_SINGLE_RE, "");
 }
 
 function decodeBase64PlainChunk(b64: string): string {

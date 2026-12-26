@@ -7185,12 +7185,38 @@ pub fn query_session_lock_state() -> (bool, bool) {
     (true, false)
 }
 
+fn is_excluded_password_change_label(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "new"
+        || lower.starts_with("new ")
+        || lower.ends_with(" new")
+        || lower.starts_with("neu ")
+        || lower.starts_with("neue ")
+        || lower.contains("newpassword")
+        || lower.contains("new_password")
+        || lower.contains("confirm")
+        || lower.contains("新密码")
+        || lower.contains("新密碼")
+        || lower.contains("确认")
+        || lower.contains("確認")
+        || lower.contains("新しい")
+        || lower.contains("bestätig")
+        || lower.contains("nouveau")
+        || lower.contains("confirmer")
+        || lower.contains("nueva")
+        || lower.contains("confirmar")
+}
+
 // Only the authenticated desktop worker calls this module. The existing desktop probe
 // cannot distinguish UAC from a locked Windows session.
 mod desktop_unlock {
     use super::{
         GetForegroundWindow, GetWindowThreadProcessId, bind_fresh_thread_to_active_input_desktop,
-        query_active_input_desktop_name, send_vk_tap,
+        is_excluded_password_change_label, make_unicode_input, query_active_input_desktop_name,
+        send_inputs, send_vk_chord, send_vk_tap,
     };
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Com::{
@@ -7283,39 +7309,90 @@ mod desktop_unlock {
             {
                 return None;
             }
-            // PIN and password controls can both be masked. Unknown labels fail closed.
-            let name = field.CurrentName().ok()?.to_string();
-            matches!(
-                name.trim(),
-                "Password"
-                    | "密码"
-                    | "密碼"
-                    | "パスワード"
-                    | "암호"
-                    | "Kennwort"
-                    | "Mot de passe"
-                    | "Contraseña"
-                    | "Senha"
-                    | "Пароль"
-            )
-            .then_some(field)
+            // Accept focused LogonUI.exe password-masked credential boxes (Password and Windows
+            // Hello PIN across all locales), failing closed only on password-change fields.
+            let name = field
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            (!is_excluded_password_change_label(&name)).then_some(field)
         }
     }
 
+    fn any_edit_focused(ui: &IUIAutomation) -> bool {
+        unsafe {
+            ui.GetFocusedElement()
+                .ok()
+                .and_then(|el| el.CurrentControlType().ok())
+                .is_some_and(|ct| ct == UIA_EditControlTypeId)
+        }
+    }
+
+    fn inject_secret_via_unicode_send_input(secret: &str) -> bool {
+        const MAX_UNITS_PER_CHUNK: usize = 16;
+        let mut chunk = Vec::with_capacity(MAX_UNITS_PER_CHUNK * 2);
+        let mut units_in_chunk = 0usize;
+        let flush_chunk = |buf: &mut Vec<super::INPUT>| -> bool {
+            if buf.is_empty() {
+                return true;
+            }
+            let ok = send_inputs(buf);
+            for inp in buf.iter_mut() {
+                inp.u.ki.w_scan = 0;
+            }
+            buf.clear();
+            ok
+        };
+
+        for ch in secret.chars() {
+            let mut u16_buf = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut u16_buf);
+            let enc_len = encoded.len();
+            if units_in_chunk + enc_len > MAX_UNITS_PER_CHUNK {
+                if !flush_chunk(&mut chunk) {
+                    u16_buf = [0u16; 2];
+                    let _ = u16_buf;
+                    return false;
+                }
+                units_in_chunk = 0;
+            }
+            if enc_len == 2 {
+                let (hi, lo) = (encoded[0], encoded[1]);
+                chunk.push(make_unicode_input(hi, false));
+                chunk.push(make_unicode_input(lo, false));
+                chunk.push(make_unicode_input(lo, true));
+                chunk.push(make_unicode_input(hi, true));
+            } else {
+                let u = encoded[0];
+                chunk.push(make_unicode_input(u, false));
+                chunk.push(make_unicode_input(u, true));
+            }
+            u16_buf = [0u16; 2];
+            let _ = u16_buf;
+            units_in_chunk += enc_len;
+        }
+        flush_chunk(&mut chunk)
+    }
+
     fn run(password: Option<&str>) -> Option<()> {
+        const UNLOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
         let started = std::time::Instant::now();
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
         let mut field = password_box(&ui);
         if field.is_none() && password.is_none() && locked_or_prelogin() {
-            // Dismiss the lock curtain, then wait for a real password control, never a timer alone.
-            if started.elapsed() >= std::time::Duration::from_secs(2)
+            // Dismiss the Windows 10/11 lock curtain with VK_SPACE (bare VK_SHIFT does not
+            // dismiss Spotlight/clock curtains) only when no edit control is focused, then wait
+            // up to 2.0s for LogonUI.exe to slide up and focus the credential box.
+            if started.elapsed() >= std::time::Duration::from_secs(3)
                 || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
-                || !send_vk_tap(0x10)
             {
                 return None;
             }
-            for _ in 0..10 {
+            if !any_edit_focused(&ui) && !send_vk_tap(0x20) {
+                return None;
+            }
+            for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 field = password_box(&ui);
                 if field.is_some() || !locked_or_prelogin() {
@@ -7324,22 +7401,51 @@ mod desktop_unlock {
             }
         }
         let field = field?;
-        unsafe {
-            let value: IUIAutomationValuePattern = field.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-            if value.CurrentIsReadOnly().ok()?.as_bool() {
-                return None;
+        // Windows 10/11 XAML LogonUI.exe PasswordBoxAutomationPeer often omits or blocks
+        // writable UIA ValuePattern; only fail closed if ValuePattern explicitly reports ReadOnly.
+        let writable_value_pattern: Option<IUIAutomationValuePattern> = unsafe {
+            match field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                Ok(val) => {
+                    if val.CurrentIsReadOnly().ok().is_some_and(|ro| ro.as_bool()) {
+                        return None;
+                    }
+                    Some(val)
+                }
+                Err(_) => None,
             }
-            if let Some(secret) = password {
-                let still_focused = || {
-                    let current = password_box(&ui)?;
-                    (ui.CompareElements(&field, &current).ok()?.as_bool()
-                        && started.elapsed() < std::time::Duration::from_secs(2))
-                        .then_some(())
-                };
+        };
+        if let Some(secret) = password {
+            let still_focused = || {
+                let current = password_box(&ui)?;
+                (unsafe { ui.CompareElements(&field, &current).ok()?.as_bool() }
+                    && started.elapsed() < UNLOCK_BUDGET)
+                    .then_some(())
+            };
+            still_focused()?;
+            let mut injected = false;
+            if let Some(ref value) = writable_value_pattern {
+                injected = unsafe { value.SetValue(&BSTR::from(secret)).is_ok() };
+            }
+            if !injected {
+                // On the isolated WinSta0\Winlogon desktop with verified LogonUI.exe PasswordBox
+                // focus, clear any partial text and inject Unicode key events directly without
+                // touching the clipboard, immediately zeroizing the INPUT buffer.
+                let _ = send_vk_chord(&[0x11, 0x41]);
+                let _ = send_vk_tap(0x08);
+                std::thread::sleep(std::time::Duration::from_millis(15));
                 still_focused()?;
-                // Address the element directly. Never put secrets on the clipboard or in SendInput.
-                value.SetValue(&BSTR::from(secret)).ok()?;
-                still_focused()?;
+                if !inject_secret_via_unicode_send_input(secret) {
+                    return None;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // Windows Hello numeric PIN auto-submits immediately upon the final digit; only tap
+            // Enter if LogonUI.exe still holds focus on WinSta0\Winlogon.
+            if locked_or_prelogin()
+                && query_active_input_desktop_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+                && password_box(&ui).is_some()
+            {
                 send_vk_tap(0x0d).then_some(())?;
             }
         }
@@ -7347,19 +7453,35 @@ mod desktop_unlock {
     }
 
     pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+        let mode = if password.is_some() { "submit" } else { "probe" };
         // Bind before COM can create any thread-owned windows.
         if !locked_or_prelogin()
             || !bind_fresh_thread_to_active_input_desktop()
                 .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
         {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.unlock",
+                &format!("win_unlock mode={mode} ok=false reason=skip_not_winlogon"),
+            );
             return false;
         }
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.unlock",
+                    &format!("win_unlock mode={mode} ok=false reason=com_init_failed"),
+                );
                 return false;
             }
             let result = run(password).is_some();
             CoUninitialize();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.unlock",
+                &format!("win_unlock mode={mode} ok={result}"),
+            );
             result
         }
     }
@@ -24064,5 +24186,39 @@ mod win_unit_tests {
             map_logical_mouse_buttons_for_win32(true, true, true),
             (true, true)
         );
+    }
+
+    #[test]
+    fn excluded_password_change_label_allows_password_and_pin_rejects_change_fields() {
+        for allowed in [
+            "Password",
+            "密码",
+            "PIN",
+            "PIN 码",
+            "输入密码",
+            "Enter password",
+            "Enter PIN",
+            "",
+        ] {
+            assert!(
+                !is_excluded_password_change_label(allowed),
+                "expected credential box label {allowed:?} to be allowed"
+            );
+        }
+        for rejected in [
+            "New password",
+            "Confirm password",
+            "新密码",
+            "确认密码",
+            "確認密碼",
+            "Neues Kennwort",
+            "Nouveau mot de passe",
+            "Confirmar contraseña",
+        ] {
+            assert!(
+                is_excluded_password_change_label(rejected),
+                "expected password-change label {rejected:?} to be rejected"
+            );
+        }
     }
 }

@@ -171,6 +171,21 @@ impl UdpPreflightReport {
 
 static PREFLIGHT_CACHE: OnceLock<RwLock<Option<(UdpPreflightReport, Instant)>>> = OnceLock::new();
 const PREFLIGHT_CACHE_TTL: Duration = Duration::from_secs(90);
+const PREFLIGHT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(3);
+
+#[inline]
+fn preflight_cache_ttl(state: UdpPreflightState) -> Duration {
+    if state == UdpPreflightState::Available {
+        PREFLIGHT_CACHE_TTL
+    } else {
+        PREFLIGHT_NEGATIVE_CACHE_TTL
+    }
+}
+
+#[inline]
+fn is_preflight_cache_fresh(state: UdpPreflightState, age: Duration) -> bool {
+    age < preflight_cache_ttl(state)
+}
 
 /// Invalidates the cached UDP preflight report and STUN reflex mapping (called on Wi-Fi <-> cellular network transitions).
 pub fn invalidate_udp_preflight_cache() {
@@ -210,9 +225,10 @@ pub fn execute_udp_preflight() -> UdpPreflightReport {
     let cache = PREFLIGHT_CACHE.get_or_init(|| RwLock::new(None));
     if let Ok(guard) = cache.read()
         && let Some((report, ts)) = *guard
-            && ts.elapsed() < PREFLIGHT_CACHE_TTL {
-                return report;
-            }
+        && is_preflight_cache_fresh(report.state, ts.elapsed())
+    {
+        return report;
+    }
 
     let report = run_udp_preflight_uncached();
     if let Ok(mut guard) = cache.write() {
@@ -2076,5 +2092,49 @@ mod tests {
 
         assert!(compute_stride_predicted_ports_after_batch(4, 1, 40000, 0, 5).is_empty());
         assert!(compute_stride_predicted_ports_after_batch(4, 1, 40000, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn preflight_cache_uses_short_ttl_for_negative_states_and_90s_for_available() {
+        assert_eq!(
+            preflight_cache_ttl(UdpPreflightState::Available),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            preflight_cache_ttl(UdpPreflightState::LoopbackOnly),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            preflight_cache_ttl(UdpPreflightState::Blocked),
+            Duration::from_secs(3)
+        );
+
+        // Positive Available state stays cached for 90s.
+        assert!(is_preflight_cache_fresh(
+            UdpPreflightState::Available,
+            Duration::from_secs(30)
+        ));
+        assert!(!is_preflight_cache_fresh(
+            UdpPreflightState::Available,
+            Duration::from_secs(90)
+        ));
+
+        // Negative states expire after 3s so transient cellular/VPN handoff never poisons P2P for 90s.
+        assert!(is_preflight_cache_fresh(
+            UdpPreflightState::LoopbackOnly,
+            Duration::from_secs(2)
+        ));
+        assert!(!is_preflight_cache_fresh(
+            UdpPreflightState::LoopbackOnly,
+            Duration::from_secs(3)
+        ));
+        assert!(is_preflight_cache_fresh(
+            UdpPreflightState::Blocked,
+            Duration::from_millis(2999)
+        ));
+        assert!(!is_preflight_cache_fresh(
+            UdpPreflightState::Blocked,
+            Duration::from_secs(3)
+        ));
     }
 }

@@ -291,7 +291,8 @@ interface SettingsCenterViewProps {
     mobileGuardOverlayMode?: string;
   }) => void;
   onOpenMobileAutostartWizard?: () => void;
-  onRequestCapturePerm: () => void;
+  onRequestCapturePerm: (kind?: "screen" | "all") => void;
+  requestingCapturePerm?: boolean;
   onOpenA11yWizard: () => void;
   onOpenRestrictedSettings: () => void;
   onOpenHarmonyPureMode?: () => void;
@@ -693,6 +694,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onUpdateHostPreferences,
     onOpenMobileAutostartWizard,
     onRequestCapturePerm,
+    requestingCapturePerm = false,
     onOpenA11yWizard,
     onOpenRestrictedSettings,
     onOpenHarmonyPureMode,
@@ -6676,7 +6678,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <Button type="button" variant="outline" size="sm" onClick={onRequestCapturePerm}>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={requestingCapturePerm}
+                      onClick={() => onRequestCapturePerm("screen")}
+                    >
                       {t("agentShield.capturePermBtn")}
                     </Button>
                     <Button type="button" variant="outline" size="sm" onClick={onOpenA11yWizard}>
@@ -7099,16 +7107,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       <div className="ku-permission-actions">
                         <Button
                           variant="outline" size="sm"
-                          disabled={screenGranted}
+                          disabled={screenGranted || requestingCapturePerm}
                           style={{
                             flex: 1,
                             borderColor: screenGranted ? "var(--online-border)" : undefined,
                             color: screenGranted ? "var(--online-text)" : undefined,
                             opacity: screenGranted ? 0.92 : undefined,
-                            cursor: screenGranted ? "default" : "pointer",
+                            cursor: screenGranted || requestingCapturePerm ? "default" : "pointer",
                           }}
                           onClick={() => {
-                            if (!screenGranted) onRequestCapturePerm();
+                            if (!screenGranted && !requestingCapturePerm) {
+                              onRequestCapturePerm("screen");
+                            }
                           }}
                         >
                           {`${screenPermLabel} · ${t(
@@ -7326,7 +7336,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     type="button"
                                     variant="outline"
                                     size="sm"
-                                    onClick={onRequestCapturePerm}
+                                    disabled={requestingCapturePerm}
+                                    onClick={() => onRequestCapturePerm("all")}
                                   >
                                     {t("agentShield.linuxWaylandPortalReauthBtn")}
                                   </Button>
@@ -9289,16 +9300,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={screenGranted}
+                        disabled={screenGranted || requestingCapturePerm}
                         style={{
                           flex: 1,
                           borderColor: screenGranted ? "var(--online-border)" : undefined,
                           color: screenGranted ? "var(--online-text)" : undefined,
                           opacity: screenGranted ? 0.92 : undefined,
-                          cursor: screenGranted ? "default" : "pointer",
+                          cursor: screenGranted || requestingCapturePerm ? "default" : "pointer",
                         }}
                         onClick={() => {
-                          if (!screenGranted) onRequestCapturePerm();
+                          if (!screenGranted && !requestingCapturePerm) {
+                            onRequestCapturePerm("screen");
+                          }
                         }}
                       >
                         {`${screenPermLabel} · ${t(
@@ -9447,7 +9460,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                 {renderWindowsServiceBridgeRow(false)}
 
-                {agentHostStatus?.supported && !Boolean(desktopPermissions?.supported) && !isIosMobile && (
+                {agentHostStatus?.supported && !desktopPermissions?.supported && !isIosMobile && (
                   <div
                     style={{
                       display: "flex",
@@ -10499,17 +10512,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   ) : (
                     <>
-                            {true && (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  paddingTop: 10,
-                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
+                            <div
+                              style={{
+                                marginTop: 6,
+                                paddingTop: 10,
+                                borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                              }}
+                            >
                                 <div
                                   style={{
                                     display: "flex",
@@ -10730,9 +10742,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {vddMsg}
                                   </div>
                                 )}
-                              </div>
-                            )}
-
+                            </div>
                     </>
                   )}
                 </Card>

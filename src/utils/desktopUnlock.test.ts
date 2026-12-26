@@ -1,6 +1,8 @@
 import {
   buildUpdatedDesktopUnlockPreference,
+  DESKTOP_UNLOCK_PROBE_BUDGET_MS,
   isDesktopUnlockHostKind,
+  resolveEffectiveDesktopUnlockPreference,
   unlockDesktopVerified,
   unlockOnFirstFrame,
 } from "./desktopUnlock.ts";
@@ -210,7 +212,8 @@ describe("desktopUnlock", () => {
 
     const origNow = performance.now.bind(performance);
     let tick = 0;
-    (performance as { now: () => number }).now = () => (tick++ === 0 ? 100 : 4200);
+    (performance as { now: () => number }).now = () =>
+      tick++ === 0 ? 100 : 100 + DESKTOP_UNLOCK_PROBE_BUDGET_MS + 100;
     const timeoutCalls: Array<string | null> = [];
     try {
       await unlockOnFirstFrame(
@@ -255,5 +258,53 @@ describe("desktopUnlock", () => {
       "submitted"
     );
     assert.deepEqual(calls, [null, "pw"]);
+  });
+
+  it("backfills legacy unbound hostKey only for matching paired host while preserving existing key", () => {
+    const pair = { host: "h1", key: "pk-new" };
+    // Legacy <=0.1.9.044 enabled entry missing hostKey backfills verified unlockPair.key
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "secret" },
+        pair
+      ),
+      { enabled: true, password: "secret", hostKey: "pk-new" }
+    );
+    // Existing bound hostKey is preserved without being overwritten
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "secret", hostKey: "pk-pinned" },
+        pair
+      ),
+      { enabled: true, password: "secret", hostKey: "pk-pinned" }
+    );
+    // Disabled, empty password, or mismatched host never backfills
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: false, password: "secret" },
+        pair
+      ),
+      { enabled: false, password: "secret" }
+    );
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "" },
+        pair
+      ),
+      { enabled: true, password: "" }
+    );
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "secret" },
+        { host: "h2", key: "pk-other" }
+      ),
+      { enabled: true, password: "secret" }
+    );
+    assert.equal(resolveEffectiveDesktopUnlockPreference("h1", undefined, pair), undefined);
   });
 });

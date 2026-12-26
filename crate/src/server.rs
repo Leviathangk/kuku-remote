@@ -633,10 +633,14 @@ pub struct SessionSafetyNotice {
     pub code: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, alias = "message")]
     pub body: String,
     #[serde(default)]
     pub require_ack: bool,
+    #[serde(default, alias = "allowDontRemind")]
+    pub allow_dont_remind: bool,
+    #[serde(default, alias = "peerKey")]
+    pub peer_key: String,
 }
 
 /// Bundled diagnostic logs archive returned by [`RemoteHostBackend::export_diagnostic_logs_bundle`] (`#82`).
@@ -3814,7 +3818,10 @@ fn process_inbound_video_ack(
         }
     }
     let mut triggered_demote = false;
+    let mut demote_diag: Option<(&'static str, u8, u64)> = None;
     let explicit_client_demote = ack.requests_udp_demote();
+    let has_sent_udp_video =
+        first_udp_seq > 0 || any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed);
     if explicit_client_demote {
         udp_loss_pli_window.1 = 0;
         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3826,8 +3833,9 @@ fn process_inbound_video_ack(
         });
         last_loss_pli_dedup.reset();
         relay_udp_qos_health.reset();
+        demote_diag = Some(("explicit_client_demote", next_strikes, cooldown.as_secs()));
         triggered_demote = true;
-    } else if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+    } else if ack.requests_keyframe() && ack.has_udp_loss_hint() && has_sent_udp_video {
         relay_udp_qos_health.healthy_since = None;
         let is_dup = last_loss_pli_dedup.check_and_record(from_tcp, now_ack);
         if !is_dup {
@@ -3856,6 +3864,7 @@ fn process_inbound_video_ack(
                 });
                 last_loss_pli_dedup.reset();
                 relay_udp_qos_health.reset();
+                demote_diag = Some(("udp_loss_pli", next_strikes, cooldown.as_secs()));
                 triggered_demote = true;
             }
         }
@@ -3872,7 +3881,18 @@ fn process_inbound_video_ack(
         });
         last_loss_pli_dedup.reset();
         relay_udp_qos_health.reset();
+        demote_diag = Some(("udp_qos_health", next_strikes, cooldown.as_secs()));
         triggered_demote = true;
+    }
+    if let Some((reason, strikes, cooldown_secs)) = demote_diag {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.udp",
+            &format!(
+                "host demoting UDP video to TCP (reason={reason} strikes={strikes} cooldown_secs={cooldown_secs} first_udp_sent_seq={first_udp_seq} acked_seq={} from_tcp={from_tcp} is_relay={is_relay})",
+                ack.acked_seq,
+            ),
+        );
     }
     let req_kf = ack.requests_keyframe();
     if let Some(tid) = subscribed_target
@@ -8020,6 +8040,8 @@ async fn serve_krp_ws_stream(
     let writer_first_udp_seq = Arc::clone(&first_udp_sent_seq);
     let autonomous_udp_demote_kf = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_autonomous_demote_kf = Arc::clone(&autonomous_udp_demote_kf);
+    let transport_switch_udp_kf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_transport_switch_udp_kf = Arc::clone(&transport_switch_udp_kf);
     let media_pool_dropped_pframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_dropped_pframe = Arc::clone(&media_pool_dropped_pframe);
     let stream_sub_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -8055,10 +8077,13 @@ async fn serve_krp_ws_stream(
     let writer_tile_patch_slot = Arc::clone(&tile_patch_slot);
     let (primary_lane_tx, primary_lane_rx) = mpsc::channel::<(u32, Arc<Vec<u8>>)>(1);
     let (media_pool_tx, media_pool_rx) = mpsc::channel::<(u32, Arc<Vec<u8>>)>(8);
+    let (media_abort_tx, _media_abort_rx) = watch::channel(false);
     let shared_media_rx: SharedEncodedMediaRx = Arc::new(SharedMediaPool {
         primary_rx_slot: std::sync::Mutex::new(Some(primary_lane_rx)),
         primary_idle: std::sync::atomic::AtomicBool::new(false),
         spill_rx: tokio::sync::Mutex::new(media_pool_rx),
+        abort_tx: media_abort_tx,
+        dropped_pframe_kf: Arc::clone(&media_pool_dropped_pframe),
     });
     let writer_media_pool = Arc::clone(&shared_media_rx);
     let active_media_lane_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8066,6 +8091,7 @@ async fn serve_krp_ws_stream(
     let (video_sent_tx, mut video_sent_rx) = mpsc::unbounded_channel::<(u32, usize, Duration)>();
     let writer_video_sent_tx = video_sent_tx.clone();
     let writer_handle = tokio::spawn(async move {
+        #[allow(clippy::too_many_arguments)]
         fn trigger_autonomous_udp_demotion(
             now: Instant,
             first_udp_sent_at: &mut Option<Instant>,
@@ -8075,6 +8101,7 @@ async fn serve_krp_ws_stream(
             writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
             udp_video_demotion: &mut HostUdpDemotion,
             writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
+            writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
             reason: &str,
         ) {
             let elapsed_ms = if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8095,6 +8122,7 @@ async fn serve_krp_ws_stream(
             let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
             let cooldown = host_udp_demote_cooldown(strikes, 20);
             *udp_video_demotion = HostUdpDemotion::Until(now + cooldown);
+            writer_transport_switch_udp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
             writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
@@ -8106,11 +8134,143 @@ async fn serve_krp_ws_stream(
             );
         }
 
+        #[allow(clippy::too_many_arguments)]
+        async fn dispatch_video_to_media_pool(
+            seq: u32,
+            shared_payload: &Arc<Vec<u8>>,
+            now: Instant,
+            fallback_non_kf_to_primary: bool,
+            writer_lane_count: &std::sync::atomic::AtomicUsize,
+            writer_media_pool: &SharedEncodedMediaRx,
+            primary_lane_tx_opt: &mut Option<mpsc::Sender<MediaLanePacket>>,
+            media_pool_tx_opt: &mut Option<mpsc::Sender<MediaLanePacket>>,
+            media_pool_full_since: &mut Option<Instant>,
+            media_pool_consec_kf_drops: &mut u8,
+            writer_dropped_pframe: &std::sync::atomic::AtomicBool,
+        ) -> bool {
+            if writer_lane_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                return false;
+            }
+            // Sticky-Primary Spillover: keep consecutive frames in strict FIFO order on
+            // Lane 0 (`__media`) whenever Lane 0 is idle (eliminating 4-TCP reorder stalls
+            // and client burst decoding!), spilling onto secondary lanes (`__media_1..N`)
+            // only when Lane 0 is actively busy flushing an IDR or high-BDP stream!
+            if let Some(ref p_tx) = *primary_lane_tx_opt
+                && writer_media_pool
+                    .primary_idle
+                    .compare_exchange(
+                        true,
+                        false,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                && p_tx.try_send((seq, Arc::clone(shared_payload))).is_ok()
+            {
+                *media_pool_full_since = None;
+                *media_pool_consec_kf_drops = 0;
+                return true;
+            }
+            let Some(pool_tx) = media_pool_tx_opt.as_ref().cloned() else {
+                return false;
+            };
+            match pool_tx.try_send((seq, Arc::clone(shared_payload))) {
+                Ok(()) => {
+                    *media_pool_full_since = None;
+                    *media_pool_consec_kf_drops = 0;
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    *media_pool_full_since = None;
+                    *media_pool_consec_kf_drops = 0;
+                    false
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Never block `writer_handle` (which also drains `ctrl_rx`
+                    // cursor/audio/input-ACK/RPC) behind a saturated or half-open `__media` pipe!
+                    let is_kf = shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
+                        && (shared_payload[2] & 0x01) != 0;
+                    let full_since = *media_pool_full_since.get_or_insert(now);
+                    if is_kf || fallback_non_kf_to_primary {
+                        let send_res = tokio::time::timeout(
+                            MEDIA_POOL_SEND_TIMEOUT,
+                            pool_tx.send((seq, Arc::clone(shared_payload))),
+                        )
+                        .await;
+                        if matches!(send_res, Ok(Ok(()))) {
+                            *media_pool_full_since = None;
+                            *media_pool_consec_kf_drops = 0;
+                            return true;
+                        }
+                        if is_kf {
+                            *media_pool_consec_kf_drops =
+                                media_pool_consec_kf_drops.saturating_add(1);
+                        }
+                        let check_now = Instant::now();
+                        if should_abort_stalled_media_pool(
+                            full_since,
+                            check_now,
+                            *media_pool_consec_kf_drops,
+                        ) {
+                            let stalled_ms = check_now
+                                .saturating_duration_since(full_since)
+                                .as_millis();
+                            let kf_drops = *media_pool_consec_kf_drops;
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "net.relay",
+                                &format!(
+                                    "host __media pool stalled for {stalled_ms}ms (kf_drops={kf_drops}); aborting media lane and falling back to primary WS"
+                                ),
+                            );
+                            let _ = writer_media_pool.abort_tx.send(true);
+                            drop(primary_lane_tx_opt.take());
+                            drop(media_pool_tx_opt.take());
+                            *media_pool_full_since = None;
+                            *media_pool_consec_kf_drops = 0;
+                            writer_dropped_pframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // Fall back to writing this keyframe / pending video frame directly on the
+                        // healthy primary WS instead of silently blackholing it.
+                        return false;
+                    }
+                    if should_abort_stalled_media_pool(
+                        full_since,
+                        now,
+                        *media_pool_consec_kf_drops,
+                    ) {
+                        let stalled_ms = now.saturating_duration_since(full_since).as_millis();
+                        let kf_drops = *media_pool_consec_kf_drops;
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "net.relay",
+                            &format!(
+                                "host __media pool stalled for {stalled_ms}ms (kf_drops={kf_drops}); aborting media lane and falling back to primary WS"
+                            ),
+                        );
+                        let _ = writer_media_pool.abort_tx.send(true);
+                        drop(primary_lane_tx_opt.take());
+                        drop(media_pool_tx_opt.take());
+                        *media_pool_full_since = None;
+                        *media_pool_consec_kf_drops = 0;
+                        writer_dropped_pframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
+                    // Brief (<1.5s) non-keyframe overflow: drop stale P-frame and trigger an IDR
+                    // without reordering P-frames across primary WS and `__media`.
+                    writer_dropped_pframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
+            }
+        }
+
         let mut limiter = relay_limiter;
         let mut active_tx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
         let mut active_udp_handle: Option<Arc<crate::udp_fast::HostUdpSessionHandle>> = None;
         let mut primary_lane_tx_opt = Some(primary_lane_tx);
         let mut media_pool_tx_opt = Some(media_pool_tx);
+        let mut media_pool_full_since: Option<Instant> = None;
+        let mut media_pool_consec_kf_drops: u8 = 0;
         let mut udp_video_demotion = HostUdpDemotion::Active;
         let mut last_video_sent_udp: Option<bool> = None;
         let mut first_udp_sent_at: Option<Instant> = None;
@@ -8240,11 +8400,14 @@ async fn serve_krp_ws_stream(
                         Some(d) => HostUdpDemotion::Until(Instant::now() + d),
                         None => HostUdpDemotion::Permanent,
                     };
+                    writer_transport_switch_udp_kf
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                     first_udp_sent_at = None;
                     rolling_udp_unacked = None;
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
+                    let _ = writer_media_pool.abort_tx.send(true);
                     drop(primary_lane_tx_opt.take());
                     drop(media_pool_tx_opt.take());
                     let _ = write_ws_frame(&mut writer, 0x8, &[], mask_outbound).await;
@@ -8483,6 +8646,7 @@ async fn serve_krp_ws_stream(
                             &writer_udp_demote_strikes,
                             &mut udp_video_demotion,
                             &writer_autonomous_demote_kf,
+                            &writer_transport_switch_udp_kf,
                             "host UDP video unacked",
                         );
                     } else if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
@@ -8500,6 +8664,7 @@ async fn serve_krp_ws_stream(
                             &writer_udp_demote_strikes,
                             &mut udp_video_demotion,
                             &writer_autonomous_demote_kf,
+                            &writer_transport_switch_udp_kf,
                             "host mid-session UDP video stalled",
                         );
                     }
@@ -8526,12 +8691,14 @@ async fn serve_krp_ws_stream(
                         && u16::from_le_bytes([v.payload[4], v.payload[5]]) == 0;
                     if is_primary_slot {
                         // Force a clean IDR keyframe on every TCP <-> UDP video transport switch
-                        // so decoder reference chains never corrupt across path changes (`fb_2aa47f3a`).
-                        if last_video_sent_udp.is_some_and(|prev| prev != sent_over_udp) {
-                            writer_autonomous_demote_kf
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        last_video_sent_udp = Some(sent_over_udp);
+                        // so decoder reference chains never corrupt across path changes (`fb_2aa47f3a`),
+                        // without marking `TCP -> UDP` upgrades as TCP demotions.
+                        record_primary_video_transport_transition(
+                            &mut last_video_sent_udp,
+                            sent_over_udp,
+                            &writer_autonomous_demote_kf,
+                            &writer_transport_switch_udp_kf,
+                        );
                         writer_udp_media_active
                             .store(sent_over_udp, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -8568,64 +8735,25 @@ async fn serve_krp_ws_stream(
                             first_udp_sent_at = Some(t_send);
                         }
                     }
-                    let mut sent_over_media_lane = false;
                     let shared_payload = Arc::new(v.payload);
-                    if !sent_over_udp
-                        && writer_lane_count.load(std::sync::atomic::Ordering::Relaxed) > 0
-                    {
-                        // Sticky-Primary Spillover: keep consecutive frames in strict FIFO order on
-                        // Lane 0 (`__media`) whenever Lane 0 is idle (eliminating 4-TCP reorder stalls
-                        // and client burst decoding!), spilling onto secondary lanes (`__media_1..N`)
-                        // only when Lane 0 is actively busy flushing an IDR or high-BDP stream!
-                        if let Some(ref p_tx) = primary_lane_tx_opt
-                            && writer_media_pool
-                                .primary_idle
-                                .compare_exchange(
-                                    true,
-                                    false,
-                                    std::sync::atomic::Ordering::AcqRel,
-                                    std::sync::atomic::Ordering::Acquire,
-                                )
-                                .is_ok()
-                            && p_tx
-                                .try_send((v.seq, Arc::clone(&shared_payload)))
-                                .is_ok()
-                        {
-                            sent_over_media_lane = true;
-                        }
-                        if !sent_over_media_lane
-                            && let Some(ref pool_tx) = media_pool_tx_opt
-                        {
-                            match pool_tx.try_send((v.seq, Arc::clone(&shared_payload))) {
-                                Ok(()) => {
-                                    sent_over_media_lane = true;
-                                }
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    // Never block `writer_handle` (which also drains `ctrl_rx`
-                                    // cursor/audio/input-ACK/RPC) behind a saturated media pipe!
-                                    // Drop stale non-keyframe overflow so control stays < 5ms.
-                                    let is_kf = shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
-                                        && (shared_payload[2] & 0x01) != 0;
-                                    if is_kf {
-                                        let send_res = tokio::time::timeout(
-                                            Duration::from_millis(8),
-                                            pool_tx.send((v.seq, Arc::clone(&shared_payload))),
-                                        )
-                                        .await;
-                                        if !matches!(send_res, Ok(Ok(()))) {
-                                            writer_dropped_pframe
-                                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                                        }
-                                    } else {
-                                        writer_dropped_pframe
-                                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    sent_over_media_lane = true;
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {}
-                            }
-                        }
-                    }
+                    let sent_over_media_lane = if !sent_over_udp {
+                        dispatch_video_to_media_pool(
+                            v.seq,
+                            &shared_payload,
+                            t_send,
+                            false,
+                            &writer_lane_count,
+                            &writer_media_pool,
+                            &mut primary_lane_tx_opt,
+                            &mut media_pool_tx_opt,
+                            &mut media_pool_full_since,
+                            &mut media_pool_consec_kf_drops,
+                            &writer_dropped_pframe,
+                        )
+                        .await
+                    } else {
+                        false
+                    };
                     let mut reported_dur = Duration::ZERO;
                     if !sent_over_udp && !sent_over_media_lane {
                         let t_tcp_send = Instant::now();
@@ -8695,6 +8823,7 @@ async fn serve_krp_ws_stream(
                                 &writer_udp_demote_strikes,
                                 &mut udp_video_demotion,
                                 &writer_autonomous_demote_kf,
+                                &writer_transport_switch_udp_kf,
                                 "host static-screen UDP video unacked timer",
                             );
                         }
@@ -8714,6 +8843,7 @@ async fn serve_krp_ws_stream(
                             &writer_udp_demote_strikes,
                             &mut udp_video_demotion,
                             &writer_autonomous_demote_kf,
+                            &writer_transport_switch_udp_kf,
                             "host mid-session UDP video stall timer",
                         );
                     }
@@ -8740,6 +8870,7 @@ async fn serve_krp_ws_stream(
                                 &writer_udp_demote_strikes,
                                 &mut udp_video_demotion,
                                 &writer_autonomous_demote_kf,
+                                &writer_transport_switch_udp_kf,
                                 "host UDP video unacked",
                             );
                         } else if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
@@ -8757,6 +8888,7 @@ async fn serve_krp_ws_stream(
                                 &writer_udp_demote_strikes,
                                 &mut udp_video_demotion,
                                 &writer_autonomous_demote_kf,
+                                &writer_transport_switch_udp_kf,
                                 "host mid-session UDP video stalled",
                             );
                         }
@@ -8778,16 +8910,18 @@ async fn serve_krp_ws_stream(
                             }
                             _ => false,
                         };
-                        let mut sent_over_media_lane = false;
                         let shared_payload = Arc::new(v.payload);
                         let is_primary_slot = shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
                             && u16::from_le_bytes([shared_payload[4], shared_payload[5]]) == 0;
                         if is_primary_slot {
-                            if last_video_sent_udp.is_some_and(|prev| prev != sent_over_udp) {
-                                writer_autonomous_demote_kf
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            last_video_sent_udp = Some(sent_over_udp);
+                            record_primary_video_transport_transition(
+                                &mut last_video_sent_udp,
+                                sent_over_udp,
+                                &writer_autonomous_demote_kf,
+                                &writer_transport_switch_udp_kf,
+                            );
+                            writer_udp_media_active
+                                .store(sent_over_udp, std::sync::atomic::Ordering::Relaxed);
                         }
                         if sent_over_udp
                             && is_primary_slot
@@ -8822,45 +8956,24 @@ async fn serve_krp_ws_stream(
                                 first_udp_sent_at = Some(t_send);
                             }
                         }
-                        if !sent_over_udp
-                            && writer_lane_count.load(std::sync::atomic::Ordering::Relaxed) > 0
-                        {
-                            if let Some(ref p_tx) = primary_lane_tx_opt
-                                && writer_media_pool
-                                    .primary_idle
-                                    .compare_exchange(
-                                        true,
-                                        false,
-                                        std::sync::atomic::Ordering::AcqRel,
-                                        std::sync::atomic::Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                && p_tx
-                                    .try_send((v.seq, Arc::clone(&shared_payload)))
-                                    .is_ok()
-                            {
-                                sent_over_media_lane = true;
-                            }
-                            if !sent_over_media_lane
-                                && let Some(ref pool_tx) = media_pool_tx_opt
-                            {
-                                match pool_tx.try_send((v.seq, Arc::clone(&shared_payload))) {
-                                    Ok(()) => {
-                                        sent_over_media_lane = true;
-                                    }
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        if pool_tx
-                                            .send((v.seq, Arc::clone(&shared_payload)))
-                                            .await
-                                            .is_ok()
-                                        {
-                                            sent_over_media_lane = true;
-                                        }
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                                }
-                            }
-                        }
+                        let sent_over_media_lane = if !sent_over_udp {
+                            dispatch_video_to_media_pool(
+                                v.seq,
+                                &shared_payload,
+                                t_send,
+                                true,
+                                &writer_lane_count,
+                                &writer_media_pool,
+                                &mut primary_lane_tx_opt,
+                                &mut media_pool_tx_opt,
+                                &mut media_pool_full_since,
+                                &mut media_pool_consec_kf_drops,
+                                &writer_dropped_pframe,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
                         let mut reported_dur = Duration::ZERO;
                         if !sent_over_udp && !sent_over_media_lane {
                             let t_tcp_send = Instant::now();
@@ -10270,15 +10383,21 @@ async fn serve_krp_ws_stream(
         }
 
         if authenticated {
-            if autonomous_udp_demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let demoted_to_tcp =
+                autonomous_udp_demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed);
+            let switched_to_udp =
+                transport_switch_udp_kf.swap(false, std::sync::atomic::Ordering::Relaxed);
+            let single_stream_direct_tcp = !mask_outbound
+                && active_media_lane_count.load(std::sync::atomic::Ordering::Relaxed) == 0;
+            if demoted_to_tcp {
                 last_loss_pli_dedup.reset();
-                qos.set_tcp_demoted(true);
-                if !mask_outbound
-                    && active_media_lane_count.load(std::sync::atomic::Ordering::Relaxed) == 0
-                {
-                    qos.clamp_initial_single_stream_tcp_demote_bps(8_000_000.0);
-                }
-                qos.force_keyframe = true;
+            }
+            if apply_qos_transport_switch_flags(
+                &mut qos,
+                demoted_to_tcp,
+                switched_to_udp,
+                single_stream_direct_tcp,
+            ) {
                 qos.last_pli_keyframe_at = Some(Instant::now());
                 next_frame_at = tokio::time::Instant::now();
                 if let Some(ref tid) = subscribed_target {
@@ -12844,10 +12963,82 @@ fn build_welcome_message(
 
 type MediaLanePacket = (u32, Arc<Vec<u8>>);
 
+const MEDIA_LANE_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+const MEDIA_LANE_PING_INTERVAL: Duration = Duration::from_secs(5);
+const MEDIA_LANE_PONG_TIMEOUT: Duration = Duration::from_secs(12);
+const MEDIA_POOL_FULL_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
+const MEDIA_POOL_SEND_TIMEOUT: Duration = Duration::from_millis(12);
+
+#[inline]
+fn record_primary_video_transport_transition(
+    last_video_sent_udp: &mut Option<bool>,
+    sent_over_udp: bool,
+    demote_to_tcp_kf: &std::sync::atomic::AtomicBool,
+    switch_to_udp_kf: &std::sync::atomic::AtomicBool,
+) {
+    if let Some(prev_udp) = *last_video_sent_udp
+        && prev_udp != sent_over_udp
+    {
+        if sent_over_udp {
+            demote_to_tcp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
+            switch_to_udp_kf.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            switch_to_udp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
+            demote_to_tcp_kf.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    *last_video_sent_udp = Some(sent_over_udp);
+}
+
+#[inline]
+fn apply_qos_transport_switch_flags(
+    qos: &mut VideoQosController,
+    demoted_to_tcp: bool,
+    switched_to_udp: bool,
+    single_stream_direct_tcp: bool,
+) -> bool {
+    if demoted_to_tcp {
+        qos.set_tcp_demoted(true);
+        if single_stream_direct_tcp {
+            qos.clamp_initial_single_stream_tcp_demote_bps(8_000_000.0);
+        }
+        qos.force_keyframe = true;
+        true
+    } else if switched_to_udp {
+        qos.set_tcp_demoted(false);
+        qos.force_keyframe = true;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn should_timeout_media_lane_liveness(
+    saw_pong: bool,
+    now_ms: u64,
+    last_inbound_ms: u64,
+    timeout_ms: u64,
+) -> bool {
+    saw_pong && now_ms.saturating_sub(last_inbound_ms) >= timeout_ms
+}
+
+#[inline]
+fn should_abort_stalled_media_pool(
+    full_since: Instant,
+    now: Instant,
+    consec_kf_drops: u8,
+) -> bool {
+    now.saturating_duration_since(full_since) >= MEDIA_POOL_FULL_STALL_TIMEOUT
+        || consec_kf_drops >= 2
+}
+
 struct SharedMediaPool {
     primary_rx_slot: std::sync::Mutex<Option<mpsc::Receiver<MediaLanePacket>>>,
     primary_idle: std::sync::atomic::AtomicBool,
     spill_rx: tokio::sync::Mutex<mpsc::Receiver<MediaLanePacket>>,
+    abort_tx: watch::Sender<bool>,
+    dropped_pframe_kf: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type SharedEncodedMediaRx = Arc<SharedMediaPool>;
@@ -13141,6 +13332,10 @@ fn attach_newly_authenticated_session(
             let lane_rx_shared = Arc::clone(shared_media_rx);
             let lane_counter = Arc::clone(active_media_lane_count);
             tokio::spawn(async move {
+                let mut lane_abort_rx = lane_rx_shared.abort_tx.subscribe();
+                if *lane_abort_rx.borrow() {
+                    return;
+                }
                 let Ok(Ok((m_stream, mut m_rx_buf))) = tokio::time::timeout(
                     Duration::from_secs(6),
                     client_ws_connect(&media_url, "/"),
@@ -13150,10 +13345,14 @@ fn attach_newly_authenticated_session(
                     return;
                 };
                 let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
-                if write_ws_frame(&mut m_writer, 0x2, &hbind, true)
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    tokio::time::timeout(
+                        MEDIA_LANE_WRITE_TIMEOUT,
+                        write_ws_frame(&mut m_writer, 0x2, &hbind, true),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     return;
                 }
                 let mut m_frag: Option<(u8, Vec<u8>)> = None;
@@ -13168,7 +13367,11 @@ fn attach_newly_authenticated_session(
                                     return crate::e2ee::constant_time_eq_34(&b, &expected_cbind);
                                 }
                                 WsFrame::Ping(p) => {
-                                    let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                    let _ = tokio::time::timeout(
+                                        MEDIA_LANE_WRITE_TIMEOUT,
+                                        write_ws_frame(&mut m_writer, 0xA, &p, true),
+                                    )
+                                    .await;
                                 }
                                 WsFrame::Close(_) => return false,
                                 _ => {}
@@ -13185,10 +13388,16 @@ fn attach_newly_authenticated_session(
                 })
                 .await
                 .unwrap_or(false);
-                if !verified {
+                if !verified || *lane_abort_rx.borrow() {
                     return;
                 }
                 let (lane_dead_tx, mut lane_dead_rx) = watch::channel(false);
+                let lane_started_at = Instant::now();
+                let last_inbound_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let last_inbound_ms_r = Arc::clone(&last_inbound_ms);
+                let saw_pong = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let saw_pong_r = Arc::clone(&saw_pong);
+                let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(4);
                 tokio::spawn(async move {
                     let mut drain = [0u8; 1024];
                     loop {
@@ -13199,7 +13408,26 @@ fn attach_newly_authenticated_session(
                                     saw_close = true;
                                     break;
                                 }
-                                Ok(Some(_)) => {}
+                                Ok(Some(WsFrame::Pong(_))) => {
+                                    last_inbound_ms_r.store(
+                                        lane_started_at.elapsed().as_millis() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    saw_pong_r.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                Ok(Some(WsFrame::Ping(p))) => {
+                                    last_inbound_ms_r.store(
+                                        lane_started_at.elapsed().as_millis() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    let _ = pong_tx.try_send(p);
+                                }
+                                Ok(Some(_)) => {
+                                    last_inbound_ms_r.store(
+                                        lane_started_at.elapsed().as_millis() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
                                 Ok(None) => break,
                             }
                         }
@@ -13250,33 +13478,120 @@ fn attach_newly_authenticated_session(
                     pool: Arc::clone(&lane_rx_shared),
                     is_primary: is_primary_lane,
                 };
+                enum MediaLaneWake {
+                    Dead,
+                    Aborted,
+                    SendPong(Vec<u8>),
+                    PingTick,
+                    Frame(Option<MediaLanePacket>),
+                }
                 let mut lane_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
+                let mut last_ping_sent_at = Instant::now();
+                let mut unexpected_exit = false;
                 loop {
                     if *lane_dead_rx.borrow() {
+                        unexpected_exit = true;
                         break;
                     }
-                    let next_frame = if let Some(ref mut p_rx) = own_primary_rx {
+                    if *lane_abort_rx.borrow() {
+                        break;
+                    }
+                    // Answer any inbound relay/peer Ping frames promptly so keepalive checks pass.
+                    let mut pong_write_err = false;
+                    while let Ok(p) = pong_rx.try_recv() {
+                        let ok = tokio::select! {
+                            biased;
+                            _ = lane_dead_rx.changed() => false,
+                            _ = lane_abort_rx.changed() => false,
+                            res = tokio::time::timeout(
+                                MEDIA_LANE_WRITE_TIMEOUT,
+                                write_ws_frame(&mut m_writer, 0xA, &p, true),
+                            ) => matches!(res, Ok(Ok(()))),
+                        };
+                        if !ok {
+                            pong_write_err = true;
+                            break;
+                        }
+                    }
+                    if pong_write_err {
+                        unexpected_exit = !*lane_abort_rx.borrow();
+                        break;
+                    }
+                    if last_ping_sent_at.elapsed() >= MEDIA_LANE_PING_INTERVAL {
+                        let now_ms = lane_started_at.elapsed().as_millis() as u64;
+                        let last_ms = last_inbound_ms.load(std::sync::atomic::Ordering::Relaxed);
+                        if should_timeout_media_lane_liveness(
+                            saw_pong.load(std::sync::atomic::Ordering::Relaxed),
+                            now_ms,
+                            last_ms,
+                            MEDIA_LANE_PONG_TIMEOUT.as_millis() as u64,
+                        ) {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "net.relay",
+                                &format!(
+                                    "host __media lane {lane_idx} pong liveness timeout ({}ms); tearing down media lane for primary WS fallback",
+                                    now_ms.saturating_sub(last_ms),
+                                ),
+                            );
+                            unexpected_exit = true;
+                            break;
+                        }
+                        let ping_res = tokio::select! {
+                            biased;
+                            _ = lane_dead_rx.changed() => Err("peer_closed"),
+                            _ = lane_abort_rx.changed() => Err("pool_stall_aborted"),
+                            res = tokio::time::timeout(
+                                MEDIA_LANE_WRITE_TIMEOUT,
+                                write_ws_frame(&mut m_writer, 0x9, &[], true),
+                            ) => match res {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(_)) => Err("io_error"),
+                                Err(_) => Err("write_timeout"),
+                            },
+                        };
+                        if let Err(reason) = ping_res {
+                            if reason != "pool_stall_aborted" {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "net.relay",
+                                    &format!(
+                                        "host __media lane {lane_idx} ping failed ({reason}); tearing down media lane for primary WS fallback"
+                                    ),
+                                );
+                                unexpected_exit = true;
+                            }
+                            break;
+                        }
+                        last_ping_sent_at = Instant::now();
+                    }
+                    let wake = if let Some(ref mut p_rx) = own_primary_rx {
                         if let Ok(ready) = p_rx.try_recv() {
-                            Some(ready)
+                            MediaLaneWake::Frame(Some(ready))
                         } else if let Some(spilled) = lane_rx_shared
                             .spill_rx
                             .try_lock()
                             .ok()
                             .and_then(|mut g| g.try_recv().ok())
                         {
-                            Some(spilled)
+                            MediaLaneWake::Frame(Some(spilled))
                         } else {
+                            let next_ping_at =
+                                tokio::time::Instant::from_std(last_ping_sent_at + MEDIA_LANE_PING_INTERVAL);
                             lane_rx_shared
                                 .primary_idle
                                 .store(true, std::sync::atomic::Ordering::Release);
                             let got = tokio::select! {
                                 biased;
-                                _ = lane_dead_rx.changed() => None,
-                                pf = p_rx.recv() => pf,
+                                _ = lane_dead_rx.changed() => MediaLaneWake::Dead,
+                                _ = lane_abort_rx.changed() => MediaLaneWake::Aborted,
+                                Some(p) = pong_rx.recv() => MediaLaneWake::SendPong(p),
+                                _ = tokio::time::sleep_until(next_ping_at) => MediaLaneWake::PingTick,
+                                pf = p_rx.recv() => MediaLaneWake::Frame(pf),
                                 sf = async {
                                     let mut rx_guard = lane_rx_shared.spill_rx.lock().await;
                                     rx_guard.recv().await
-                                } => sf,
+                                } => MediaLaneWake::Frame(sf),
                             };
                             lane_rx_shared
                                 .primary_idle
@@ -13284,19 +13599,53 @@ fn attach_newly_authenticated_session(
                             got
                         }
                     } else {
+                        let next_ping_at =
+                            tokio::time::Instant::from_std(last_ping_sent_at + MEDIA_LANE_PING_INTERVAL);
                         tokio::select! {
                             biased;
-                            _ = lane_dead_rx.changed() => None,
+                            _ = lane_dead_rx.changed() => MediaLaneWake::Dead,
+                            _ = lane_abort_rx.changed() => MediaLaneWake::Aborted,
+                            Some(p) = pong_rx.recv() => MediaLaneWake::SendPong(p),
+                            _ = tokio::time::sleep_until(next_ping_at) => MediaLaneWake::PingTick,
                             sf = async {
                                 let mut rx_guard = lane_rx_shared.spill_rx.lock().await;
                                 rx_guard.recv().await
-                            } => sf,
+                            } => MediaLaneWake::Frame(sf),
                         }
+                    };
+                    let next_frame = match wake {
+                        MediaLaneWake::Dead => {
+                            unexpected_exit = true;
+                            break;
+                        }
+                        MediaLaneWake::Aborted => break,
+                        MediaLaneWake::PingTick => continue,
+                        MediaLaneWake::SendPong(p) => {
+                            let ok = tokio::select! {
+                                biased;
+                                _ = lane_dead_rx.changed() => false,
+                                _ = lane_abort_rx.changed() => false,
+                                res = tokio::time::timeout(
+                                    MEDIA_LANE_WRITE_TIMEOUT,
+                                    write_ws_frame(&mut m_writer, 0xA, &p, true),
+                                ) => matches!(res, Ok(Ok(()))),
+                            };
+                            if !ok {
+                                unexpected_exit = !*lane_abort_rx.borrow();
+                                break;
+                            }
+                            continue;
+                        }
+                        MediaLaneWake::Frame(f) => f,
                     };
                     let Some((f_seq, f_payload)) = next_frame else {
                         break;
                     };
                     if *lane_dead_rx.borrow() {
+                        unexpected_exit = true;
+                        break;
+                    }
+                    if *lane_abort_rx.borrow() {
                         break;
                     }
                     let pkt_len = f_payload.len();
@@ -13309,19 +13658,43 @@ fn attach_newly_authenticated_session(
                         )
                         .is_err()
                     {
+                        unexpected_exit = true;
                         break;
                     }
-                    let write_ok = tokio::select! {
+                    let write_res = tokio::select! {
                         biased;
-                        _ = lane_dead_rx.changed() => false,
-                        res = write_ws_frame(&mut m_writer, 0x2, &lane_scratch, true) => res.is_ok(),
+                        _ = lane_dead_rx.changed() => Err("peer_closed"),
+                        _ = lane_abort_rx.changed() => Err("pool_stall_aborted"),
+                        res = tokio::time::timeout(
+                            MEDIA_LANE_WRITE_TIMEOUT,
+                            write_ws_frame(&mut m_writer, 0x2, &lane_scratch, true),
+                        ) => match res {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => Err("io_error"),
+                            Err(_) => Err("write_timeout"),
+                        },
                     };
-                    if !write_ok {
+                    if let Err(reason) = write_res {
+                        if reason != "pool_stall_aborted" {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "net.relay",
+                                &format!(
+                                    "host __media lane {lane_idx} write failed ({reason}); tearing down media lane for primary WS fallback"
+                                ),
+                            );
+                            unexpected_exit = true;
+                        }
                         break;
                     }
                     let _ = lane_sent_tx.send((f_seq, pkt_len, t_lane.elapsed()));
                 }
                 drop(lane_guard);
+                if unexpected_exit {
+                    lane_rx_shared
+                        .dropped_pframe_kf
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if !*lane_dead_rx.borrow() {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(250),
@@ -18827,7 +19200,7 @@ async fn handle_rpc_text(
                         && b.desktop_unlock(password.as_ref().map(|s| s.as_str()))
                 });
                 let done = matches!(
-                    tokio::time::timeout(Duration::from_secs(4), job).await,
+                    tokio::time::timeout(Duration::from_secs(5), job).await,
                     Ok(Ok(true))
                 );
                 if done && probe {
@@ -18837,6 +19210,14 @@ async fn handle_rpc_text(
                     detail = "submitted";
                 }
             }
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.unlock",
+                &format!(
+                    "rpc desktop_unlock detail={detail} trusted={trusted} full_aead={frame_is_full_aead} attempts={}",
+                    desktop_unlock.attempts
+                ),
+            );
             vec![KrpRpcMessage::ActionOk {
                 action: schema,
                 detail: detail.into(),
@@ -20027,7 +20408,11 @@ impl VideoQosController {
 
     #[inline]
     fn is_fast_snap_eligible(&self, eff_queue_ms: f64) -> bool {
-        if self.origin_is_lan_direct && !self.tcp_demoted && eff_queue_ms < 120.0 {
+        if self.origin_is_lan_direct
+            && !self.tcp_demoted
+            && !self.tcp_video_active
+            && eff_queue_ms < 120.0
+        {
             let lan_like_rtt = self
                 .min_rtt
                 .min_rtt_ms()
@@ -20044,7 +20429,7 @@ impl VideoQosController {
         }
         self.is_relay_link
             || ((self.link_profile == QosLinkProfile::WanP2pDirect || self.srtt_ms >= 20.0)
-                && (eff_queue_ms >= 90.0 || self.tcp_demoted))
+                && (eff_queue_ms >= 90.0 || self.tcp_demoted || self.tcp_video_active))
     }
 
     #[inline]
@@ -20567,6 +20952,13 @@ impl VideoQosController {
                 QosLinkProfile::OfficialRelay => {
                     if est_bps >= 10_000_000 {
                         return (13, 25);
+                    } else if (self.tcp_demoted || self.tcp_video_active) && est_bps <= 4_500_000 {
+                        let (qp_min, qp_max) = calc_h264_qp_bounds(self.target_ratio());
+                        if est_bps >= 2_000_000 {
+                            let crisp_min = qp_min.clamp(16, 20);
+                            return (crisp_min, qp_max.max(34));
+                        }
+                        return (qp_min, qp_max.max(34));
                     } else if est_bps >= 3_000_000 {
                         return (16, 28);
                     }
@@ -21173,6 +21565,12 @@ impl VideoQosController {
             28.0
         };
         let frame_ms = 1000.0 / f64::from(self.current_fps.clamp(1, 144));
+        if self.link_profile == QosLinkProfile::OfficialRelay
+            && !self.in_active_congestion
+            && safe_rtt >= 30.0
+        {
+            return ((safe_rtt / frame_ms).ceil() as usize + 2).clamp(3, 8);
+        }
         let cap = if !self.in_active_congestion && !self.tcp_demoted {
             8
         } else {
@@ -21193,6 +21591,13 @@ impl VideoQosController {
         } else {
             f64::from(self.estimated_budget_bps())
         };
+        if self.link_profile == QosLinkProfile::OfficialRelay
+            && !self.in_active_congestion
+            && safe_rtt >= 30.0
+        {
+            return ((est_bps / 8.0) * (safe_rtt / 1000.0) * 2.0 + 32_768.0)
+                .clamp(192.0 * 1024.0, 512.0 * 1024.0) as usize;
+        }
         let is_fixed_high_preset = matches!(
             self.preset,
             StreamQualityPreset::Original | StreamQualityPreset::Ultra
@@ -22146,6 +22551,7 @@ impl VideoQosController {
         if self.preset == StreamQualityPreset::Auto {
             let wan_idle_jitter_guard = !self.is_relay_link
                 && !self.tcp_demoted
+                && !self.tcp_video_active
                 && frame_app_limited
                 && !self.has_saturated_btl_bw
                 && !is_live_udp_loss
@@ -22748,6 +23154,8 @@ impl VideoQosController {
             return true;
         }
         let is_fast_lan = is_lan_direct
+            && !self.tcp_demoted
+            && !self.tcp_video_active
             && !self.in_active_congestion
             && self.last_render_bloat_ms < 45.0
             && self.last_queue_delay_ms < 15.0
@@ -22799,8 +23207,8 @@ impl VideoQosController {
                 })
                 .map(|&(_, _, b, _)| b)
                 .sum();
-            let non_lan_tcp_ack = !is_lan_direct && (self.tcp_demoted || self.tcp_video_active);
-            if non_lan_tcp_ack {
+            let single_tcp_ack = self.tcp_demoted || self.tcp_video_active;
+            if single_tcp_ack {
                 if active_bytes < self.max_in_flight_tcp_bytes()
                     && self.in_flight.len() < self.max_in_flight_tcp_frames()
                 {
@@ -22819,7 +23227,7 @@ impl VideoQosController {
                 }
             }
         } else {
-            let max_frames = if !is_lan_direct && (self.tcp_demoted || self.tcp_video_active) {
+            let max_frames = if self.tcp_demoted || self.tcp_video_active {
                 self.max_in_flight_tcp_frames()
             } else {
                 self.max_in_flight_wan()
@@ -37210,5 +37618,427 @@ mod tests {
 
         client.disconnect();
         let _ = stop_tx.send(true);
+    }
+
+    #[test]
+    fn pre_frame0_udp_loss_hint_pli_never_demotes_before_first_udp_frame_sent() {
+        let t0 = Instant::now();
+        let first_udp_sent_seq = std::sync::atomic::AtomicU32::new(0);
+        let any_video_frame_acked = std::sync::atomic::AtomicBool::new(false);
+        let any_udp_frame_acked = std::sync::atomic::AtomicBool::new(false);
+        let last_udp_ack_ms = std::sync::atomic::AtomicU64::new(0);
+        let mut last_loss_pli_dedup = LossPliDedupState::default();
+        let mut udp_loss_pli_window = (t0, 0u8);
+        let mut relay_udp_qos_health = RelayUdpQosHealth::default();
+        let udp_demote_strikes = std::sync::atomic::AtomicU8::new(0);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let mut qos = VideoQosController::new_for_link(false);
+        let mut extra_stream_slots = HashMap::new();
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(ZeroAuthHost);
+        let stream_hub = SharedStreamHub::for_backend(&backend);
+        let mut next_frame_at = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        // Before the host has sent any UDP video frame (`first_udp_sent_seq == 0` and
+        // `any_udp_frame_acked == false`), repeated loss-hint PLIs must NEVER accumulate strikes
+        // or trigger pre-Frame-0 UDP suicide.
+        for i in 0..5u64 {
+            let ack = VideoFrameAck {
+                acked_seq: 0,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+                    | kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+                render_delay_ms: 0,
+                ..Default::default()
+            };
+            process_inbound_video_ack(
+                ack,
+                i % 2 == 0,
+                false,
+                true,
+                t0 + Duration::from_millis((i + 1) * 400),
+                t0,
+                &first_udp_sent_seq,
+                &any_video_frame_acked,
+                &any_udp_frame_acked,
+                &last_udp_ack_ms,
+                &mut last_loss_pli_dedup,
+                &mut udp_loss_pli_window,
+                &mut relay_udp_qos_health,
+                &udp_demote_strikes,
+                &ctrl_tx,
+                &mut qos,
+                &mut extra_stream_slots,
+                &backend,
+                None,
+                &stream_hub,
+                &mut next_frame_at,
+            );
+        }
+        assert!(
+            ctrl_rx.try_recv().is_err(),
+            "loss-hint PLIs before first UDP frame sent must NOT emit DemoteUdpVideo"
+        );
+        assert_eq!(udp_loss_pli_window.1, 0);
+        assert_eq!(
+            udp_demote_strikes.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(!qos.tcp_demoted);
+
+        // Once the host actually transmits at least one UDP frame (`first_udp_sent_seq > 0`),
+        // 2 distinct loss-hint PLIs while still unacked DO demote UDP to TCP.
+        first_udp_sent_seq.store(1, std::sync::atomic::Ordering::Relaxed);
+        for i in 0..2u64 {
+            let ack = VideoFrameAck {
+                acked_seq: 0,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+                    | kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+                render_delay_ms: 0,
+                ..Default::default()
+            };
+            process_inbound_video_ack(
+                ack,
+                false,
+                false,
+                true,
+                t0 + Duration::from_millis(3_000 + i * 500),
+                t0,
+                &first_udp_sent_seq,
+                &any_video_frame_acked,
+                &any_udp_frame_acked,
+                &last_udp_ack_ms,
+                &mut last_loss_pli_dedup,
+                &mut udp_loss_pli_window,
+                &mut relay_udp_qos_health,
+                &udp_demote_strikes,
+                &ctrl_tx,
+                &mut qos,
+                &mut extra_stream_slots,
+                &backend,
+                None,
+                &stream_hub,
+                &mut next_frame_at,
+            );
+        }
+        let msg = ctrl_rx
+            .try_recv()
+            .expect("expected DemoteUdpVideo after real UDP frame transmission + 2 loss PLIs");
+        assert!(matches!(
+            msg,
+            ServerCtrlOutbound::DemoteUdpVideo { duration: Some(_) }
+        ));
+        assert_eq!(
+            udp_demote_strikes.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(qos.tcp_demoted);
+        assert_eq!(
+            first_udp_sent_seq.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn lan_direct_single_tcp_enforces_tcp_in_flight_window_and_fast_snap_guard() {
+        let now = Instant::now();
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::LanDirect);
+        qos.set_h264_mode(true);
+        qos.peer_supports_ack = true;
+        qos.set_fps_cap(60);
+        qos.seed_initial_rtt_ms(3);
+        qos.ensure_live_rate_control();
+        qos.target_bps = 12_000_000.0;
+        assert!(qos.take_force_keyframe());
+
+        // Clean UDP LanDirect (3ms RTT) uses the fast LAN path (allows 6 large frames in flight).
+        for seq in 1..=6u32 {
+            qos.in_flight.push_back((seq, now, 500 * 1024, 16));
+        }
+        assert!(qos.can_send(now, true));
+
+        // Single-TCP LanDirect (`tcp_video_active = true`, even with `tcp_demoted = false` and
+        // 3ms RTT) MUST NOT use `is_fast_lan` and MUST enforce `max_in_flight_tcp_bytes()` and
+        // `max_in_flight_tcp_frames()`.
+        qos.set_tcp_video_active(true);
+        assert!(!qos.can_send(now, true));
+
+        qos.in_flight.clear();
+        let tcp_byte_cap = qos.max_in_flight_tcp_bytes();
+        qos.in_flight.push_back((1, now, tcp_byte_cap + 16 * 1024, 16));
+        assert!(
+            !qos.can_send(now, true),
+            "single-TCP LanDirect must block when active_bytes >= max_in_flight_tcp_bytes()"
+        );
+
+        qos.in_flight.clear();
+        let tcp_frame_cap = qos.max_in_flight_tcp_frames();
+        assert!(tcp_frame_cap <= 8);
+        for seq in 1..tcp_frame_cap as u32 {
+            qos.in_flight.push_back((seq, now, 4 * 1024, 16));
+        }
+        assert!(qos.can_send(now, true));
+        qos.in_flight
+            .push_back((tcp_frame_cap as u32, now, 4 * 1024, 16));
+        assert!(
+            !qos.can_send(now, true),
+            "single-TCP LanDirect must block at max_in_flight_tcp_frames()={tcp_frame_cap}"
+        );
+
+        // Non-H.264 mode on single-TCP LanDirect also obeys `max_in_flight_tcp_frames()`.
+        qos.set_h264_mode(false);
+        assert!(!qos.can_send(now, true));
+        qos.in_flight.pop_back();
+        assert!(qos.can_send(now, true));
+
+        // `tcp_demoted = true` (with `tcp_video_active = false`) enforces the same TCP cap on LAN.
+        qos.set_h264_mode(true);
+        qos.set_tcp_video_active(false);
+        qos.set_tcp_demoted(true);
+        qos.in_flight.clear();
+        qos.in_flight
+            .push_back((1, now, qos.max_in_flight_tcp_bytes() + 1024, 16));
+        assert!(!qos.can_send(now, true));
+
+        // `is_fast_snap_eligible` also recognizes `tcp_video_active` on origin_is_lan_direct.
+        let mut snap_q = VideoQosController::new_for_link(false);
+        snap_q.set_link_profile(QosLinkProfile::LanDirect);
+        snap_q.min_rtt.observe(6.0, now);
+        snap_q.srtt_ms = 25.0;
+        assert!(!snap_q.is_fast_snap_eligible(100.0));
+        snap_q.set_tcp_video_active(true);
+        assert!(snap_q.is_fast_snap_eligible(100.0));
+    }
+
+    #[test]
+    fn tcp_to_udp_transport_switch_requests_idr_without_corrupting_tcp_demoted() {
+        let demote_kf = std::sync::atomic::AtomicBool::new(false);
+        let switch_udp_kf = std::sync::atomic::AtomicBool::new(false);
+        let mut last_video_sent_udp: Option<bool> = None;
+
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_link_profile(QosLinkProfile::OfficialRelay);
+        qos.set_h264_mode(true);
+        assert!(qos.take_force_keyframe());
+        assert!(!qos.tcp_demoted);
+
+        // 1. Frame 0 sent on Relay TCP bootstrap (`None -> Some(false)`): no transition yet.
+        record_primary_video_transport_transition(
+            &mut last_video_sent_udp,
+            false,
+            &demote_kf,
+            &switch_udp_kf,
+        );
+        assert_eq!(last_video_sent_udp, Some(false));
+        assert!(!demote_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!switch_udp_kf.load(std::sync::atomic::Ordering::Relaxed));
+
+        // 2. Frame 1 upgrades `TCP -> UDP` (`Some(false) -> Some(true)`): MUST request clean IDR
+        //    WITHOUT setting `qos.tcp_demoted = true`.
+        record_primary_video_transport_transition(
+            &mut last_video_sent_udp,
+            true,
+            &demote_kf,
+            &switch_udp_kf,
+        );
+        assert_eq!(last_video_sent_udp, Some(true));
+        assert!(!demote_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(switch_udp_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(apply_qos_transport_switch_flags(
+            &mut qos,
+            demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed),
+            switch_udp_kf.swap(false, std::sync::atomic::Ordering::Relaxed),
+            false,
+        ));
+        assert!(qos.take_force_keyframe());
+        assert!(
+            !qos.tcp_demoted,
+            "TCP -> UDP upgrade must NOT corrupt qos.tcp_demoted = true"
+        );
+
+        // 3. Genuine `UDP -> TCP` demotion (`Some(true) -> Some(false)`): sets `tcp_demoted = true`
+        //    and requests clean IDR.
+        record_primary_video_transport_transition(
+            &mut last_video_sent_udp,
+            false,
+            &demote_kf,
+            &switch_udp_kf,
+        );
+        assert!(demote_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!switch_udp_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(apply_qos_transport_switch_flags(
+            &mut qos,
+            demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed),
+            switch_udp_kf.swap(false, std::sync::atomic::Ordering::Relaxed),
+            false,
+        ));
+        assert!(qos.take_force_keyframe());
+        assert!(qos.tcp_demoted, "UDP -> TCP demotion must set qos.tcp_demoted = true");
+
+        // 4. Post-cooldown recovery `TCP -> UDP`: clears `qos.tcp_demoted` back to `false` + IDR.
+        record_primary_video_transport_transition(
+            &mut last_video_sent_udp,
+            true,
+            &demote_kf,
+            &switch_udp_kf,
+        );
+        assert!(apply_qos_transport_switch_flags(
+            &mut qos,
+            demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed),
+            switch_udp_kf.swap(false, std::sync::atomic::Ordering::Relaxed),
+            false,
+        ));
+        assert!(qos.take_force_keyframe());
+        assert!(
+            !qos.tcp_demoted,
+            "post-cooldown TCP -> UDP recovery must clear qos.tcp_demoted"
+        );
+    }
+
+    #[test]
+    fn media_lane_liveness_watchdog_and_pool_stall_abort_thresholds() {
+        let timeout_ms = MEDIA_LANE_PONG_TIMEOUT.as_millis() as u64;
+        // Backward-compat guard: if no Pong was ever observed on this lane (e.g. HTTP relay or
+        // peer that does not echo Pong), liveness watchdog never false-kills a healthy lane.
+        assert!(!should_timeout_media_lane_liveness(false, 60_000, 0, timeout_ms));
+        // Once at least one Pong was observed, >= 12s silence trips the watchdog.
+        assert!(!should_timeout_media_lane_liveness(true, 11_999, 0, timeout_ms));
+        assert!(should_timeout_media_lane_liveness(true, 12_000, 0, timeout_ms));
+        assert!(!should_timeout_media_lane_liveness(true, 20_000, 10_000, timeout_ms));
+        assert!(should_timeout_media_lane_liveness(true, 22_000, 10_000, timeout_ms));
+
+        // Media pool stall abort triggers after 1500ms full OR 2 consecutive keyframe drops.
+        let t0 = Instant::now();
+        assert!(!should_abort_stalled_media_pool(
+            t0,
+            t0 + Duration::from_millis(1499),
+            0
+        ));
+        assert!(!should_abort_stalled_media_pool(
+            t0,
+            t0 + Duration::from_millis(500),
+            1
+        ));
+        assert!(should_abort_stalled_media_pool(
+            t0,
+            t0 + Duration::from_millis(1500),
+            0
+        ));
+        assert!(should_abort_stalled_media_pool(
+            t0,
+            t0 + Duration::from_millis(50),
+            2
+        ));
+    }
+
+    #[test]
+    fn official_relay_single_tcp_relaxes_pacing_window_and_qp_without_breaking_lan_or_congestion() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_link_profile(QosLinkProfile::OfficialRelay);
+        qos.set_h264_mode(true);
+        qos.peer_supports_ack = true;
+        qos.set_tcp_video_active(true);
+        qos.set_fps_cap(30);
+        qos.current_fps = 30;
+        qos.source_width = 2560;
+        qos.source_height = 1440;
+        qos.seed_initial_rtt_ms(55);
+        qos.ensure_live_rate_control();
+        qos.target_bps = 4_500_000.0;
+        qos.in_active_congestion = false;
+
+        // Healthy OfficialRelay single-TCP at 55ms RTT / 4.5 Mbps gets >= 3 frames and >= 192 KiB
+        // in-flight window and relaxed max_qp >= 34 for smooth 2K HEVC motion frames.
+        assert!(
+            qos.max_in_flight_tcp_frames() >= 3,
+            "expected >= 3 frames, got {}",
+            qos.max_in_flight_tcp_frames()
+        );
+        assert!(
+            qos.max_in_flight_tcp_bytes() >= 192 * 1024,
+            "expected >= 192 KiB, got {}",
+            qos.max_in_flight_tcp_bytes()
+        );
+        assert!(qos.max_in_flight_tcp_bytes() <= 512 * 1024);
+        let (_qmin, qmax) = qos.h264_qp_bounds();
+        assert!(
+            qmax >= 34,
+            "expected OfficialRelay single-TCP <= 4.5 Mbps max_qp >= 34, got {qmax}"
+        );
+
+        // Even when `tcp_demoted = true` (non-congested), OfficialRelay keeps >= 3 frames & >= 192 KiB.
+        qos.set_tcp_demoted(true);
+        assert!(qos.max_in_flight_tcp_frames() >= 3);
+        assert!(qos.max_in_flight_tcp_bytes() >= 192 * 1024);
+        assert!(qos.h264_qp_bounds().1 >= 34);
+
+        // Under active congestion, OfficialRelay tightens back to the congestion-safe ceiling.
+        qos.in_active_congestion = true;
+        assert!(qos.max_in_flight_tcp_frames() <= 6);
+        assert!(qos.max_in_flight_tcp_bytes() <= 256 * 1024);
+
+        // Non-TCP (UDP) OfficialRelay at 4.5 Mbps retains crisp max_qp = 28.
+        qos.in_active_congestion = false;
+        qos.set_tcp_demoted(false);
+        qos.set_tcp_video_active(false);
+        assert_eq!(qos.h264_qp_bounds(), (16, 28));
+
+        // LanDirect single-TCP remains tightly bounded (128 KiB floor at 3ms RTT / 4.5 Mbps).
+        let mut lan = VideoQosController::new_for_link(false);
+        lan.set_link_profile(QosLinkProfile::LanDirect);
+        lan.set_h264_mode(true);
+        lan.set_tcp_video_active(true);
+        lan.set_fps_cap(60);
+        lan.seed_initial_rtt_ms(3);
+        lan.ensure_live_rate_control();
+        lan.target_bps = 4_500_000.0;
+        assert_eq!(lan.max_in_flight_tcp_bytes(), 128 * 1024);
+        assert_eq!(lan.max_in_flight_tcp_frames(), 2);
+    }
+
+    #[test]
+    fn session_safety_notice_deserializes_body_and_message_alias() {
+        let from_message: SessionSafetyNotice = serde_json::from_str(
+            r#"{
+                "level": "high",
+                "code": "cross_border_mobile_control",
+                "title": "高风险远控提醒",
+                "message": "当前控制端与被控端跨区连接，请确认对方身份",
+                "require_ack": true,
+                "allowDontRemind": true,
+                "peerKey": "u1:ctrl-1"
+            }"#,
+        )
+        .expect("deserialize _safety_notice with message field");
+        assert_eq!(from_message.level, "high");
+        assert_eq!(from_message.code, "cross_border_mobile_control");
+        assert_eq!(from_message.title, "高风险远控提醒");
+        assert_eq!(
+            from_message.body,
+            "当前控制端与被控端跨区连接，请确认对方身份"
+        );
+        assert!(from_message.require_ack);
+        assert!(from_message.allow_dont_remind);
+        assert_eq!(from_message.peer_key, "u1:ctrl-1");
+
+        let from_body: SessionSafetyNotice = serde_json::from_str(
+            r#"{
+                "level": "warning",
+                "code": "payment_caution",
+                "title": "安全提示",
+                "body": "请勿在远控期间透露验证码",
+                "require_ack": false
+            }"#,
+        )
+        .expect("deserialize _safety_notice with body field");
+        assert_eq!(from_body.level, "warning");
+        assert!(!from_body.allow_dont_remind);
+        assert!(from_body.peer_key.is_empty());
+        assert_eq!(from_body.body, "请勿在远控期间透露验证码");
+        assert!(!from_body.require_ack);
+
+        let empty_default: SessionSafetyNotice =
+            serde_json::from_str(r#"{"level":"info"}"#).expect("deserialize minimal notice");
+        assert_eq!(empty_default.body, "");
+        assert!(!empty_default.require_ack);
     }
 }

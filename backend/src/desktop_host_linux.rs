@@ -1161,12 +1161,13 @@ pub fn should_prefer_uinput_first(
 /// Prioritizes privilege-isolated `xdg-desktop-portal` on Wayland and optional isolated systemd Root
 /// DRM/KMS daemon for lockscreen/unattended use rather than adding the user to the global `input` group.
 #[cfg(any(target_os = "linux", test))]
-pub fn format_linux_permission_hint(
+pub fn format_linux_permission_hint_with_error(
     has_gui: bool,
     is_wayland: bool,
     _has_x11: bool,
     screen_ok: bool,
     input_ok: bool,
+    last_wayland_error: Option<&str>,
 ) -> Option<String> {
     if screen_ok && input_ok {
         return None;
@@ -1184,10 +1185,18 @@ pub fn format_linux_permission_hint(
         if !input_ok {
             missing.push("authorize Wayland RemoteDesktop portal input via xdg-desktop-portal (no input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service");
         }
-        return Some(format!(
+        let mut hint = format!(
             "Wayland session missing permissions/tools: {}",
             missing.join("; ")
-        ));
+        );
+        if !screen_ok
+            && let Some(err) = last_wayland_error.map(str::trim).filter(|s| !s.is_empty())
+        {
+            hint.push_str(" (最近授权失败: ");
+            hint.push_str(err);
+            hint.push(')');
+        }
+        return Some(hint);
     }
     let mut missing = Vec::new();
     if !screen_ok {
@@ -1202,6 +1211,29 @@ pub fn format_linux_permission_hint(
         "X11 session missing permissions/tools: {} (ensure XAUTHORITY / DISPLAY grants local X11 access)",
         missing.join("; ")
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn format_linux_permission_hint(
+    has_gui: bool,
+    is_wayland: bool,
+    has_x11: bool,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    let last_err = if screen_ok {
+        None
+    } else {
+        crate::linux::pipewire_capture::last_wayland_portal_error()
+    };
+    format_linux_permission_hint_with_error(
+        has_gui,
+        is_wayland,
+        has_x11,
+        screen_ok,
+        input_ok,
+        last_err.as_deref(),
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -3009,6 +3041,9 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     } else {
         gui && (x11_ok || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     };
+    if screen_ok {
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
+    }
     let portal_input_active =
         crate::linux::pipewire_capture::active_portal_input_backend_label().is_some();
     let portal_input_ready = portal_input_active
@@ -3229,19 +3264,50 @@ pub fn request_permission(kind: &str) -> bool {
             }
             invalidate_permission_status_cache();
             crate::linux::portal_dbus::invalidate_portal_probe_cache();
-            let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            let probe = crate::linux::portal_dbus::probe_portal_desktop_available_interactive();
             let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
-            if !probe.dbus_reachable || !probe.screencast_available || !pw_ok {
+            if !pw_ok {
+                let detail = crate::linux::pipewire_dl::last_pipewire_load_error()
+                    .unwrap_or_else(|| "libpipewire-0.3.so.0 not found".to_owned());
+                let reason = format!("PipeWire 动态库加载失败 ({detail})");
+                crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(reason.clone()));
                 tracing::warn!(
                     kind,
-                    dbus_reachable = probe.dbus_reachable,
-                    screencast_available = probe.screencast_available,
-                    remote_desktop_available = probe.remote_desktop_available,
-                    pipewire_available = pw_ok,
-                    "Wayland Portal/PipeWire unavailable for interactive permission request; \
+                    error = %detail,
+                    "Wayland PipeWire library unavailable for interactive permission request; \
+                     install libpipewire-0.3 or the optional isolated systemd Root DRM pre-login service"
+                );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!(
+                        "interactive wayland permission request blocked (kind={kind}): {reason}"
+                    ),
+                );
+            } else if !probe.dbus_reachable {
+                let reason = "D-Bus 会话总线不可达 (dbus_unreachable; 请检查 DBUS_SESSION_BUS_ADDRESS 与 xdg-desktop-portal 服务)".to_owned();
+                crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(reason.clone()));
+                tracing::warn!(
+                    kind,
+                    "Wayland session D-Bus unreachable for interactive permission request; \
                      install the optional isolated systemd Root DRM pre-login service for unattended / lockscreen control"
                 );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!(
+                        "interactive wayland permission request blocked (kind={kind}): {reason}"
+                    ),
+                );
             } else {
+                if !probe.screencast_available {
+                    let msg = format!(
+                        "Wayland ScreenCast probe returned unavailable (rd_avail={}, rd_ver={}); attempting interactive portal session anyway",
+                        probe.remote_desktop_available, probe.remote_desktop_version
+                    );
+                    tracing::warn!(kind, "{msg}");
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                }
                 if wants_input && !probe.remote_desktop_available {
                     tracing::warn!(
                         kind,
@@ -3250,13 +3316,24 @@ pub fn request_permission(kind: &str) -> bool {
                     );
                 }
                 if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
+                    crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(err.clone()));
                     tracing::warn!(
                         %err,
                         kind,
+                        screencast_available = probe.screencast_available,
                         remote_desktop_available = probe.remote_desktop_available,
                         "Interactive Wayland Portal authorization failed or cancelled"
                     );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.perm",
+                        &format!(
+                            "interactive wayland portal request failed (kind={kind}, sc_avail={}, rd_avail={}): {err}",
+                            probe.screencast_available, probe.remote_desktop_available
+                        ),
+                    );
                 } else {
+                    crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
                     invalidate_monitor_cache();
                 }
             }
@@ -11522,6 +11599,60 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert!(x11_missing.contains("libXtst"));
         assert!(x11_missing.contains("Root"));
         assert!(!x11_missing.contains("usermod -aG input"));
+    }
+
+    #[test]
+    fn wayland_permission_hint_surfaces_last_portal_error_and_omits_when_granted() {
+        let pure_with_err = format_linux_permission_hint_with_error(
+            true,
+            true,
+            false,
+            false,
+            true,
+            Some("PipeWire 动态库加载失败 (libpipewire-0.3.so.0: cannot open shared object file)"),
+        )
+        .expect("missing wayland screen hint with error");
+        assert!(pure_with_err.contains("最近授权失败: PipeWire 动态库加载失败"));
+
+        // Once screen capture is granted, the screen error must not appear even if input is missing.
+        let pure_screen_ok_input_missing = format_linux_permission_hint_with_error(
+            true,
+            true,
+            false,
+            true,
+            false,
+            Some("stale error"),
+        )
+        .expect("missing wayland input hint");
+        assert!(!pure_screen_ok_input_missing.contains("最近授权失败"));
+        assert!(!pure_screen_ok_input_missing.contains("stale error"));
+
+        // And when both screen and input are granted, hint is None.
+        assert!(
+            format_linux_permission_hint_with_error(
+                true,
+                true,
+                false,
+                true,
+                true,
+                Some("stale error"),
+            )
+            .is_none()
+        );
+
+        // Verify global LAST_WAYLAND_PORTAL_ERROR integration through `format_linux_permission_hint`.
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(
+            "PORTAL_START_DECLINED:2".to_owned(),
+        ));
+        let global_hint = format_linux_permission_hint(true, true, false, false, true)
+            .expect("global hint with last portal error");
+        assert!(global_hint.contains("最近授权失败: PORTAL_START_DECLINED:2"));
+        assert!(format_linux_permission_hint(true, true, false, true, true).is_none());
+
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
+        let cleared_hint = format_linux_permission_hint(true, true, false, false, true)
+            .expect("cleared hint");
+        assert!(!cleared_hint.contains("最近授权失败"));
     }
 
     #[test]

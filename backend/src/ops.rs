@@ -6107,11 +6107,12 @@ pub fn is_pure_self_hosted_or_community_mode(state: &RemoteAppState) -> bool {
 }
 
 #[cfg(feature = "cloud")]
-async fn downgrade_ui_hot_view_fallback(
+pub(crate) async fn downgrade_ui_hot_view_fallback(
     data_dir: &Path,
     base: &str,
     slot: &str,
     native_ver: &str,
+    update_channel: &str,
     view: &mut kuku_remote::AppUpdateCheckView,
     force_downgrade: bool,
 ) {
@@ -6151,7 +6152,7 @@ async fn downgrade_ui_hot_view_fallback(
     }
 
     if let Ok(full_fallback) = CloudClient::new(base)
-        .check_latest_release("kuku-remote", slot, native_ver)
+        .check_latest_release_with_channel("kuku-remote", slot, native_ver, update_channel)
         .await
         && full_fallback.has_update
         && !full_fallback.download_url.trim().is_empty()
@@ -6221,8 +6222,16 @@ async fn check_app_update_inner(
             &update_channel,
         )
         .await?;
-    downgrade_ui_hot_view_fallback(&state.data_dir, &base, slot, &native_ver, &mut view, false)
-        .await;
+    downgrade_ui_hot_view_fallback(
+        &state.data_dir,
+        &base,
+        slot,
+        &native_ver,
+        &update_channel,
+        &mut view,
+        false,
+    )
+    .await;
     if let Ok(mut guard) = state.cloud.cached_update_check.write() {
         *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
     }
@@ -6752,19 +6761,21 @@ async fn download_and_install_app_update_inner(
     let slot = current_update_platform_slot();
     let native_ver = kuku_proto::native_build_version();
     let effective_ver = kuku_proto::app_display_version();
+    let update_channel = crate::ota_updater::resolve_host_update_channel(&data_dir);
     let (info, updated_cache) = match cached_fresh {
         Some(cached) => {
             let c = cached.clone();
             (cached, Some(c))
         }
         None => match CloudClient::new(&base)
-            .check_smart_app_update(
+            .check_smart_app_update_with_channel(
                 "kuku-remote",
                 slot,
                 &native_ver,
                 &effective_ver,
                 kuku_proto::KUKU_REMOTE_IPC_ABI,
                 crate::ota_updater::split_ota_enabled(),
+                &update_channel,
             )
             .await
         {
@@ -6830,6 +6841,7 @@ async fn download_and_install_app_update_inner(
                 &base,
                 slot,
                 &native_ver,
+                &update_channel,
                 &mut downgraded,
                 true,
             )
@@ -6873,6 +6885,7 @@ async fn download_and_install_app_update_inner(
                         &base,
                         slot,
                         &native_ver,
+                        &update_channel,
                         &mut fallback,
                         true,
                     )
@@ -6904,7 +6917,12 @@ async fn download_and_install_app_update_inner(
             {
                 info
             } else if let Ok(full_fallback) = CloudClient::new(&base)
-                .check_latest_release("kuku-remote", slot, &native_ver)
+                .check_latest_release_with_channel(
+                    "kuku-remote",
+                    slot,
+                    &native_ver,
+                    &update_channel,
+                )
                 .await
                 && full_fallback.has_update
                 && !full_fallback.download_url.trim().is_empty()
@@ -6944,7 +6962,12 @@ async fn download_and_install_app_update_inner(
                     );
                     // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
                     if let Ok(full_fallback) = CloudClient::new(&base)
-                        .check_latest_release("kuku-remote", slot, &native_ver)
+                        .check_latest_release_with_channel(
+                            "kuku-remote",
+                            slot,
+                            &native_ver,
+                            &update_channel,
+                        )
                         .await
                         && full_fallback.has_update
                         && !full_fallback.download_url.trim().is_empty()

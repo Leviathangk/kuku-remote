@@ -1,4 +1,3 @@
-export {};
 const testModule: string = "node:test";
 const assertModule: string = "node:assert/strict";
 const { test } = (await import(testModule)) as {

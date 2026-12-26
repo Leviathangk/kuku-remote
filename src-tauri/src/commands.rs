@@ -5094,10 +5094,24 @@ async fn try_silent_upgrade_connection_inner(
         let r = existing.live_rtt_ms();
         (r > 0).then_some(r)
     };
-    let direct_rtt = {
+    let mut direct_rtt = {
         let r = direct_client.live_rtt_ms();
         (r > 0).then_some(r)
     };
+    let prev_is_relay = !matches!(existing.transport_kind, TransportPathKind::DirectP2p);
+    if prev_is_relay
+        && !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+            existing.transport_kind,
+            relay_rtt,
+            direct_rtt,
+        )
+    {
+        // Cold `handshake_rtt_ms` immediately after `smart_connect` includes E2EE/Hello/Welcome
+        // + NAT punch wakeup. Measure one steady-state WS Ping/Pong RTT before rejecting P2P.
+        direct_rtt = direct_client
+            .probe_steady_rtt_ms(std::time::Duration::from_millis(400))
+            .await;
+    }
     if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
         existing.transport_kind,
         relay_rtt,

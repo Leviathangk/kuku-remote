@@ -207,10 +207,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
-                                        LiteMsg::DesktopPermissions(
-                                            ops::request_desktop_permission("all".to_owned(), &b)
-                                                .await,
+                                        let res = ops::request_desktop_permission(
+                                            "all".to_owned(),
+                                            &b,
                                         )
+                                        .await;
+                                        crate::ui_service::mark_pending_perm_feedback(
+                                            crate::ui_service::PermRequestKind::All,
+                                        );
+                                        LiteMsg::DesktopPermissions(res)
                                     });
                                 }
                             } else {
@@ -335,10 +340,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
-                                        LiteMsg::DesktopPermissions(
-                                            ops::request_desktop_permission("all".to_owned(), &b)
-                                                .await,
+                                        let res = ops::request_desktop_permission(
+                                            "all".to_owned(),
+                                            &b,
                                         )
+                                        .await;
+                                        crate::ui_service::mark_pending_perm_feedback(
+                                            crate::ui_service::PermRequestKind::All,
+                                        );
+                                        LiteMsg::DesktopPermissions(res)
                                     });
                                 }
                             }

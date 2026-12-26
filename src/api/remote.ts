@@ -5759,11 +5759,14 @@ async function callCloudPluginMarketJson<T>(
   if (authToken && authToken.trim()) {
     headers.authorization = `Bearer ${authToken.trim()}`;
   }
-  const resp = await fetch(`${base}${path}`, {
+  const init: RequestInit = {
     method,
     headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  };
+  if (body !== undefined && method !== "GET") {
+    init.body = JSON.stringify(body);
+  }
+  const resp = await fetch(`${base}${path}`, init);
   const text = await resp.text();
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}${text ? `: ${text.slice(0, 120)}` : ""}`);

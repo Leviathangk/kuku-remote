@@ -15,13 +15,13 @@ use std::ffi::{CString, c_char, c_int, c_void};
 #[cfg(target_os = "linux")]
 use std::ptr;
 #[cfg(any(target_os = "linux", test))]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicI32;
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Condvar, OnceLock};
+use std::sync::{Arc, Condvar};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
@@ -1712,6 +1712,27 @@ pub fn active_portal_input_backend_label() -> Option<&'static str> {
         .map(|d| d.backend_label())
 }
 
+#[cfg(any(target_os = "linux", test))]
+static LAST_WAYLAND_PORTAL_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(any(target_os = "linux", test))]
+pub fn set_last_wayland_portal_error(err: Option<String>) {
+    let cell = LAST_WAYLAND_PORTAL_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = err
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn last_wayland_portal_error() -> Option<String> {
+    LAST_WAYLAND_PORTAL_ERROR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
 #[cfg(target_os = "linux")]
 static PORTAL_OPEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -1762,6 +1783,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
             PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
             PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
             PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+            set_last_wayland_portal_error(None);
             return Ok(());
         }
         PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
@@ -1790,13 +1812,21 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
         PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
         PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
         PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+        set_last_wayland_portal_error(None);
         return Ok(());
     }
 
     let ctx = match ActivePortalContext::open(interactive) {
         Ok(c) => c,
         Err(err) => {
-            if !interactive {
+            if interactive {
+                set_last_wayland_portal_error(Some(err.clone()));
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!("wayland interactive portal session failed: {err}"),
+                );
+            } else {
                 PORTAL_SILENT_FAIL_UNTIL_MS.store(
                     portal_now_ms().saturating_add(PORTAL_SILENT_RETRY_BACKOFF_MS),
                     Ordering::Release,
@@ -1816,7 +1846,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
                 }
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
-                    "video.capture",
+                    "host.perm",
                     &format!(
                         "wayland silent portal restore failed err={err} token_still_saved={token_still_saved}"
                     ),
@@ -1835,6 +1865,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
     PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
     PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
     PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+    set_last_wayland_portal_error(None);
     drop(g);
     // The ready session's PipeWire nodes replace pre-Portal monitor identities.
     // Invalidate only after publishing the session and releasing its lock; a
@@ -1872,6 +1903,7 @@ fn drop_portal_ctx_serialized(old_ctx: ActivePortalContext) {
 #[cfg(target_os = "linux")]
 pub fn shutdown_portal_session() {
     PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+    set_last_wayland_portal_error(None);
     let old_ctx = portal_mgr().lock().ok().and_then(|mut g| g.take());
     if let Some(ctx) = old_ctx {
         drop_portal_ctx_serialized(ctx);
@@ -2887,5 +2919,29 @@ mod tests {
         let ew_sync = classify_portal_cursor_rgba(true, 24, 24, 12, 12, &ew);
         assert_eq!(ew_sync.shape, CursorShapeKind::EwResize);
         assert!(ew_sync.visible);
+    }
+
+    #[test]
+    fn last_wayland_portal_error_stores_trims_and_clears() {
+        set_last_wayland_portal_error(None);
+        assert_eq!(last_wayland_portal_error(), None);
+
+        set_last_wayland_portal_error(Some("  PORTAL_START_DECLINED:2  ".to_owned()));
+        assert_eq!(
+            last_wayland_portal_error().as_deref(),
+            Some("PORTAL_START_DECLINED:2")
+        );
+
+        set_last_wayland_portal_error(Some("   ".to_owned()));
+        assert_eq!(last_wayland_portal_error(), None);
+
+        set_last_wayland_portal_error(Some("RemoteDesktop.Start returned zero streams".to_owned()));
+        assert_eq!(
+            last_wayland_portal_error().as_deref(),
+            Some("RemoteDesktop.Start returned zero streams")
+        );
+
+        set_last_wayland_portal_error(None);
+        assert_eq!(last_wayland_portal_error(), None);
     }
 }

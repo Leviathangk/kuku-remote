@@ -45,7 +45,7 @@ g.window = {
 
 function advanceTimersTo(targetMs: number) {
   nowMock = targetMs;
-  for (const [id, entry] of [...timers.entries()]) {
+  for (const [id, entry] of Array.from(timers.entries())) {
     if (entry.at <= targetMs) {
       timers.delete(id);
       entry.fn();

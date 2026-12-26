@@ -4128,6 +4128,89 @@ pub fn resolve_effective_cloud_base_url(requested: &str) -> (String, Vec<String>
     (primary, fallbacks)
 }
 
+/// Builds deduplicated `/v1/signal` WebSocket candidate URLs for direct signaling fallback,
+/// prioritizing `preferred` (when both `base_url` and `preferred` are official cloud origins),
+/// followed by `resolve_effective_cloud_base_url(base_url)` and `base_url` itself.
+#[cfg(feature = "cloud")]
+fn signal_fallback_ws_urls(base_url: &str, preferred: Option<&str>) -> Vec<String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    let mut bases: Vec<String> = Vec::new();
+    let mut push_base = |cand: &str| {
+        let c = cand.trim().trim_end_matches('/');
+        if !c.is_empty() && !bases.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+            bases.push(c.to_owned());
+        }
+    };
+    if is_official_default_cloud_origin(clean_base)
+        && let Some(pref) = preferred
+        && is_official_default_cloud_origin(pref)
+    {
+        push_base(pref);
+    }
+    let (eff_primary, eff_fallbacks) = resolve_effective_cloud_base_url(base_url);
+    push_base(&eff_primary);
+    for fb in eff_fallbacks {
+        push_base(&fb);
+    }
+    push_base(clean_base);
+
+    let mut ws_urls: Vec<String> = Vec::with_capacity(bases.len());
+    for b in bases {
+        let ws = http_base_to_ws_signal(&b);
+        if !ws_urls.iter().any(|existing| existing.eq_ignore_ascii_case(&ws)) {
+            ws_urls.push(ws);
+        }
+    }
+    ws_urls
+}
+
+/// Connects to `/v1/signal` across deduplicated cloud origins within `total_budget`,
+/// failing over whenever an origin rejects or stalls on TCP/TLS/WS handshake.
+#[cfg(feature = "cloud")]
+async fn connect_signal_ws_with_failover(
+    base_url: &str,
+    total_budget: Duration,
+) -> Result<(crate::ws::WsStream, Vec<u8>), String> {
+    let deadline = Instant::now() + total_budget;
+    let ws_urls = signal_fallback_ws_urls(base_url, preferred_healthy_official_origin().as_deref());
+    let mut last_err = "no signal candidate urls".to_owned();
+    for (idx, sig_url) in ws_urls.iter().enumerate() {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        let attempt_timeout = if idx + 1 < ws_urls.len() {
+            remaining.min(Duration::from_millis(700))
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(attempt_timeout, client_ws_connect(sig_url, "/v1/signal")).await
+        {
+            Ok(Ok(conn)) => {
+                if let Some(host_and_port) = sig_url
+                    .strip_prefix("wss://")
+                    .and_then(|s| s.strip_suffix("/v1/signal"))
+                {
+                    record_healthy_official_origin(&format!("https://{host_and_port}"));
+                }
+                return Ok(conn);
+            }
+            Ok(Err(e)) => {
+                last_err = format!("{sig_url}: {e}");
+            }
+            Err(_) => {
+                last_err = format!(
+                    "{sig_url}: connect timeout ({}ms)",
+                    attempt_timeout.as_millis()
+                );
+            }
+        }
+    }
+    Err(format!("signal connect failed: {last_err}"))
+}
+
 #[cfg(feature = "cloud")]
 pub fn cache_official_relay_certs(
     base_url: &str,
@@ -6986,12 +7069,31 @@ pub struct ClientAnnouncementItem {
 }
 
 #[cfg(feature = "cloud")]
+fn sanitize_release_channel(channel: &str) -> &'static str {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "dev" | "develop" | "canary" => "dev",
+        _ => "stable",
+    }
+}
+
+#[cfg(feature = "cloud")]
 impl CloudClient {
     pub async fn check_latest_release(
         &self,
         product: &str,
         platform_slot: &str,
         current_version: &str,
+    ) -> Result<AppUpdateCheckView, String> {
+        self.check_latest_release_with_channel(product, platform_slot, current_version, "stable")
+            .await
+    }
+
+    pub async fn check_latest_release_with_channel(
+        &self,
+        product: &str,
+        platform_slot: &str,
+        current_version: &str,
+        channel: &str,
     ) -> Result<AppUpdateCheckView, String> {
         #[derive(Deserialize)]
         struct MirrorDto {
@@ -7021,11 +7123,13 @@ impl CloudClient {
             mirrors: Vec<MirrorDto>,
         }
 
+        let clean_ch = sanitize_release_channel(channel);
         let url = format!(
-            "{}/v1/releases/latest?product={}&platform={}",
+            "{}/v1/releases/latest?product={}&platform={}&channel={}",
             self.base_url,
             percent_encode(product),
-            percent_encode(platform_slot)
+            percent_encode(platform_slot),
+            percent_encode(clean_ch)
         );
         let resp = self
             .send_resilient(|c| c.get(&url))
@@ -7190,15 +7294,17 @@ impl CloudClient {
         allow_split_ota: bool,
         channel: &str,
     ) -> Result<AppUpdateCheckView, String> {
+        let clean_ch = sanitize_release_channel(channel);
         if !allow_split_ota {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         }
-        let clean_ch = match channel.trim().to_ascii_lowercase().as_str() {
-            "dev" | "develop" | "canary" => "dev",
-            _ => "stable",
-        };
         let url = format!(
             "{}/v1/releases/ota-manifest?product={}&platform={}&channel={}&native_version={}&effective_version={}&ipc_abi={}",
             self.base_url,
@@ -7211,17 +7317,32 @@ impl CloudClient {
         );
         let Ok(resp) = self.send_resilient(|c| c.get(&url)).await else {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         };
         if !resp.status().is_success() {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         }
         let Ok(manifest) = resp.json::<kuku_proto::ClientOtaManifestResponse>().await else {
             return self
-                .check_latest_release(product, platform_slot, effective_version)
+                .check_latest_release_with_channel(
+                    product,
+                    platform_slot,
+                    effective_version,
+                    clean_ch,
+                )
                 .await;
         };
 
@@ -7770,10 +7891,8 @@ impl CloudClient {
                 }
         }
 
-        let sig_url = http_base_to_ws_signal(&self.base_url);
-        let (mut stream, _) = client_ws_connect(&sig_url, "/v1/signal")
-            .await
-            .map_err(|e| format!("signal connect failed: {e}"))?;
+        let (mut stream, _) =
+            connect_signal_ws_with_failover(&self.base_url, Duration::from_millis(2200)).await?;
         let auth_msg = serde_json::to_string(&SignalEnvelope::AuthenticateSession {
             access_token: access_token.to_owned(),
             controller_device_id: self_device_id.to_owned(),
@@ -7895,7 +8014,7 @@ impl CloudClient {
                 })
                 .is_ok()
             {
-                match tokio::time::timeout(Duration::from_millis(1700), rx).await {
+                match tokio::time::timeout(Duration::from_millis(950), rx).await {
                     Ok(Ok(res)) => {
                         if let Ok(ref payload) = res {
                             record_punch_hole_response(
@@ -7915,7 +8034,7 @@ impl CloudClient {
                             kuku_proto::DiagLevel::Warn,
                             "cloud.signal",
                             &format!(
-                                "signal broker PunchHole timed out after 1700ms target={clean_target}; falling through to direct /v1/signal fallback"
+                                "signal broker PunchHole timed out after 950ms target={clean_target}; falling through to direct /v1/signal fallback"
                             ),
                         );
                     }
@@ -7926,11 +8045,10 @@ impl CloudClient {
             }
         }
 
-        let sig_url = http_base_to_ws_signal(&self.base_url);
         let fallback_res = tokio::time::timeout(Duration::from_millis(2200), async {
-            let (mut stream, mut rx_buf) = client_ws_connect(&sig_url, "/v1/signal")
-                .await
-                .map_err(|e| format!("signal connect failed: {e}"))?;
+            let (mut stream, mut rx_buf) =
+                connect_signal_ws_with_failover(&self.base_url, Duration::from_millis(1800))
+                    .await?;
             let auth_msg = serde_json::to_string(&SignalEnvelope::AuthenticateSession {
                 access_token: access_token.to_owned(),
                 controller_device_id: self_device_id.to_owned(),
@@ -11007,6 +11125,40 @@ fn has_matching_routed_campus_rfc1918(
     })
 }
 
+/// Records a freshly arrived `prflx` punched candidate in both `tried` and `spawned_prflx`.
+/// Returns `true` on the first `prflx` arrival for this `udp://<ip>:<port>` even when an earlier
+/// un-punched `t=0ms` `wan_direct` probe already inserted it into `tried`, so the winning
+/// punched socket stashed in `PUNCHED_CLIENT_SOCKETS` is never dropped.
+fn should_spawn_prflx_probe(
+    tried: &mut HashSet<String>,
+    spawned_prflx: &mut HashSet<String>,
+    prflx_cand: &str,
+) -> bool {
+    tried.insert(prflx_cand.to_owned());
+    spawned_prflx.insert(prflx_cand.to_owned())
+}
+
+fn compute_punch_stun_timeout(
+    locality: PeerLanLocality,
+    has_same_subnet_lan_punch: bool,
+    stun_timeout_dur: Duration,
+    tun_active: bool,
+    direct_only: bool,
+) -> Duration {
+    if has_same_subnet_lan_punch {
+        Duration::from_millis(100)
+    } else if locality == PeerLanLocality::DifferentWan {
+        let min_dur = if tun_active || direct_only {
+            Duration::from_millis(320)
+        } else {
+            Duration::from_millis(260)
+        };
+        stun_timeout_dur.clamp(min_dur, Duration::from_millis(450))
+    } else {
+        stun_timeout_dur.clamp(Duration::from_millis(320), Duration::from_millis(500))
+    }
+}
+
 fn should_allow_punch_extra_candidate(
     cand: &str,
     locality: PeerLanLocality,
@@ -11921,6 +12073,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
         }
         let mut tried: HashSet<String> = HashSet::new();
+        let mut spawned_prflx: HashSet<String> = HashSet::new();
         let mut set = tokio::task::JoinSet::new();
         let mut best_auth_err: Option<(String, bool)> = None;
         let (prflx_tx, mut prflx_rx) =
@@ -12501,16 +12654,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 };
 
                 let stun_t0 = Instant::now();
-                let punch_stun_timeout =
-                    if has_same_subnet_v4 && !ctrl_lan_punch_udps.is_empty() {
-                        Duration::from_millis(100)
-                    } else if locality == PeerLanLocality::DifferentWan {
-                        stun_timeout_dur.min(Duration::from_millis(140))
-                    } else {
-                        stun_timeout_dur
-                            .max(Duration::from_millis(320))
-                            .min(Duration::from_millis(500))
-                    };
+                let punch_stun_timeout = compute_punch_stun_timeout(
+                    locality,
+                    has_same_subnet_v4 && !ctrl_lan_punch_udps.is_empty(),
+                    stun_timeout_dur,
+                    tun_active,
+                    direct_only,
+                );
                 let mut ctrl_nat_report = if let Some(ref psock) = ctrl_punch_udp {
                     crate::preflight::discover_stun_report_on_udp_socket_with_extra(
                         psock,
@@ -12806,7 +12956,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let cloud_cands = controller_addrs.clone();
                     let sh_cands = controller_addrs;
                     let cloud_punch_fut = tokio::time::timeout(
-                        Duration::from_millis(1300),
+                        Duration::from_millis(2200),
                         c.request_punch_hole_payload_with_options(
                             tok,
                             &did_for_p2p,
@@ -12859,7 +13009,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 } else if let Some((c, tok)) = cloud_auth {
                     if let Ok(Ok(payload)) = tokio::time::timeout(
-                        Duration::from_millis(1300),
+                        Duration::from_millis(2200),
                         c.request_punch_hole_payload_with_options(
                             &tok,
                             &did_for_p2p,
@@ -13760,7 +13910,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                     let prflx_cand = format!("udp://{prflx_sa}");
                     latched_prflx_addr = Some(prflx_cand.clone());
-                    if tried.insert(prflx_cand.clone()) {
+                    if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
                         spawn_probe(&mut set, prflx_cand, None, false);
                     }
                 }
@@ -13784,7 +13934,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     if let Some(prflx_sa) = latched_prflx {
                         let prflx_cand = format!("udp://{prflx_sa}");
                         latched_prflx_addr = Some(prflx_cand.clone());
-                        if tried.insert(prflx_cand.clone()) {
+                        if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
                             spawn_probe(&mut set, prflx_cand, None, false);
                         }
                     }
@@ -14127,7 +14277,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     ),
                                 );
                             }
-                            relay_fut
+                            let (relay_stage, relay_kind) = relay_fut
                                 .await
                                 .map_err(|relay_err| {
                                     if !is_terminal_host_auth_error(&relay_err)
@@ -14146,7 +14296,23 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                             node.device_id
                                         ),
                                     );
-                                })?
+                                })?;
+                            let net = relay_stage
+                                .direct_network()
+                                .map_or("none", crate::client::DirectNetwork::as_str);
+                            let family = relay_stage.peer_ip_family();
+                            let via_tun = relay_stage.is_via_local_tun();
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "net.connect",
+                                &format!(
+                                    "smart_connect winner={:?} target={} rtt={}ms net={net} family={family} via_tun={via_tun}",
+                                    relay_kind,
+                                    node.device_id,
+                                    relay_stage.handshake_rtt_ms()
+                                ),
+                            );
+                            (relay_stage, relay_kind)
                         }
                     }
                 }
@@ -20799,5 +20965,238 @@ mod tests {
         assert_eq!(virt_prio, 3);
         assert!(virt_prio > 1, "virtual NIC must sort after same-/64 IPv6 (1)");
         assert_eq!(wan_tcp_prio, 5);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[tokio::test]
+    async fn check_latest_release_with_channel_sends_sanitized_channel_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let recorded_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rec_srv = std::sync::Arc::clone(&recorded_paths);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let rec = std::sync::Arc::clone(&rec_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    if path.starts_with("/v1/releases/")
+                        && let Ok(mut g) = rec.lock()
+                    {
+                        g.push(path.clone());
+                    }
+                    let (status, body) = if path.starts_with("/v1/releases/latest") {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"version":"9.9.9.999","fileName":"kuku.dmg","fileSizeBytes":1024,"sha256":"","downloadUrl":"http://127.0.0.1:{port}/kuku.dmg","mirrors":[]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/v1/releases/ota-manifest") {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
+                    } else {
+                        ("200 OK", r#"{"items":[]}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = CloudClient::new(&format!("http://127.0.0.1:{port}"));
+
+        let dev_view = client
+            .check_latest_release_with_channel("kuku-remote", "darwin-arm64", "0.1.9.001", "dev")
+            .await
+            .expect("dev latest check should succeed");
+        assert!(dev_view.has_update);
+        assert_eq!(dev_view.latest_version, "9.9.9.999");
+
+        let _ = client
+            .check_latest_release_with_channel("kuku-remote", "darwin-arm64", "0.1.9.001", "Canary")
+            .await
+            .expect("canary latest check should succeed");
+        let _ = client
+            .check_latest_release_with_channel("kuku-remote", "darwin-arm64", "0.1.9.001", "unknown")
+            .await
+            .expect("unknown channel latest check should succeed");
+        let _ = client
+            .check_latest_release("kuku-remote", "darwin-arm64", "0.1.9.001")
+            .await
+            .expect("default latest check should succeed");
+        // Smart update fallback (404 on ota-manifest) must preserve channel=dev on /v1/releases/latest.
+        let _ = client
+            .check_smart_app_update_with_channel(
+                "kuku-remote",
+                "darwin-arm64",
+                "0.1.9.001",
+                "0.1.9.001",
+                1,
+                true,
+                "dev",
+            )
+            .await
+            .expect("smart update fallback should succeed");
+
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 6, "expected 6 release requests, got: {paths:?}");
+        assert!(paths[0].starts_with("/v1/releases/latest?") && paths[0].contains("channel=dev"));
+        assert!(paths[1].starts_with("/v1/releases/latest?") && paths[1].contains("channel=dev"));
+        assert!(paths[2].starts_with("/v1/releases/latest?") && paths[2].contains("channel=stable"));
+        assert!(paths[3].starts_with("/v1/releases/latest?") && paths[3].contains("channel=stable"));
+        assert!(
+            paths[4].starts_with("/v1/releases/ota-manifest?") && paths[4].contains("channel=dev")
+        );
+        assert!(paths[5].starts_with("/v1/releases/latest?") && paths[5].contains("channel=dev"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn prflx_winning_socket_is_not_dropped_when_already_in_tried() {
+        let mut tried: HashSet<String> = HashSet::new();
+        let mut spawned_prflx: HashSet<String> = HashSet::new();
+        let cand = "udp://203.0.113.10:34780";
+
+        // Simulate un-punched `t=0ms` `wan_direct` probe already inserting the candidate into `tried`.
+        assert!(tried.insert(cand.to_owned()));
+
+        // First `prflx` arrival MUST still spawn a probe to claim the stashed punched socket.
+        assert!(should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand));
+        assert!(tried.contains(cand));
+        // Duplicate `prflx` notification (`latched_prflx` matching `prflx_rx`) MUST NOT spawn twice.
+        assert!(!should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand));
+
+        // A brand-new `prflx` port on the same host also spawns once and records into `tried`.
+        let cand2 = "udp://203.0.113.10:34781";
+        assert!(should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand2));
+        assert!(tried.contains(cand2));
+        assert!(!should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, cand2));
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn signal_fallback_ws_urls_orders_preferred_official_and_deduplicates() {
+        let urls = signal_fallback_ws_urls(
+            "https://cloud.kukuvm.com",
+            Some("https://api.kukuvm.com"),
+        );
+        assert_eq!(
+            urls.first().map(String::as_str),
+            Some("wss://api.kukuvm.com/v1/signal"),
+            "preferred healthy official origin must be dialed first"
+        );
+        assert!(urls.iter().any(|u| u == "wss://cloud.kukuvm.com/v1/signal"));
+        assert!(urls.iter().any(|u| u == "wss://control-remote.kukuvm.com/v1/signal"));
+        let unique: HashSet<&str> = urls.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), urls.len(), "signal fallback URLs must be deduplicated");
+
+        // Custom / self-hosted base URL MUST NOT redirect to an official preferred origin.
+        let custom = signal_fallback_ws_urls(
+            "http://127.0.0.1:17680/",
+            Some("https://api.kukuvm.com"),
+        );
+        assert_eq!(custom, vec!["ws://127.0.0.1:17680/v1/signal".to_owned()]);
+    }
+
+    #[test]
+    fn compute_punch_stun_timeout_raises_different_wan_floor_especially_with_tun() {
+        // Same-subnet LAN punch keeps fast 100ms cap.
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::SameLan,
+                true,
+                Duration::from_millis(400),
+                true,
+                false,
+            ),
+            Duration::from_millis(100)
+        );
+        // DifferentWan without TUN/direct_only clamps to [260ms, 450ms].
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(140),
+                false,
+                false,
+            ),
+            Duration::from_millis(260)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(360),
+                false,
+                false,
+            ),
+            Duration::from_millis(360)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(900),
+                false,
+                false,
+            ),
+            Duration::from_millis(450)
+        );
+        // DifferentWan with TUN or direct_only guarantees at least 320ms (up to 450ms).
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(260),
+                true,
+                false,
+            ),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(200),
+                false,
+                true,
+            ),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_punch_stun_timeout(
+                PeerLanLocality::DifferentWan,
+                false,
+                Duration::from_millis(800),
+                true,
+                true,
+            ),
+            Duration::from_millis(450)
+        );
     }
 }

@@ -612,10 +612,63 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const observedHostOtaRef = useRef(false);
+  const autoCheckedHostOtaRef = useRef<string | null>(null);
+  const hostOtaCheckSeqRef = useRef(0);
+  const activeHostIdRef = useRef(activeHost?.host_id ?? "");
+  activeHostIdRef.current = activeHost?.host_id ?? "";
+  const checkingHostOtaRef = useRef(checkingHostOta);
+  checkingHostOtaRef.current = checkingHostOta;
   const handoffHoldRef = useRef(handoffHold);
   handoffHoldRef.current = handoffHold;
   const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
   remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (!open || page !== "host_ota") {
+      autoCheckedHostOtaRef.current = null;
+      return;
+    }
+    const hostId = activeHost?.host_id;
+    if (
+      !hostId ||
+      !activeHost?.supports_remote_ota ||
+      !activeHost?.connected ||
+      remoteHostUpdateStatus != null ||
+      checkingHostOtaRef.current ||
+      triggeringHostOta ||
+      handoffHold ||
+      autoCheckedHostOtaRef.current === hostId
+    ) {
+      return;
+    }
+    autoCheckedHostOtaRef.current = hostId;
+    const seq = ++hostOtaCheckSeqRef.current;
+    setCheckingHostOta(true);
+    void remoteApi
+      .checkRemoteHostUpdate(hostId)
+      .then((st) => {
+        if (activeHostIdRef.current === hostId) {
+          onUpdateRemoteHostUpdateStatus?.(st);
+        }
+      })
+      .catch(() => {
+        // Silent auto-check failure; user can still tap manual check for explicit feedback.
+      })
+      .finally(() => {
+        if (hostOtaCheckSeqRef.current === seq) {
+          setCheckingHostOta(false);
+        }
+      });
+  }, [
+    open,
+    page,
+    activeHost?.host_id,
+    activeHost?.supports_remote_ota,
+    activeHost?.connected,
+    remoteHostUpdateStatus,
+    triggeringHostOta,
+    handoffHold,
+    onUpdateRemoteHostUpdateStatus,
+  ]);
   useEffect(() => {
     if (!open || page !== "host_ota") {
       observedHostOtaRef.current = false;

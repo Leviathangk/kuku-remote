@@ -2,6 +2,7 @@ import { DecisionDialog } from "./components/DecisionDialog";
 import {
   buildUpdatedDesktopUnlockPreference,
   isDesktopUnlockHostKind,
+  resolveEffectiveDesktopUnlockPreference,
   unlockDesktopVerified,
   unlockOnFirstFrame,
   type DesktopUnlockPreference,
@@ -2051,6 +2052,11 @@ export default function App() {
   hostsLatestRef.current = hosts;
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const [hostSessionScopes, setHostSessionScopes] = useState<HostSessionScopeMap>({});
+  const hostSessionScopesRef = useRef(hostSessionScopes);
+  hostSessionScopesRef.current = hostSessionScopes;
+  const portMappingActiveCountByDeviceRef = useRef<Record<string, number>>({});
+  const requestingCapturePermRef = useRef(false);
+  const [requestingCapturePerm, setRequestingCapturePerm] = useState(false);
   const markHostSessionChannel = useCallback(
     (hostId: string, channel: HostSessionChannel) => {
       setHostSessionScopes((prev) => recordHostSessionChannel(prev, hostId, channel));
@@ -5022,6 +5028,13 @@ export default function App() {
       preferredTargetId?: string,
       dest: "window" | "wall" | "transfer" | "terminal" | "none" = "none"
     ) => {
+      const wasAlreadyConnected = hostsLatestRef.current.some(
+        (h) => h.host_id === view.host_id && h.connected
+      );
+      const prevScope = hostSessionScopesRef.current[view.host_id];
+      const hasActiveNonDesktopSession =
+        Boolean(prevScope?.terminal || prevScope?.transfer) ||
+        (portMappingActiveCountByDeviceRef.current[view.host_id] ?? 0) > 0;
       setPinPrompt(null);
       setPinPromptError(null);
       setPinPromptSubmitting(false);
@@ -5029,10 +5042,6 @@ export default function App() {
       manualDisconnectIdsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      if (dest !== "wall") {
-        selectedHostIdRef.current = view.host_id;
-        setSelectedHostId(view.host_id);
-      }
       const hostTargets = Array.isArray(view.targets) ? view.targets : [];
       const savedTid = resolveInitialStageDisplayPrefs(view.host_id).selectedTargetId;
       const chosen =
@@ -5044,6 +5053,37 @@ export default function App() {
             hostTargets.find((tg) => tg.status === "running" || tg.status === "online") ??
             hostTargets[0]
           : null;
+      const isHeadlessOnly = Boolean(chosen && chosen.capabilities.node_kind === "linux_server");
+      if (
+        dest === "window" &&
+        chosen &&
+        !isHeadlessOnly &&
+        chosen.resolution[0] === 0 &&
+        chosen.capabilities.media.codecs.length === 0
+      ) {
+        showToast(t("bento.desktopDisplayUnavailableToast"));
+        setActiveSection((cur) => nextSectionAfterHostCleared(cur));
+        if (!wasAlreadyConnected && !hasActiveNonDesktopSession) {
+          manualDisconnectIdsRef.current.add(view.host_id);
+          knownConnectedRef.current.delete(view.host_id);
+          pendingReconnectRef.current.delete(view.host_id);
+          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+          setHostSessionScopes((prev) => removeHostSessionScope(prev, view.host_id));
+          setRetainedStage((prev) => (prev?.host.host_id === view.host_id ? null : prev));
+          if (selectedHostIdRef.current === view.host_id) {
+            selectedHostIdRef.current = null;
+            setSelectedHostId(null);
+            setSelectedTargetId(null);
+          }
+          await remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
+        }
+        await refreshHosts();
+        return;
+      }
+      if (dest !== "wall") {
+        selectedHostIdRef.current = view.host_id;
+        setSelectedHostId(view.host_id);
+      }
       if (chosen && dest !== "wall") {
         setSelectedTargetId(chosen.id);
         setRetainedStage({ host: view, target: chosen });
@@ -5073,15 +5113,11 @@ export default function App() {
           setViewOnlyMode(true);
           showToast(t("kuku.harmonyMobileAssistHint"));
         }
-        const isHeadlessOnly = chosen.capabilities.node_kind === "linux_server";
         if (dest === "terminal" || (dest === "window" && isHeadlessOnly)) {
           setSshTerminalContext(null);
           setActiveSection("terminal");
         } else if (dest === "window") {
-          if (chosen.resolution[0] === 0 && chosen.capabilities.media.codecs.length === 0) {
-            showToast(t("bento.desktopDisplayUnavailableToast"));
-            setActiveSection((cur) => nextSectionAfterHostCleared(cur));
-          } else if (isNativeMobilePlatform()) {
+          if (isNativeMobilePlatform()) {
             setActiveSection("stage");
           } else {
             setActiveSection((cur) => (cur === "terminal" ? "devices" : cur));
@@ -11825,15 +11861,35 @@ export default function App() {
       Boolean(standaloneReq) ||
       (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
   const [unlockPair, setUnlockPair] = useState<{ host: string; key: string } | null>(null);
+  const [unlockIdentitySettledHost, setUnlockIdentitySettledHost] = useState<string | null>(null);
   const desktopUnlockStage =
     !isWebControllerRuntime() && isDesktopUnlockHostKind(activeTarget?.capabilities.node_kind);
   useEffect(() => {
     setUnlockPair(null);
+    setUnlockIdentitySettledHost(null);
     if (!desktopUnlockStage || !activeHostId || !activeHostConnected) return;
     let cancelled = false;
     void remoteApi.desktopUnlockIdentity(activeHostId).then((key) => {
-      if (key && !cancelled) setUnlockPair({ host: activeHostId, key });
-    }).catch(() => { /* Older native clients only support manual unlock. */ });
+      if (cancelled) return;
+      if (key) {
+        setUnlockPair({ host: activeHostId, key });
+        setAutoUnlockMap((prev) => {
+          const cur = prev[activeHostId];
+          if (!cur?.enabled || !cur.password || cur.hostKey) return prev;
+          const next = { ...prev, [activeHostId]: { ...cur, hostKey: key } };
+          try {
+            window.localStorage.setItem("kuku-remote-auto-unlock-v1", JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      }
+      setUnlockIdentitySettledHost(activeHostId);
+    }).catch(() => {
+      /* Older native clients only support manual unlock. */
+      if (!cancelled) setUnlockIdentitySettledHost(activeHostId);
+    });
     return () => { cancelled = true; };
   }, [activeHostId, activeHostConnected, desktopUnlockStage]);
 
@@ -11844,10 +11900,26 @@ export default function App() {
     if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
         !stageContextActive || unlockFrame?.host !== activeHostId || unlockFrame.target !== activeTargetId ||
         unlockChecked.current.has(activeHostId)) return;
+    const effectiveUnlockPref = resolveEffectiveDesktopUnlockPreference(
+      activeHostId,
+      unlockPreference,
+      unlockPair
+    );
+    // Do not burn unlockChecked during transient reconnect/stale state or while
+    // desktopUnlockIdentity IPC is still in flight for a legacy unbound entry.
+    if (streamStale || stageReconnectStatus?.active) return;
+    if (
+      unlockPreference?.enabled &&
+      unlockPreference.password &&
+      !effectiveUnlockPref?.hostKey &&
+      unlockIdentitySettledHost !== activeHostId
+    ) {
+      return;
+    }
     // Do not replay after screen switches, app resume, a dropped route or a settings edit.
     unlockChecked.current.add(activeHostId);
-    if (viewOnlyMode || !windowDocVisible || streamStale || miniPipOpen || inSystemPip ||
-        stageReconnectStatus?.active || !unlockPreference?.enabled || !unlockPreference.hostKey) return;
+    if (viewOnlyMode || !windowDocVisible || miniPipOpen || inSystemPip ||
+        !effectiveUnlockPref?.enabled || !effectiveUnlockPref.hostKey) return;
     let cancelled = false;
     const cancel = () => { cancelled = true; };
     const current = () => !cancelled && document.visibilityState === "visible" &&
@@ -11857,7 +11929,7 @@ export default function App() {
     window.addEventListener("keydown", cancel, true);
     document.addEventListener("visibilitychange", cancel);
     void unlockOnFirstFrame(
-      activeHostId, activeTargetId, unlockPreference, current, remoteApi.desktopUnlock
+      activeHostId, activeTargetId, effectiveUnlockPref, current, remoteApi.desktopUnlock
     ).catch(() => { /* No retry, text fallback or logging of the credential. */ });
     return () => {
       cancel();
@@ -11867,7 +11939,7 @@ export default function App() {
     };
   }, [activeHostId, activeTargetId, activeHostConnected, desktopUnlockStage, stageContextActive,
     unlockFrame, viewOnlyMode, windowDocVisible, streamStale, miniPipOpen, inSystemPip,
-    stageReconnectStatus?.active, unlockPreference]);
+    stageReconnectStatus?.active, unlockPreference, unlockPair, unlockIdentitySettledHost]);
 
   const streamShouldRunRef = useRef(false);
   streamShouldRunRef.current = streamShouldRun;
@@ -19980,6 +20052,31 @@ export default function App() {
       target.capabilities.media.codecs.length === 0
     ) {
       showToast(t("bento.desktopDisplayUnavailableToast"));
+      const scope = hostSessionScopesRef.current[hostId];
+      const hasActiveNonDesktopSession =
+        Boolean(scope?.terminal || scope?.transfer) ||
+        activeSection === "terminal" ||
+        activeSection === "transfer" ||
+        (portMappingActiveCountByDeviceRef.current[hostId] ?? 0) > 0;
+      if (!hasActiveNonDesktopSession) {
+        manualDisconnectIdsRef.current.add(hostId);
+        knownConnectedRef.current.delete(hostId);
+        pendingReconnectRef.current.delete(hostId);
+        setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+        setHostSessionScopes((prev) => removeHostSessionScope(prev, hostId));
+        setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
+        if (selectedHostIdRef.current === hostId) {
+          selectedHostIdRef.current = null;
+          setSelectedHostId(null);
+          setSelectedTargetId(null);
+        }
+        void remoteApi
+          .disconnectRemoteHost(hostId)
+          .catch(() => {})
+          .finally(() => {
+            void refreshHosts();
+          });
+      }
       return;
     }
     markHostSessionChannel(hostId, isHeadlessTarget(target) ? "terminal" : "desktop");
@@ -20539,6 +20636,7 @@ export default function App() {
     }
     return { portMappingActiveCountByDevice: counts, portMappingTotalActiveCount: total };
   }, [portMappingRules]);
+  portMappingActiveCountByDeviceRef.current = portMappingActiveCountByDevice;
 
   const portMappingDevices = useMemo<PortMappingDeviceOption[]>(() => {
     const map = new Map<string, PortMappingDeviceOption>();
@@ -23425,19 +23523,30 @@ export default function App() {
       agentHostStatus?.input_control_granted !== true
   );
 
-  const handleRequestCapturePermAction = () => {
+  const handleRequestCapturePermAction = (kind?: "screen" | "all") => {
+    const resolvedKind: "screen" | "all" = kind === "all" ? "all" : "screen";
+    if (requestingCapturePermRef.current) return;
     if (desktopPermissions?.supported) {
+      requestingCapturePermRef.current = true;
+      setRequestingCapturePerm(true);
       void remoteApi
-        .requestDesktopPermission("screen")
+        .requestDesktopPermission(
+          resolvedKind as Parameters<typeof remoteApi.requestDesktopPermission>[0]
+        )
         .then((perms) => {
           setDesktopPermissions(perms);
-          if (perms.platform === "linux" && !perms.screen_capture_granted) {
-            showToast(
-              perms.permission_hint ||
-                (perms.session_type === "wayland"
-                  ? t("agentShield.linuxWaylandScreenToast")
-                  : t("agentShield.linuxX11ScreenToast"))
-            );
+          if (perms.platform === "linux") {
+            const hint = perms.permission_hint?.trim();
+            if (!perms.screen_capture_granted) {
+              showToast(
+                hint ||
+                  (perms.session_type === "wayland"
+                    ? t("agentShield.linuxWaylandScreenToast")
+                    : t("agentShield.linuxX11ScreenToast"))
+              );
+            } else if (resolvedKind === "all" && !perms.input_control_granted) {
+              showToast(hint || t("agentShield.linuxInputMissingToast"));
+            }
           }
           void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           for (const delay of [500, 1200, 2200]) {
@@ -23447,8 +23556,14 @@ export default function App() {
             }, delay);
           }
         })
-        .catch((e) => showToast(localizeRemoteError(e, t)));
+        .catch((e) => showToast(localizeRemoteError(e, t)))
+        .finally(() => {
+          requestingCapturePermRef.current = false;
+          setRequestingCapturePerm(false);
+        });
     } else if (isMobileClient()) {
+      requestingCapturePermRef.current = true;
+      setRequestingCapturePerm(true);
       void remoteApi
         .requestAndroidCapturePermission()
         .then(() => {
@@ -23459,7 +23574,11 @@ export default function App() {
             }, delay);
           }
         })
-        .catch((e) => showToast(localizeRemoteError(e, t)));
+        .catch((e) => showToast(localizeRemoteError(e, t)))
+        .finally(() => {
+          requestingCapturePermRef.current = false;
+          setRequestingCapturePerm(false);
+        });
     } else {
       showToast(
         t("terminal.readyForLinuxHint", {
@@ -24928,6 +25047,7 @@ export default function App() {
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRequestCapturePerm={handleRequestCapturePermAction}
+      requestingCapturePerm={requestingCapturePerm}
       onOpenA11yWizard={handleOpenA11yWizardAction}
       onOpenRestrictedSettings={() => {
         void remoteApi

@@ -1,6 +1,7 @@
 package com.kukuvm.remote.agent
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
@@ -70,6 +71,7 @@ class KukuAccessibilityService : AccessibilityService() {
     private var safetyNoticeView: View? = null
     private var safetyNoticeTitleView: TextView? = null
     private var safetyNoticeBodyView: TextView? = null
+    private var safetyNoticeShowingDontRemind: Boolean = false
     private val approvalExpiryRunnable = Runnable { refreshOverlaysOnMain() }
 
     private fun pushNativeA11yStatus(a11yGrantedNow: Boolean) {
@@ -1025,12 +1027,20 @@ class KukuAccessibilityService : AccessibilityService() {
 
     private fun showOrUpdateSafetyNoticeOverlayImmediate() {
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
+        val canDontRemind = safetyNoticeAllowDontRemind && safetyNoticePeerKey.isNotBlank()
+        if (canDontRemind && isPeerSuppressed(this, safetyNoticePeerKey)) {
+            hideSafetyNoticeOverlayImmediate()
+            return
+        }
         val titleText = safetyNoticeTitle.ifBlank { "远程控制安全提醒" }
         val bodyText = safetyNoticeBody
         if (safetyNoticeView != null) {
-            safetyNoticeTitleView?.text = titleText
-            safetyNoticeBodyView?.text = bodyText
-            return
+            if (safetyNoticeShowingDontRemind == canDontRemind) {
+                safetyNoticeTitleView?.text = titleText
+                safetyNoticeBodyView?.text = bodyText
+                return
+            }
+            hideSafetyNoticeOverlayImmediate()
         }
 
         val isHigh = safetyNoticeLevel.equals("high", ignoreCase = true) ||
@@ -1082,6 +1092,10 @@ class KukuAccessibilityService : AccessibilityService() {
             background = ackBg
             setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
             setOnClickListener {
+                safetyNoticeAckedRankDuringSession = maxOf(
+                    safetyNoticeAckedRankDuringSession,
+                    safetyNoticeSeverityRank(safetyNoticeLevel),
+                )
                 clearSessionSafetyNotice()
             }
         }
@@ -1113,6 +1127,38 @@ class KukuAccessibilityService : AccessibilityService() {
         btnRow.addView(stopBtn)
         root.addView(btnRow)
 
+        if (canDontRemind) {
+            val peerToSuppress = safetyNoticePeerKey
+            val dontRemindRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(8f), 0, 0)
+            }
+            val dontRemindBg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(999f).toFloat()
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#64748B"))
+            }
+            val dontRemindBtn = TextView(this).apply {
+                text = "此常用设备不再提醒"
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                background = dontRemindBg
+                setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+                setOnClickListener {
+                    suppressPeerForever(this@KukuAccessibilityService, peerToSuppress)
+                    safetyNoticeAckedRankDuringSession = maxOf(
+                        safetyNoticeAckedRankDuringSession,
+                        safetyNoticeSeverityRank(safetyNoticeLevel),
+                    )
+                    clearSessionSafetyNotice()
+                }
+            }
+            dontRemindRow.addView(dontRemindBtn)
+            root.addView(dontRemindRow)
+        }
+
         val (dispW, _) = realDisplaySize()
         val params = WindowManager.LayoutParams(
             (dispW * 0.90f).toInt().coerceAtMost(dp(420f)),
@@ -1131,6 +1177,7 @@ class KukuAccessibilityService : AccessibilityService() {
             safetyNoticeView = root
             safetyNoticeTitleView = titleTv
             safetyNoticeBodyView = bodyTv
+            safetyNoticeShowingDontRemind = canDontRemind
         }
     }
 
@@ -1139,6 +1186,7 @@ class KukuAccessibilityService : AccessibilityService() {
         safetyNoticeView = null
         safetyNoticeTitleView = null
         safetyNoticeBodyView = null
+        safetyNoticeShowingDontRemind = false
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
         runCatching { wm.removeViewImmediate(view) }
     }
@@ -1183,6 +1231,61 @@ class KukuAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var safetyNoticeRequireAck: Boolean = false
+
+        @Volatile
+        private var safetyNoticeAllowDontRemind: Boolean = false
+
+        @Volatile
+        private var safetyNoticePeerKey: String = ""
+
+        @Volatile
+        private var safetyNoticeAckedRankDuringSession: Int = 0
+
+        private const val SAFETY_NOTICE_PREFS = "kuku_safety_notice_prefs"
+        private const val KEY_SUPPRESSED_PEERS = "suppressed_peer_keys"
+        private const val MAX_SUPPRESSED_PEERS = 64
+
+        private fun isPeerSuppressed(context: Context?, peerKey: String): Boolean {
+            val cleanKey = peerKey.trim()
+            if (context == null || cleanKey.isEmpty()) return false
+            return runCatching {
+                val prefs = context.getSharedPreferences(SAFETY_NOTICE_PREFS, Context.MODE_PRIVATE)
+                val set = prefs.getStringSet(KEY_SUPPRESSED_PEERS, null)
+                set?.contains(cleanKey) == true
+            }.getOrDefault(false)
+        }
+
+        private fun suppressPeerForever(context: Context?, peerKey: String) {
+            val cleanKey = peerKey.trim()
+            if (context == null || cleanKey.isEmpty()) return
+            runCatching {
+                val prefs = context.getSharedPreferences(SAFETY_NOTICE_PREFS, Context.MODE_PRIVATE)
+                val updated = LinkedHashSet<String>()
+                prefs.getStringSet(KEY_SUPPRESSED_PEERS, null)?.let { existing ->
+                    for (entry in existing) {
+                        if (updated.size >= MAX_SUPPRESSED_PEERS - 1) break
+                        if (entry.isNotBlank() && entry != cleanKey) {
+                            updated.add(entry)
+                        }
+                    }
+                }
+                updated.add(cleanKey)
+                prefs.edit().putStringSet(KEY_SUPPRESSED_PEERS, updated).apply()
+            }
+        }
+
+        private fun safetyNoticeSeverityRank(level: String): Int {
+            val norm = level.trim()
+            return if (
+                norm.equals("critical", ignoreCase = true) ||
+                norm.equals("high", ignoreCase = true) ||
+                norm.equals("block", ignoreCase = true)
+            ) {
+                2
+            } else {
+                1
+            }
+        }
 
         private val serviceConnected = AtomicBoolean(false)
         private val activeRemoteSessions = AtomicInteger(0)
@@ -1252,10 +1355,13 @@ class KukuAccessibilityService : AccessibilityService() {
                 blackoutEnabled.set(false)
                 userCollapsedDuringSession.set(false)
                 userExpandedDuringSession.set(false)
+                safetyNoticeAckedRankDuringSession = 0
                 safetyNoticeLevel = ""
                 safetyNoticeTitle = ""
                 safetyNoticeBody = ""
                 safetyNoticeRequireAck = false
+                safetyNoticeAllowDontRemind = false
+                safetyNoticePeerKey = ""
                 SensitiveAppPrivacyShield.reset()
                 instance?.synthesizer?.releaseAllPointers()
             }
@@ -1267,11 +1373,30 @@ class KukuAccessibilityService : AccessibilityService() {
             title: String,
             body: String,
             requireAck: Boolean,
+            allowDontRemind: Boolean = false,
+            peerKey: String = "",
         ) {
+            val cleanPeerKey = peerKey.trim()
+            if (allowDontRemind &&
+                cleanPeerKey.isNotEmpty() &&
+                isPeerSuppressed(instance?.applicationContext, cleanPeerKey)
+            ) {
+                return
+            }
+            val incomingRank = safetyNoticeSeverityRank(level)
+            val ackedRank = safetyNoticeAckedRankDuringSession
+            if (activeRemoteSessions.get() > 0 &&
+                ackedRank >= incomingRank &&
+                (!requireAck || ackedRank >= 2)
+            ) {
+                return
+            }
             safetyNoticeLevel = level.trim()
             safetyNoticeTitle = title.trim()
             safetyNoticeBody = body.trim()
             safetyNoticeRequireAck = requireAck
+            safetyNoticeAllowDontRemind = allowDontRemind
+            safetyNoticePeerKey = cleanPeerKey
             instance?.refreshOverlaysOnMain()
         }
 
@@ -1280,6 +1405,8 @@ class KukuAccessibilityService : AccessibilityService() {
             safetyNoticeTitle = ""
             safetyNoticeBody = ""
             safetyNoticeRequireAck = false
+            safetyNoticeAllowDontRemind = false
+            safetyNoticePeerKey = ""
             instance?.refreshOverlaysOnMain()
         }
 

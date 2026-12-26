@@ -2136,6 +2136,8 @@ static NEXT_CLIENT_STREAM_REG_ID: AtomicU64 = AtomicU64::new(1);
 pub struct HostUdpMux {
     socket: Arc<UdpSocket>,
     socket_v6: Option<Arc<UdpSocket>>,
+    relay_socket_override: std::sync::RwLock<Option<Arc<UdpSocket>>>,
+    relay_bind_ack_seen: std::sync::atomic::AtomicBool,
     actual_udp_sndbuf: usize,
     is_wildcard_listener: bool,
     pinned_v4_if: Arc<Mutex<u32>>,
@@ -2875,6 +2877,17 @@ fn is_valid_pinhole_burst_target(target: SocketAddr) -> bool {
 }
 
 impl HostUdpMux {
+    #[inline]
+    fn active_socket(&self) -> Arc<UdpSocket> {
+        if self.relay_bind_target.is_some()
+            && let Ok(g) = self.relay_socket_override.read()
+            && let Some(ref fb) = *g
+        {
+            return Arc::clone(fb);
+        }
+        Arc::clone(&self.socket)
+    }
+
     /// Returns `true` when this mux can send and receive IPv6 UDP datagrams.
     pub fn has_ipv6_socket(&self) -> bool {
         self.socket_v6.is_some() || self.socket.local_addr().is_ok_and(|a| a.is_ipv6())
@@ -2930,7 +2943,11 @@ impl HostUdpMux {
             }
         } else if addr.is_ipv6() {
             self.prepare_outbound_route_with_pref(addr, None);
-            let sock = self.socket_v6.as_ref().unwrap_or(&self.socket);
+            let sock = self
+                .socket_v6
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.active_socket());
             match sock.try_send_to(dgram, addr) {
                 Ok(n) => Ok(n),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2939,8 +2956,9 @@ impl HostUdpMux {
                 Err(e) => Err(e),
             }
         } else {
+            let sock = self.active_socket();
             send_wildcard_v4_datagram(
-                &self.socket,
+                &sock,
                 self.is_wildcard_listener,
                 &self.pinned_v4_if,
                 addr,
@@ -3008,6 +3026,8 @@ impl HostUdpMux {
         let mux = Arc::new(Self {
             socket: sock,
             socket_v6,
+            relay_socket_override: std::sync::RwLock::new(None),
+            relay_bind_ack_seen: std::sync::atomic::AtomicBool::new(false),
             actual_udp_sndbuf,
             is_wildcard_listener,
             pinned_v4_if,
@@ -3887,8 +3907,9 @@ impl HostUdpMux {
             }
         };
         let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        let tun_active = crate::discovery::is_any_tun_adapter_active();
+        let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
+        let mut used_physical_pin = false;
         let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
                 if allow_if_pin && crate::discovery::should_bypass_tun_for_v4(v4) {
@@ -3913,7 +3934,10 @@ impl HostUdpMux {
                 Some(std::net::UdpSocket::from(s2))
             });
             match built_phys {
-                Some(s) => s,
+                Some(s) => {
+                    used_physical_pin = true;
+                    s
+                }
                 None => std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?,
             }
         } else {
@@ -3940,7 +3964,10 @@ impl HostUdpMux {
                 _ => None,
             };
             match built_phys_v6 {
-                Some(s) => s,
+                Some(s) => {
+                    used_physical_pin = true;
+                    s
+                }
                 None => {
                     let bind_v6: SocketAddr = ([0u16; 8], 0).into();
                     std::net::UdpSocket::bind(bind_v6).ok()?
@@ -3958,6 +3985,8 @@ impl HostUdpMux {
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             socket_v6: None,
+            relay_socket_override: std::sync::RwLock::new(None),
+            relay_bind_ack_seen: std::sync::atomic::AtomicBool::new(false),
             actual_udp_sndbuf,
             is_wildcard_listener: false,
             pinned_v4_if: Arc::new(Mutex::new(0)),
@@ -3979,8 +4008,16 @@ impl HostUdpMux {
             cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
         });
+        let (pin_rx_stop_tx, pin_rx_stop_rx) = if used_physical_pin && tun_active {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         // Pre-bind `host_addr` on `kuku-relay` immediately (before `Hello` even arrives!) so the
         // controller's very first t=0ms `UDP_PKT_PROBE` is routed with zero race drop!
+        // When physical egress pinning under an active TUN fails to receive `UDP_PKT_RELAY_BIND_ACK`
+        // within 450ms, cleanly fall back to an unpinned OS/TUN default-route UDP socket.
         let prebind_sock = Arc::clone(&mux.socket);
         let weak_mux = Arc::downgrade(&mux);
         tokio::spawn(async move {
@@ -3989,7 +4026,53 @@ impl HostUdpMux {
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                if weak_mux.upgrade().is_none() {
+                let Some(live_mux) = weak_mux.upgrade() else {
+                    return;
+                };
+                if delay_ms >= 450
+                    && should_fallback_host_relay_udp_to_os_route(
+                        used_physical_pin,
+                        tun_active,
+                        live_mux.relay_bind_ack_seen.load(Ordering::Acquire),
+                    )
+                    && let Some(fb_sock) = bind_unpinned_relay_udp_socket(relay_addr)
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "net.udp",
+                        &format!(
+                            "host relay UDP physical-pinned bind received no BIND_ACK after 450ms for {relay_addr} (tun={tun_active}); falling back to unpinned OS/TUN route"
+                        ),
+                    );
+                    live_mux.activate_relay_os_fallback_socket(
+                        Arc::clone(&fb_sock),
+                        pin_rx_stop_tx.as_ref(),
+                    );
+                    for fb_delay_ms in [0u64, 75, 200] {
+                        if fb_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(fb_delay_ms)).await;
+                        }
+                        let Some(cur_mux) = weak_mux.upgrade() else {
+                            return;
+                        };
+                        let pkt = build_relay_bind_datagram(true, prebind_sid, seq, &host_mac);
+                        seq = seq.wrapping_add(1);
+                        let _ = fb_sock.send_to(&pkt, relay_addr).await;
+                        let session_sids: Vec<u64> = cur_mux
+                            .sessions
+                            .lock()
+                            .ok()
+                            .map(|m| m.keys().copied().collect())
+                            .unwrap_or_default();
+                        for sess_sid in session_sids {
+                            let spkt = build_relay_bind_datagram(true, sess_sid, seq, &host_mac);
+                            seq = seq.wrapping_add(1);
+                            let _ = fb_sock.send_to(&spkt, relay_addr).await;
+                        }
+                        if cur_mux.relay_bind_ack_seen.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
                     return;
                 }
                 let pkt = build_relay_bind_datagram(true, prebind_sid, seq, &host_mac);
@@ -3997,8 +4080,22 @@ impl HostUdpMux {
                 let _ = prebind_sock.send_to(&pkt, relay_addr).await;
             }
         });
-        Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
+        Self::spawn_rx_loop_on_socket_inner(&mux, Arc::clone(&mux.socket), pin_rx_stop_rx);
         Some(mux)
+    }
+
+    fn activate_relay_os_fallback_socket(
+        self: &Arc<Self>,
+        fb_sock: Arc<UdpSocket>,
+        pin_rx_stop_tx: Option<&tokio::sync::watch::Sender<bool>>,
+    ) {
+        if let Ok(mut g) = self.relay_socket_override.write() {
+            *g = Some(Arc::clone(&fb_sock));
+        }
+        if let Some(tx) = pin_rx_stop_tx {
+            let _ = tx.send(true);
+        }
+        Self::spawn_rx_loop_on_socket(self, fb_sock);
     }
 
     pub fn socket_for_peer(&self, peer: SocketAddr) -> Arc<UdpSocket> {
@@ -4007,7 +4104,7 @@ impl HostUdpMux {
         {
             return Arc::clone(v6);
         }
-        Arc::clone(&self.socket)
+        self.active_socket()
     }
 
     pub fn register_outbound_punch_waiter(
@@ -4095,8 +4192,9 @@ impl HostUdpMux {
 
     pub async fn send_raw_to(&self, dst: SocketAddr, pkt: &[u8]) -> std::io::Result<usize> {
         if dst.is_ipv4() {
+            let sock = self.active_socket();
             send_wildcard_v4_datagram(
-                &self.socket,
+                &sock,
                 self.is_wildcard_listener,
                 &self.pinned_v4_if,
                 dst,
@@ -4112,11 +4210,35 @@ impl HostUdpMux {
     }
 
     fn spawn_rx_loop_on_socket(mux: &Arc<Self>, rx_sock: Arc<UdpSocket>) {
+        Self::spawn_rx_loop_on_socket_inner(mux, rx_sock, None);
+    }
+
+    fn spawn_rx_loop_on_socket_inner(
+        mux: &Arc<Self>,
+        rx_sock: Arc<UdpSocket>,
+        mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) {
         let mux_rx = Arc::clone(mux);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let (mut n, mut peer) = match rx_sock.recv_from(&mut buf).await {
+                let recv_res = if let Some(ref mut rx) = stop_rx {
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if *rx.borrow_and_update() {
+                                return;
+                            }
+                            if changed.is_err() {
+                                stop_rx = None;
+                            }
+                            continue;
+                        }
+                        r = rx_sock.recv_from(&mut buf) => r,
+                    }
+                } else {
+                    rx_sock.recv_from(&mut buf).await
+                };
+                let (mut n, mut peer) = match recv_res {
                     Ok(pair) => pair,
                     Err(e)
                         if e.kind() == std::io::ErrorKind::ConnectionReset
@@ -4253,6 +4375,7 @@ impl HostUdpMux {
                         && pkt[0..2] == KRP_UDP_MAGIC
                         && pkt[2] == UDP_PKT_RELAY_BIND_ACK
                     {
+                        mux_rx.relay_bind_ack_seen.store(true, Ordering::Release);
                         continue;
                     }
                     mux_rx
@@ -4289,6 +4412,9 @@ impl HostUdpMux {
         };
         if let Some(ref m) = self.relay_meter {
             m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if self.relay_bind_target.is_some() {
+            self.relay_bind_ack_seen.store(true, Ordering::Release);
         }
         let had_recent_confirmed_flow = slot.has_recent_confirmed_rx(Duration::from_millis(5000));
         let had_recent_video_tx = slot.has_recent_video_tx(Duration::from_millis(5000));
@@ -4442,7 +4568,7 @@ impl HostUdpMux {
             map.insert(sid, Arc::clone(&slot));
         }
         if let Some((relay_addr, host_mac)) = self.relay_bind_target {
-            let sock = Arc::clone(&self.socket);
+            let weak_mux: Weak<HostUdpMux> = Arc::downgrade(self);
             let weak_slot: Weak<HostUdpSessionSlot> = Arc::downgrade(&slot);
             tokio::spawn(async move {
                 let mut seq = 1u64;
@@ -4450,9 +4576,12 @@ impl HostUdpMux {
                     if fast_delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(fast_delay_ms)).await;
                     }
-                    if weak_slot.upgrade().is_none() {
+                    let (Some(_live_slot), Some(live_mux)) =
+                        (weak_slot.upgrade(), weak_mux.upgrade())
+                    else {
                         return;
-                    }
+                    };
+                    let sock = live_mux.active_socket();
                     let pkt = build_relay_bind_datagram(true, sid, seq, &host_mac);
                     seq = seq.wrapping_add(1);
                     let _ = sock.send_to(&pkt, relay_addr).await;
@@ -4469,9 +4598,12 @@ impl HostUdpMux {
                         Duration::from_millis(650)
                     })
                     .await;
-                    if weak_slot.upgrade().is_none() {
+                    let (Some(_live_slot), Some(live_mux)) =
+                        (weak_slot.upgrade(), weak_mux.upgrade())
+                    else {
                         break;
-                    }
+                    };
+                    let sock = live_mux.active_socket();
                     let pkt = build_relay_bind_datagram(true, sid, seq, &host_mac);
                     seq = seq.wrapping_add(1);
                     let _ = sock.send_to(&pkt, relay_addr).await;
@@ -4486,6 +4618,27 @@ impl HostUdpMux {
             rx,
         ))
     }
+}
+
+#[inline]
+fn should_fallback_host_relay_udp_to_os_route(
+    used_physical_pin: bool,
+    tun_active: bool,
+    bind_ack_seen: bool,
+) -> bool {
+    used_physical_pin && tun_active && !bind_ack_seen
+}
+
+fn bind_unpinned_relay_udp_socket(relay_addr: SocketAddr) -> Option<Arc<UdpSocket>> {
+    let bind_sa: SocketAddr = if relay_addr.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    };
+    let std_sock = std::net::UdpSocket::bind(bind_sa).ok()?;
+    tune_udp_socket_buffers(&std_sock);
+    std_sock.set_nonblocking(true).ok()?;
+    UdpSocket::from_std(std_sock).ok().map(Arc::new)
 }
 
 #[cfg(test)]
@@ -6345,5 +6498,50 @@ mod tests {
             .expect("decrypt audio datagram");
         assert_eq!(kind, UDP_PKT_AUDIO_FRAME);
         assert_eq!(plain, b"opus-test-frame");
+    }
+
+    #[tokio::test]
+    async fn host_relay_udp_os_fallback_predicate_and_socket_swap_receives_bind_ack() {
+        assert!(should_fallback_host_relay_udp_to_os_route(true, true, false));
+        assert!(!should_fallback_host_relay_udp_to_os_route(true, true, true));
+        assert!(!should_fallback_host_relay_udp_to_os_route(false, true, false));
+        assert!(!should_fallback_host_relay_udp_to_os_route(true, false, false));
+
+        // Spin up a local loopback mock relay UDP endpoint.
+        let mock_relay = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock relay udp");
+        let relay_addr = mock_relay.local_addr().unwrap();
+        let ws_url = format!("ws://{relay_addr}/v1/relay/test-sid?token=secret-tok");
+        let mux = HostUdpMux::connect_relay_outbound_with_caps(&ws_url, None)
+            .expect("connect_relay_outbound_with_caps");
+
+        let orig_port = mux.active_socket().local_addr().unwrap().port();
+        let fb_sock =
+            bind_unpinned_relay_udp_socket(relay_addr).expect("bind unpinned fallback socket");
+        let fb_port = fb_sock.local_addr().unwrap().port();
+        assert_ne!(orig_port, fb_port);
+
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+        mux.activate_relay_os_fallback_socket(Arc::clone(&fb_sock), Some(&stop_tx));
+        assert_eq!(mux.active_socket().local_addr().unwrap().port(), fb_port);
+        assert!(*stop_tx.borrow(), "fallback must signal old pinned rx loop to stop");
+
+        // Send a BIND_ACK from the mock relay to the fallback socket and verify mux records it.
+        mux.relay_bind_ack_seen.store(false, Ordering::Release);
+        let mut ack = [0u8; 20];
+        ack[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+        ack[2] = UDP_PKT_RELAY_BIND_ACK;
+        mock_relay
+            .send_to(&ack, SocketAddr::from(([127, 0, 0, 1], fb_port)))
+            .await
+            .expect("send mock BIND_ACK");
+        tokio::time::timeout(Duration::from_millis(400), async {
+            while !mux.relay_bind_ack_seen.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mux must observe UDP_PKT_RELAY_BIND_ACK on fallback OS/TUN socket");
     }
 }

@@ -55,12 +55,27 @@ export const PLUGIN_ICON_WHITELIST: ReadonlySet<string> = new Set([
  * Strips HTML angle brackets and control/newline chars from plugin-supplied UI labels,
  * then enforces a strict Unicode character ceiling so long translations cannot break layout.
  */
+function stripControlChars(input: string, replacement: string, keepWhitespace: boolean): string {
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    const isControl = code <= 0x1f || code === 0x7f;
+    if (isControl && !(keepWhitespace && (code === 0x09 || code === 0x0a || code === 0x0d))) {
+      out += replacement;
+    } else {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
 export function sanitizeSlotPlainText(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  const cleaned = raw
-    .replace(/<[^>]*>/g, "")
-    .replace(/[<>]/g, "")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+  const cleaned = stripControlChars(
+    raw.replace(/<[^>]*>/g, "").replace(/[<>]/g, ""),
+    " ",
+    false
+  )
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "";
@@ -91,10 +106,11 @@ export function sanitizeLocalizedTextMap(
  */
 export function sanitizeMultilinePlainText(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  const cleaned = raw
-    .replace(/<[^>]*>/g, "")
-    .replace(/[<>]/g, "")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+  const cleaned = stripControlChars(
+    raw.replace(/<[^>]*>/g, "").replace(/[<>]/g, ""),
+    "",
+    true
+  )
     .replace(/\r\n/g, "\n")
     .trim();
   if (!cleaned) return "";

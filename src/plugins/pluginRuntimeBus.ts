@@ -1871,7 +1871,7 @@ export function emitSpeechResult(payload: {
 
 export function revokePluginRuntimeResources(pluginId: string): void {
   let changed = false;
-  for (const key of [...themes.keys()]) {
+  for (const key of Array.from(themes.keys())) {
     if (key.startsWith(`${pluginId}:`)) {
       themes.delete(key);
     }
@@ -1897,7 +1897,7 @@ export function revokePluginRuntimeResources(pluginId: string): void {
     removeLocalStorageKey(INPUT_POLICY_KEY);
     changed = true;
   }
-  for (const [hid, owner] of [...hostInputPolicyOwners.entries()]) {
+  for (const [hid, owner] of Array.from(hostInputPolicyOwners.entries())) {
     if (owner === pluginId) {
       hostInputPolicyOwners.delete(hid);
       hostInputPolicies.delete(hid);
@@ -1933,7 +1933,7 @@ export function revokePluginRuntimeResources(pluginId: string): void {
     activeCursor = null;
     changed = true;
   }
-  for (const key of [...gestures.keys()]) {
+  for (const key of Array.from(gestures.keys())) {
     if (key.startsWith(`${pluginId}:`)) {
       gestures.delete(key);
       changed = true;
@@ -1957,7 +1957,7 @@ export function revokePluginRuntimeResources(pluginId: string): void {
     activeWorkspace = null;
     changed = true;
   }
-  for (const [sid, st] of [...streams.entries()]) {
+  for (const [sid, st] of Array.from(streams.entries())) {
     if (st.pluginId === pluginId) {
       streams.delete(sid);
     }

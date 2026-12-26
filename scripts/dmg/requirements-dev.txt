@@ -1,0 +1,2 @@
+# Dev/test dependencies for scripts/dmg/test_finder.py (DMG .DS_Store layout verification)
+ds_store>=1.3.1

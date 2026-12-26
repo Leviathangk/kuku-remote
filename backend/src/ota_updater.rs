@@ -4961,6 +4961,16 @@ fn apply_linux_core_patch_in_place(
     Ok(())
 }
 
+/// Resolves the active update channel (`"stable"` or `"dev"`) for OTA checks on this device.
+/// Store / non-split-OTA builds stay locked to `"stable"` per `docs/38` & `docs/39`.
+#[cfg(any(feature = "cloud", test))]
+pub(crate) fn resolve_host_update_channel(data_dir: &Path) -> String {
+    if !split_ota_enabled() {
+        return "stable".to_owned();
+    }
+    crate::sanitize_update_channel(&crate::load_ui_preferences(data_dir).update_channel)
+}
+
 /// Quietly checks for a compatible minor `UI OTA` bundle shortly after launch and pre-stages it
 /// on disk so subsequent opens (or an idle user reload) apply in `<100ms` without blocking startup.
 pub fn spawn_background_ui_ota_prefetch(
@@ -4990,14 +5000,16 @@ pub fn spawn_background_ui_ota_prefetch(
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let native_ver = kuku_proto::native_build_version();
             let effective_ver = kuku_proto::app_display_version();
+            let update_channel = resolve_host_update_channel(&data_dir);
             let Ok(info) = kuku_remote::CloudClient::new(&cloud_base_url)
-                .check_smart_app_update(
+                .check_smart_app_update_with_channel(
                     "kuku-remote",
                     platform_slot,
                     &native_ver,
                     &effective_ver,
                     kuku_proto::KUKU_REMOTE_IPC_ABI,
                     split_ota_enabled(),
+                    &update_channel,
                 )
                 .await
             else {
@@ -5145,17 +5157,37 @@ pub async fn remote_check_host_self_update(
         let slot = crate::ops::current_update_platform_slot();
         let native_ver = kuku_proto::native_build_version();
         let effective_ver = kuku_proto::app_display_version();
-        let view = kuku_remote::CloudClient::new(&official_base)
-            .check_smart_app_update(
+        let update_channel = resolve_host_update_channel(data_dir);
+        let mut view = kuku_remote::CloudClient::new(&official_base)
+            .check_smart_app_update_with_channel(
                 "kuku-remote",
                 slot,
                 &native_ver,
                 &effective_ver,
                 kuku_proto::KUKU_REMOTE_IPC_ABI,
                 split_ota_enabled(),
+                &update_channel,
             )
             .await
             .map_err(|e| ("ota_check_failed".to_owned(), e))?;
+        crate::ops::downgrade_ui_hot_view_fallback(
+            data_dir,
+            &official_base,
+            slot,
+            &native_ver,
+            &update_channel,
+            &mut view,
+            false,
+        )
+        .await;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "ota.remote_host_check",
+            &format!(
+                "channel={update_channel} slot={slot} current={effective_ver} latest={} has_update={} mode={}",
+                view.latest_version, view.has_update, view.update_mode
+            ),
+        );
         if !view.has_update {
             return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
                 current_version: effective_ver,
@@ -5647,17 +5679,29 @@ pub async fn remote_trigger_host_self_update(
                 None => ui,
             };
 
-        let info = kuku_remote::CloudClient::new(&official_base)
-            .check_smart_app_update(
+        let update_channel = resolve_host_update_channel(&data_dir);
+        let mut info = kuku_remote::CloudClient::new(&official_base)
+            .check_smart_app_update_with_channel(
                 "kuku-remote",
                 slot,
                 &native_ver,
                 &effective_ver,
                 kuku_proto::KUKU_REMOTE_IPC_ABI,
                 split_ota_enabled(),
+                &update_channel,
             )
             .await
             .map_err(|e| ("ota_check_failed".to_owned(), e))?;
+        crate::ops::downgrade_ui_hot_view_fallback(
+            &data_dir,
+            &official_base,
+            slot,
+            &native_ver,
+            &update_channel,
+            &mut info,
+            false,
+        )
+        .await;
 
         if !info.has_update {
             return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
@@ -5759,7 +5803,12 @@ pub async fn remote_trigger_host_self_update(
                     }
                     info
                 } else if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
-                    .check_latest_release("kuku-remote", slot, &native_ver)
+                    .check_latest_release_with_channel(
+                        "kuku-remote",
+                        slot,
+                        &native_ver,
+                        &update_channel,
+                    )
                     .await
                     && full_fallback.has_update
                     && !full_fallback.download_url.trim().is_empty()
@@ -5820,7 +5869,12 @@ pub async fn remote_trigger_host_self_update(
                             return Err(("ota_security_rejected".to_owned(), core_err));
                         }
                         if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
-                            .check_latest_release("kuku-remote", slot, &native_ver)
+                            .check_latest_release_with_channel(
+                                "kuku-remote",
+                                slot,
+                                &native_ver,
+                                &update_channel,
+                            )
                             .await
                             && full_fallback.has_update
                             && !full_fallback.download_url.trim().is_empty()
@@ -7299,5 +7353,148 @@ mod tests {
         let (det, is_det) = deterministic_ota_part_path(Path::new("/tmp/app.exe"), sha);
         assert!(is_det);
         assert!(det.to_string_lossy().ends_with("app.part.0123456789abcdef"));
+    }
+
+    #[test]
+    fn resolve_host_update_channel_reads_ui_preferences_and_sanitizes() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ota-channel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(resolve_host_update_channel(&dir), "stable");
+
+        let expected_dev = if split_ota_enabled() { "dev" } else { "stable" };
+
+        std::fs::write(
+            dir.join("ui_preferences.json"),
+            r#"{"update_channel":"dev"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_host_update_channel(&dir), expected_dev);
+
+        std::fs::write(
+            dir.join("ui_preferences.json"),
+            r#"{"update_channel":"CANARY"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_host_update_channel(&dir), expected_dev);
+
+        std::fs::write(
+            dir.join("ui_preferences.json"),
+            r#"{"update_channel":"unexpected-branch"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_host_update_channel(&dir), "stable");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "role-agent", feature = "cloud"))]
+    #[tokio::test]
+    async fn remote_check_host_self_update_respects_persisted_dev_channel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if !split_ota_enabled() || is_community_build() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-remote-ota-dev-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ui_preferences.json"),
+            r#"{"update_channel":"dev"}"#,
+        )
+        .unwrap();
+
+        let recorded_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rec_srv = std::sync::Arc::clone(&recorded_paths);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let rec = std::sync::Arc::clone(&rec_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    if path.starts_with("/v1/releases/")
+                        && let Ok(mut g) = rec.lock()
+                    {
+                        g.push(path.clone());
+                    }
+                    let (status, body) = if path.starts_with("/v1/releases/latest") {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"version":"9.9.9.999","fileName":"kuku.dmg","fileSizeBytes":4096,"sha256":"","downloadUrl":"http://127.0.0.1:{port}/kuku.dmg","mirrors":[]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/v1/releases/ota-manifest") {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
+                    } else {
+                        ("200 OK", r#"{"items":[]}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let msg = remote_check_host_self_update(&dir, &format!("http://127.0.0.1:{port}"))
+            .await
+            .expect("remote_check_host_self_update should succeed");
+        match msg {
+            kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                latest_version,
+                stage,
+                ..
+            } => {
+                assert_eq!(latest_version.as_deref(), Some("9.9.9.999"));
+                assert_eq!(stage, "available");
+            }
+            other => panic!("unexpected RPC message: {other:?}"),
+        }
+
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2, "expected manifest + latest fallback, got: {paths:?}");
+        assert!(
+            paths[0].starts_with("/v1/releases/ota-manifest?") && paths[0].contains("channel=dev"),
+            "ota-manifest request did not send channel=dev: {}",
+            paths[0]
+        );
+        assert!(
+            paths[1].starts_with("/v1/releases/latest?") && paths[1].contains("channel=dev"),
+            "latest fallback request did not send channel=dev: {}",
+            paths[1]
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

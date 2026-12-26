@@ -669,6 +669,7 @@ pub struct LocalAgentHostBackend {
     #[cfg(test)]
     test_disconnect_lock_count: AtomicU64,
     controller_connect_gen: AtomicU64,
+    safety_notice_session_max_rank: AtomicU8,
     last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
@@ -1134,6 +1135,7 @@ impl LocalAgentHostBackend {
             #[cfg(test)]
             test_disconnect_lock_count: AtomicU64::new(0),
             controller_connect_gen: AtomicU64::new(0),
+            safety_notice_session_max_rank: AtomicU8::new(0),
             last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
             // Local host mode is OFF by default until the user completes required OS permissions
@@ -2624,6 +2626,8 @@ impl LocalAgentHostBackend {
             }
         }
         if became_empty {
+            self.safety_notice_session_max_rank
+                .store(0, Ordering::Release);
             kuku_remote::rotate_host_reconnect_secret_epoch();
         }
         let now_ms = now_epoch_ms();
@@ -2790,6 +2794,31 @@ impl LocalAgentHostBackend {
             .read()
             .map(|g| g.len())
             .unwrap_or(0)
+    }
+
+    fn check_and_record_session_safety_notice(
+        &self,
+        notice: &kuku_remote::server::SessionSafetyNotice,
+    ) -> bool {
+        let active_count = self.active_controller_count();
+        let incoming_rank = safety_notice_severity_rank(&notice.level);
+        let prev_rank = self.safety_notice_session_max_rank.load(Ordering::Acquire);
+        if !should_dispatch_session_safety_notice(
+            active_count,
+            prev_rank,
+            incoming_rank,
+            notice.require_ack,
+        ) {
+            return false;
+        }
+        if active_count == 0 {
+            self.safety_notice_session_max_rank
+                .store(incoming_rank, Ordering::Release);
+        } else {
+            self.safety_notice_session_max_rank
+                .fetch_max(incoming_rank, Ordering::AcqRel);
+        }
+        true
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -3749,6 +3778,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
@@ -3815,6 +3846,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
@@ -3878,6 +3911,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut pending) = self.pending_approvals.lock() {
             pending.clear();
         }
@@ -5003,6 +5038,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn on_session_safety_notice(&self, notice: kuku_remote::server::SessionSafetyNotice) {
+        if !self.check_and_record_session_safety_notice(&notice) {
+            tracing::debug!(
+                code = %notice.code,
+                level = %notice.level,
+                require_ack = notice.require_ack,
+                "suppressing duplicate in-session safety notice"
+            );
+            return;
+        }
         tracing::warn!(
             code = %notice.code,
             level = %notice.level,
@@ -5017,6 +5061,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 &notice.title,
                 &notice.body,
                 notice.require_ack,
+                notice.allow_dont_remind,
+                &notice.peer_key,
             );
         }
     }
@@ -6253,6 +6299,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     peer_desc,
                     allow_overlay,
                 ));
+        let initial_activity_kind = {
+            let screen_capture_granted = if self.is_desktop_host() {
+                desktop_host::permission_status().screen_capture_granted
+            } else {
+                true
+            };
+            initial_controller_activity_kind(self.is_desktop_host(), screen_capture_granted)
+        };
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
             client_device_id: None,
@@ -6266,7 +6320,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             is_relay,
             is_lan,
             connected_at_ms: now,
-            last_activity_kind: "stream_view".into(),
+            last_activity_kind: initial_activity_kind.into(),
             last_activity_detail: None,
             last_activity_at_ms: now,
         };
@@ -6385,6 +6439,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             pend.remove(session_id);
         }
         if became_empty && self.is_still_empty_for_gen(gen_snapshot) {
+            self.safety_notice_session_max_rank
+                .store(0, Ordering::Release);
             self.blackout_enabled.store(false, Ordering::SeqCst);
             self.mic_uplink.host_mute(Some("all_controllers_disconnected"));
             self.clear_queued_audio();
@@ -9418,11 +9474,32 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
         had_active
     }
+}
+
+pub(crate) fn safety_notice_severity_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "critical" | "high" | "block" => 2,
+        _ => 1,
+    }
+}
+
+fn should_dispatch_session_safety_notice(
+    active_session_count: usize,
+    prev_rank: u8,
+    incoming_rank: u8,
+    require_ack: bool,
+) -> bool {
+    if active_session_count == 0 {
+        return true;
+    }
+    !(incoming_rank <= prev_rank && (!require_ack || prev_rank >= 2))
 }
 
 pub fn register_desktop_host_backend(backend: &Arc<LocalAgentHostBackend>) {
@@ -9625,20 +9702,25 @@ mod android_jni_bridge {
         title: &str,
         body: &str,
         require_ack: bool,
+        allow_dont_remind: bool,
+        peer_key: &str,
     ) -> bool {
         with_bridge_env(|env, cls| {
             let j_level = env.new_string(level)?;
             let j_title = env.new_string(title)?;
             let j_body = env.new_string(body)?;
+            let j_peer_key = env.new_string(peer_key)?;
             env.call_static_method(
                 cls,
                 "showSessionSafetyNoticeFromNative",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;)V",
                 &[
                     JValue::Object(&j_level),
                     JValue::Object(&j_title),
                     JValue::Object(&j_body),
                     JValue::Bool(if require_ack { 1 } else { 0 }),
+                    JValue::Bool(if allow_dont_remind { 1 } else { 0 }),
+                    JValue::Object(&j_peer_key),
                 ],
             )?;
             Ok(())
@@ -11746,6 +11828,17 @@ fn resolve_host_file_path_with_env(
     }
     let (display, parent) = posix_display_and_parent(&parts);
     Ok((fs_path, display, parent))
+}
+
+fn initial_controller_activity_kind(
+    is_desktop_host: bool,
+    screen_capture_granted: bool,
+) -> &'static str {
+    if is_desktop_host && !screen_capture_granted {
+        "terminal_only"
+    } else {
+        "stream_view"
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -15236,6 +15329,138 @@ mod tests {
             Some(lower_pk.as_str()),
             "stable-device-id",
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_controller_activity_kind_uses_terminal_only_when_desktop_screen_capture_ungranted() {
+        assert_eq!(initial_controller_activity_kind(true, false), "terminal_only");
+        assert_eq!(initial_controller_activity_kind(true, true), "stream_view");
+        assert_eq!(initial_controller_activity_kind(false, false), "stream_view");
+        assert_eq!(initial_controller_activity_kind(false, true), "stream_view");
+    }
+
+    #[test]
+    fn safety_notice_severity_rank_and_dispatch_decision_matrix() {
+        assert_eq!(safety_notice_severity_rank("critical"), 2);
+        assert_eq!(safety_notice_severity_rank("HIGH"), 2);
+        assert_eq!(safety_notice_severity_rank(" block "), 2);
+        assert_eq!(safety_notice_severity_rank("warning"), 1);
+        assert_eq!(safety_notice_severity_rank("info"), 1);
+        assert_eq!(safety_notice_severity_rank(""), 1);
+
+        // Pre-connect (active_session_count == 0) always dispatches.
+        assert!(should_dispatch_session_safety_notice(0, 0, 1, false));
+        assert!(should_dispatch_session_safety_notice(0, 2, 1, false));
+
+        // Active session: same/lower rank suppressed unless non-critical escalates to require_ack.
+        assert!(should_dispatch_session_safety_notice(1, 0, 1, false));
+        assert!(!should_dispatch_session_safety_notice(1, 1, 1, false));
+        assert!(should_dispatch_session_safety_notice(1, 1, 1, true));
+        assert!(should_dispatch_session_safety_notice(1, 1, 2, true));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 2, true));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 1, false));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 1, true));
+    }
+
+    #[test]
+    fn session_safety_notice_dedup_lifecycle_across_connect_escalation_and_disconnect() {
+        use kuku_remote::server::{RemoteHostBackend, SessionSafetyNotice};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-safety-notice-dedup-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-safety-test".into(),
+            "Safety Host".into(),
+            "android".into(),
+            dir.join("staging"),
+            None,
+        );
+
+        let warn_notice = SessionSafetyNotice {
+            level: "warning".into(),
+            code: "risk_warn".into(),
+            title: "安全提醒".into(),
+            body: "请确认对方身份".into(),
+            require_ack: false,
+            allow_dont_remind: false,
+            peer_key: String::new(),
+        };
+        let high_notice = SessionSafetyNotice {
+            level: "high".into(),
+            code: "cross_border_mobile_control".into(),
+            title: "高风险远控提醒".into(),
+            body: "检测到高风险跨区控制".into(),
+            require_ack: true,
+            allow_dont_remind: true,
+            peer_key: "u1:ctrl-1".into(),
+        };
+
+        // 1. Pre-connect RelayOpen delivers warning while active_controllers == 0:
+        //    dispatched and records rank = 1.
+        assert!(backend.check_and_record_session_safety_notice(&warn_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            1
+        );
+
+        // 2. 100ms later, KRP Hello completes -> on_controller_connected does NOT reset rank.
+        backend.on_controller_connected("sess-1", "Controller A", "windows", "1.2.3.4:443", true);
+        assert_eq!(backend.active_controller_count(), 1);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            1
+        );
+
+        // 3. Background PunchHoleOffer repeats warning 30s / 5m later -> suppressed!
+        assert!(!backend.check_and_record_session_safety_notice(&warn_notice));
+
+        // 4. Severity escalates warning (1) -> high (2) -> dispatched and latches rank = 2.
+        assert!(backend.check_and_record_session_safety_notice(&high_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+
+        // 5. Subsequent high (2, require_ack=true) or warning (1) repeats in same session -> suppressed!
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+        assert!(!backend.check_and_record_session_safety_notice(&warn_notice));
+
+        // 6. Second concurrent controller connects; first disconnects -> still 1 active, rank stays 2.
+        backend.on_controller_connected("sess-2", "Controller B", "macos", "1.2.3.5:443", true);
+        backend.on_controller_disconnected("sess-1");
+        assert_eq!(backend.active_controller_count(), 1);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+
+        // 7. Last controller disconnects -> resets rank to 0 so the next separate session reminds again.
+        backend.on_controller_disconnected("sess-2");
+        assert_eq!(backend.active_controller_count(), 0);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            0
+        );
+        assert!(backend.check_and_record_session_safety_notice(&high_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+
+        // 8. Emergency disconnect also resets rank to 0.
+        backend.on_controller_connected("sess-3", "Controller C", "android", "1.2.3.6:443", true);
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+        backend.disconnect_active_controllers("user_disconnect");
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            0
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

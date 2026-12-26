@@ -22,6 +22,8 @@ pub mod frame_ws;
 pub mod keep_awake;
 pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]
+mod appimage_host_libs;
+#[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;
 pub mod linux_service;
 pub mod mic_uplink;
@@ -3232,6 +3234,16 @@ pub fn is_stage_remote_window_label(label: &str) -> bool {
 pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
+
+    #[cfg(target_os = "linux")]
+    {
+        if !std::env::args()
+            .skip(1)
+            .any(|a| a == "--linux-prelogin-service" || a == "--ota-boot-guard")
+        {
+            appimage_host_libs::maybe_reexec_appimage_with_host_system_libs();
+        }
+    }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

@@ -33,6 +33,26 @@ export function buildUpdatedDesktopUnlockPreference(params: {
   return { enabled, password, hostKey };
 }
 
+export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 5500;
+
+export function resolveEffectiveDesktopUnlockPreference(
+  host: string,
+  preference: DesktopUnlockPreference | undefined,
+  unlockPair: { host: string; key: string } | null | undefined
+): DesktopUnlockPreference | undefined {
+  if (!preference) return undefined;
+  if (
+    preference.enabled &&
+    preference.password &&
+    !preference.hostKey &&
+    unlockPair?.host === host &&
+    unlockPair.key
+  ) {
+    return { ...preference, hostKey: unlockPair.key };
+  }
+  return preference;
+}
+
 type Submit = (
   host: string,
   target: string,
@@ -51,7 +71,7 @@ export async function unlockOnFirstFrame(
   const { hostKey, password } = preference;
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (!ready || performance.now() - started >= 4000 || !current()) return;
+  if (!ready || performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
   await submit(host, target, hostKey, password);
 }
 
@@ -65,7 +85,7 @@ export async function unlockDesktopVerified(
   if (!hostKey || !password) return "unpaired";
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (!ready || performance.now() - started >= 4000) return "not_ready";
+  if (!ready || performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS) return "not_ready";
   const submitted = await submit(host, target, hostKey, password);
   return submitted ? "submitted" : "not_ready";
 }
