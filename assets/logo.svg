@@ -1,0 +1,21 @@
+<svg width="512" height="512" viewBox="24 24 464 464" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="kuku_bg" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#27272A" />
+      <stop offset="100%" stop-color="#09090B" />
+    </linearGradient>
+    <linearGradient id="kuku_bolt" x1="210" y1="128" x2="380" y2="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A855F7" />
+      <stop offset="50%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+  </defs>
+
+  <rect x="32" y="32" width="448" height="448" rx="104" fill="url(#kuku_bg)" />
+  <rect x="33" y="33" width="446" height="446" rx="103" stroke="#A1A1AA" stroke-opacity="0.28" stroke-width="2" />
+  <rect x="35" y="35" width="442" height="442" rx="101" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="3" />
+
+  <rect x="148" y="128" width="54" height="256" rx="27" fill="#FFFFFF" />
+  <path d="M336 132C349 124 365 136 360 151L318 236H366C380 236 387 253 377 263L264 376C252 388 232 376 238 360L278 272H232C218 272 211 255 221 245L336 132Z" fill="url(#kuku_bolt)" />
+  <circle cx="368" cy="336" r="18" fill="#22D3EE" />
+</svg>

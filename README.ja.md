@@ -1,38 +1,46 @@
-# KuKu Remote (`kuku-remote`)
+<div align="center">
+  <a href="https://remote.kukuvm.com">
+    <img src="./assets/logo.svg" width="88" height="88" alt="KuKu Remote Logo" />
+  </a>
 
-[![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
-[![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
-[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
+  <h1>KuKu Remote</h1>
 
-[English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | **日本語** | [한국어](./README.ko.md) | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
+  <p>
+    <strong>オープンソース · E2EE 暗号化 · 最大 144 Hz クロスプラットフォーム対応リモートデスクトップ、SSH 不要ターミナル &amp; AI MCP ゲートウェイ</strong>
+  </p>
 
-[公式サイト](https://remote.kukuvm.com) | [中国ミラー](https://yc.kukuvm.com) | [Web コントローラー](https://web-remote.kukuvm.com) | [セルフホスト中継 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [セキュリティ](./SECURITY.md)
+  <p>
+    <a href="https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml"><img src="https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml"><img src="https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+    <a href="https://github.com/kukuvm/kuku-remote/releases/latest"><img src="https://img.shields.io/github/v/release/kukuvm/kuku-remote?color=6366f1&amp;label=release" alt="GitHub Release" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-0ea5e9.svg" alt="License: AGPL-3.0-only" /></a>
+    <img src="https://img.shields.io/badge/built_with-Rust-f97316.svg?logo=rust&amp;logoColor=white" alt="Built with Rust" />
+    <img src="https://img.shields.io/badge/platforms-Win%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS%20%7C%20Web-22c55e.svg" alt="Platforms" />
+  </p>
 
-**KuKu Remote** は、**Rust** で書かれたオープンソースのエンドツーエンド暗号化リモートデスクトップです。**Windows、macOS、Linux、Android、iOS/iPadOS、およびブラウザ**に対応しています。最大 **144 Hz** でのデスクトップストリーミング、root 権限不要のスマートフォン操作、さらに **SSH 不要の永続リモートターミナル**（AI エージェント向けの **MCP ゲートウェイ**を含む）を提供します。純粋な CPU 描画による **KuKu Remote Lite** 版により、古いマシン（Windows 7、macOS 11、glibc 2.28 Linux）も引き続き運用できます。
+  <p>
+    <a href="https://remote.kukuvm.com"><strong>公式サイト</strong></a> · <a href="https://yc.kukuvm.com"><strong>中国ミラー</strong></a> · <a href="https://web-remote.kukuvm.com"><strong>Web コントローラー</strong></a> · <a href="https://github.com/kukuvm/kuku-relay"><strong>セルフホスト中継 (kuku-relay)</strong></a> · <a href="./SECURITY.md"><strong>セキュリティ</strong></a>
+  </p>
 
-[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) の公式インストーラーはすべて本リポジトリから GitHub ホステッドランナー上でビルドされており、検証可能な **GitHub Artifact Attestation** が付与されています。
+  <p>
+    <sub><a href="./README.md">English</a> · <a href="./README.zh-CN.md">简体中文</a> · <a href="./README.zh-TW.md">繁體中文</a> · <strong>日本語</strong> · <a href="./README.ko.md">한국어</a> · <a href="./README.ru.md">Русский</a> · <a href="./README.de.md">Deutsch</a> · <a href="./README.fr.md">Français</a> · <a href="./README.es.md">Español</a> · <a href="./README.pt-BR.md">Português (Brasil)</a></sub>
+  </p>
+</div>
 
 <p align="center">
   <img src="./assets/readme/en/home.png" alt="KuKu Remote デスクトップ版ホーム（Bento ワークベンチ）" width="900" />
+  <br />
+  <sub>この README に掲載されているスクリーンショットおよびアニメーションはすべて架空のデモデータから生成されています（実在のアカウント、端末、IP アドレスは含まれていません）。再生成手順は <a href="./CONTRIBUTING.md#6-regenerating-readme-screenshots--gifs">README 画像の再生成</a> をご覧ください。</sub>
 </p>
 
-> この README に掲載されているスクリーンショットおよびアニメーションはすべて架空のデモデータから生成されています（実在のアカウント、端末、IP アドレスは含まれていません）。再生成手順は [README 画像の再生成](./CONTRIBUTING.md#6-regenerating-readme-screenshots--gifs) をご覧ください。
+**KuKu Remote** は、**Rust** で書かれたオープンソースのエンドツーエンド暗号化リモートデスクトップです。**Windows、macOS、Linux、Android、iOS/iPadOS、およびブラウザ**に対応しています。最大 **144 Hz** でのデスクトップストリーミング、root 権限不要のスマートフォン操作、さらに **SSH 不要の永続リモートターミナル**（AI エージェント向けの **MCP ゲートウェイ**を含む）を提供します。純粋な CPU 描画による **KuKu Remote Lite** 版により、古いマシン（Windows 7、macOS 11、glibc 2.28 Linux）も引き続き運用できます。
 
----
+> [!IMPORTANT]
+> [GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) の公式インストーラーはすべて本リポジトリから GitHub ホステッドランナー上でビルドされており、検証可能な **GitHub Artifact Attestation** が付与されています。
 
-## 目次
-
-- [エディション一覧](#エディション一覧)
-- [デモ](#デモ)
-- [機能ツアー](#機能ツアー)
-- [KuKu Remote Lite](#kuku-remote-lite)
-- [接続とセルフホスティング](#接続とセルフホスティング)
-- [セキュリティモデル](#セキュリティモデル)
-- [ダウンロードと検証](#ダウンロードと検証)
-- [アップデート](#アップデート)
-- [リポジトリ構成](#リポジトリ構成)
-- [ソースからのビルドと貢献](#ソースからのビルドと貢献)
+<p align="center">
+  <sub><strong><a href="#エディション一覧">エディション一覧</a> · <a href="#デモ">デモ</a> · <a href="#機能ツアー">機能ツアー</a> · <a href="#kuku-remote-lite">KuKu Remote Lite</a> · <a href="#接続とセルフホスティング">接続とセルフホスティング</a> · <a href="#セキュリティモデル">セキュリティモデル</a> · <a href="#ダウンロードと検証">ダウンロードと検証</a> · <a href="#アップデート">アップデート</a> · <a href="#リポジトリ構成">リポジトリ構成</a> · <a href="#ソースからのビルドと貢献">ソースからのビルドと貢献</a></strong></sub>
+</p>
 
 ---
 
@@ -52,6 +60,7 @@
 
 ## デモ
 
+<div align="center">
 <table>
   <tr>
     <th align="center">リモートデスクトップステージ</th>
@@ -68,6 +77,7 @@
     <td align="center" colspan="2"><img src="./assets/readme/en/demo-lite.gif" alt="KuKu Remote Lite リモートセッションのデモ" width="720" /></td>
   </tr>
 </table>
+</div>
 
 ---
 
@@ -76,6 +86,10 @@
 ### ホームと端末管理
 
 <table>
+  <tr>
+    <th align="center">Bento ワークベンチ</th>
+    <th align="center">端末マネージャー</th>
+  </tr>
   <tr>
     <td width="50%"><img src="./assets/readme/en/home.png" alt="Bento ホーム" /></td>
     <td width="50%"><img src="./assets/readme/en/devices.png" alt="端末マネージャー" /></td>
@@ -146,6 +160,10 @@
 
 <table>
   <tr>
+    <th align="center">外観・テーマ設定</th>
+    <th align="center">アプリ内お知らせ</th>
+  </tr>
+  <tr>
     <td width="50%"><img src="./assets/readme/en/settings-appearance.png" alt="外観設定" /></td>
     <td width="50%"><img src="./assets/readme/en/announcements.png" alt="お知らせダイアログ" /></td>
   </tr>
@@ -181,6 +199,9 @@
 | macOS | macOS 11 Big Sur 以上、Apple Silicon および Intel |
 | Linux | glibc ≥ 2.28 の x64 / ARM64 — UOS 20、Kylin V10 SP1、Debian 10+、Ubuntu 20.04+；GTK / WebKitGTK 不要 |
 
+<details>
+  <summary><strong>📸 KuKu Remote Lite の全 6 画面スクリーンショットを展開（セッション、全画面表示、ホスト、中継、サービス、ダークテーマ）</strong></summary>
+
 <table>
   <tr>
     <th align="center">ツールバー付きリモートセッション</th>
@@ -207,6 +228,7 @@
     <td><img src="./assets/readme/en/lite-remote-dark.png" alt="Lite ダークテーマ" /></td>
   </tr>
 </table>
+</details>
 
 - **リモート**：アカウント端末を**オンライン**と**オフライン**に分けて表示し、ワンクリックで**接続**可能。LAN、プライベートクラウド、直接アドレス接続にも対応。
 - **ビューアー**：フィット / 1:1、モニター切替、30 / 60 fps、経路に応じて自動選択されツールバーから切替可能な画質プリセット（LAN 原画、P2P 超高画質、中継バランス）、クリップボード同期、Ctrl+Alt+Del、さらに画面上端にカーソルを当てると現れ離れると隠れる（固定も可）**エッジトゥエッジ全画面**ツールバー。
@@ -256,6 +278,12 @@
 | Android 10+ (API 29+) · arm64-v8a | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 署名フィンガープリントは [`SECURITY.md`](./SECURITY.md) を参照。Android ≤ 9、32 ビット `armeabi-v7a`、x86 専用エミュレーターは非対応 |
 | iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | 未署名、サイドローディングツール向け |
 
+Linux ワンライナーインストール / 更新（root または root 不要ユーザーサービスを自動判別）：
+
+```bash
+curl -fsSL https://remote.kukuvm.com/install.sh | bash
+```
+
 ファイルが本リポジトリからビルドされたことを検証するには：
 
 ```bash
@@ -299,6 +327,8 @@ gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote
 | [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` ワイヤーコーデックとメッシュ DTO |
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | マルチタッチ、キーマップ、マクロ、入力ドメインモデル |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | 純 Rust APK / APKS / AXML / ARSC インスペクター |
+| [`kukuvm/kuku-plugins`](https://github.com/kukuvm/kuku-plugins) | 公式プラグイン集（ターミナル、スクリーンウォール、ポート/フォルダ転送、MCP、PIV、ランチャー、KuKuVM） |
+| [`kukuvm/kuku-plugin-sdk`](https://github.com/kukuvm/kuku-plugin-sdk) | 依存ゼロの TypeScript / Rust（`no_std` WASM + Sidecar）プラグイン SDK、ABI v1.6.0 スキーマ &amp; CLI |
 
 > **公開範囲**：すべての KuKu Remote クライアント（フル版、Lite、Web、モバイル）、`kuku-remote-agent`、CLI、プロトコル / APK ライブラリ、および `kuku-relay` はオープンソースです。マネージド版 KuKu Cloud コントロールプレーンと macOS [KuKuVM](https://kukuvm.com) エンジンはクローズドソースです。
 
@@ -322,7 +352,7 @@ cargo build --release -p kuku-remote-agent
 <!-- KUKU-CONTRIBUTORS:START -->
 **[LINUX DO](https://linux.do/)** および、コードの PR、不具合報告、翻訳、セルフホスト中継ノードの提供を通じて KuKu Remote の改善に貢献してくださるすべてのコミュニティ貢献者の皆さまに感謝いたします。
 
-<p>
+<p align="center">
   <a href="https://github.com/WilliamWang1721" title="@WilliamWang1721"><img src="https://avatars.githubusercontent.com/u/140129782?v=4&amp;s=96" width="44" height="44" alt="@WilliamWang1721" /></a>
   <a href="https://github.com/taogl88" title="@taogl88"><img src="https://avatars.githubusercontent.com/u/190446906?v=4&amp;s=96" width="44" height="44" alt="@taogl88" /></a>
   <a href="https://github.com/Ryan119911" title="@Ryan119911"><img src="https://avatars.githubusercontent.com/u/94781150?v=4&amp;s=96" width="44" height="44" alt="@Ryan119911" /></a>
@@ -341,15 +371,16 @@ cargo build --release -p kuku-remote-agent
   <a href="https://github.com/ultraypy" title="@ultraypy"><img src="https://avatars.githubusercontent.com/u/56919476?v=4&amp;s=96" width="44" height="44" alt="@ultraypy" /></a>
 </p>
 
-[@WilliamWang1721](https://github.com/WilliamWang1721) · [@taogl88](https://github.com/taogl88) · [@Ryan119911](https://github.com/Ryan119911) · [@star2000](https://github.com/star2000) · [@Sunakier](https://github.com/Sunakier) · [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) · [@CyrilPeng](https://github.com/CyrilPeng) · [@stevessr](https://github.com/stevessr) · [@ra9fael](https://github.com/ra9fael) · [@MonteNegroX](https://github.com/MonteNegroX) · [@r0n9](https://github.com/r0n9) · [@yixing233](https://github.com/yixing233) · [@Azincc](https://github.com/Azincc) · [@YozoraTempest](https://github.com/YozoraTempest) · [@jtao1395](https://github.com/jtao1395) · [@ultraypy](https://github.com/ultraypy)
+<p align="center"><sub><a href="https://github.com/WilliamWang1721">@WilliamWang1721</a> · <a href="https://github.com/taogl88">@taogl88</a> · <a href="https://github.com/Ryan119911">@Ryan119911</a> · <a href="https://github.com/star2000">@star2000</a> · <a href="https://github.com/Sunakier">@Sunakier</a> · <a href="https://github.com/ArtichoKaleyard">@ArtichoKaleyard</a> · <a href="https://github.com/CyrilPeng">@CyrilPeng</a> · <a href="https://github.com/stevessr">@stevessr</a> · <a href="https://github.com/ra9fael">@ra9fael</a> · <a href="https://github.com/MonteNegroX">@MonteNegroX</a> · <a href="https://github.com/r0n9">@r0n9</a> · <a href="https://github.com/yixing233">@yixing233</a> · <a href="https://github.com/Azincc">@Azincc</a> · <a href="https://github.com/YozoraTempest">@YozoraTempest</a> · <a href="https://github.com/jtao1395">@jtao1395</a> · <a href="https://github.com/ultraypy">@ultraypy</a></sub></p>
 
-[コミュニティ貢献者ページを見る →](https://remote.kukuvm.com/ja/contributors/)
+<p align="center"><strong><a href="https://remote.kukuvm.com/ja/contributors/">コミュニティ貢献者ページを見る →</a></strong></p>
 <!-- KUKU-CONTRIBUTORS:END -->
 
 ---
 
 ## Star History
 
+<div align="center">
 <a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
  <picture>
    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
@@ -357,6 +388,7 @@ cargo build --release -p kuku-remote-agent
    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
  </picture>
 </a>
+</div>
 
 ---
 
