@@ -32,6 +32,7 @@ export type MobilePcKeyboardLayout = "classic_2page" | "full_pc";
 export type MobileLongPressAction = "right_click" | "drag";
 
 export type MobileStageOrientationMode =
+  | "keep_portrait"
   | "auto_landscape"
   | "always_landscape"
   | "always_portrait";
@@ -307,8 +308,12 @@ export function normalizeMobileStageOrientationMode(
   val: unknown,
   fallback: MobileStageOrientationMode
 ): MobileStageOrientationMode {
-  if (val === "keep_portrait") return "auto_landscape";
-  if (val === "auto_landscape" || val === "always_landscape" || val === "always_portrait") {
+  if (
+    val === "keep_portrait" ||
+    val === "auto_landscape" ||
+    val === "always_landscape" ||
+    val === "always_portrait"
+  ) {
     return val;
   }
   return fallback;
@@ -589,6 +594,7 @@ export function clampFloatingBallPosition(params: {
 
 /**
  * Resolves the desired mobile stage orientation command:
+ * - `"keep_portrait"` -> `"auto"` (starts without forcing landscape jump and follows OS Auto-Rotate `0°` / `+90°` / `-90°`)
  * - `"always_landscape"` -> `"landscape"` (`+90°` & `-90°` sensor landscape)
  * - `"always_portrait"` -> `"portrait"` (locks to portrait)
  * - `"auto_landscape"` -> `"auto_landscape"` for wide/desktop streams (initial landscape nudge that unlocks to full
@@ -603,6 +609,7 @@ export function resolveDesiredMobileStageOrientation(params: {
 }): "auto" | "auto_landscape" | "landscape" | "portrait" {
   if (params.mode === "always_landscape") return "landscape";
   if (params.mode === "always_portrait") return "portrait";
+  if (params.mode === "keep_portrait") return "auto";
 
   const launch = params.launchOrientation?.trim().toLowerCase();
   if (launch === "landscape") return "auto_landscape";

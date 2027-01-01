@@ -2,6 +2,20 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.068] - 2027-01-01
+
+> **Default mobile remote orientation to Smart Landscape with 4-mode selector including Lock Portrait (PR #141)** · 移动端远控屏幕方向默认改为「智能横屏」并升级为 4 档设置（PR #141）
+
+### ✨ Improvements & Architecture
+- **`mobile,settings`**: Merged community PR #141 (@star2000) and upgraded mobile remote orientation to a 4-option 2x2 selector: defaults to Smart Landscape (auto-landscape for desktop targets even when OS portrait lock is enabled, portrait for portrait targets), adds native Lock Portrait alongside Lock Landscape, and keeps Follow Device as an optional mode for backward compatibility.
+
+### 📋 中文更新说明
+- **[优化 · `mobile,settings`]** 合入社区 PR #141（@star2000）并将移动端远控屏幕方向升级为 4 档 2×2 网格选项：默认改为「智能横屏」（连横屏电脑自动横屏、连竖屏手机保持竖屏，不受系统竖屏方向锁定困扰），新增原生「锁定竖屏」与「锁定横屏」，同时保留「跟随手机方向」供习惯旧模式的用户自由切换与兼容已有配置。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@star2000](https://github.com/star2000)** ([#141](https://github.com/kukuvm/kuku-remote/pull/141)): Default mobile remote orientation to Smart Landscape and add Lock Portrait option · 默认移动端远控屏幕方向为智能横屏并新增「锁定竖屏」档位
+
 ## [v0.1.9.067] - 2027-01-01
 
 > **Add globally synced device name editing across all clients, Refactor file transfer queue with pause, resume, cancel, and local folder reveal (with security & OTA hardening), Add cross-session default mute host on connect preference with per-host override (PR #139) & 1 More Updates** · 新增云端设备名称全端同步修改功能、重构文件传输队列：支持暂停、继续、取消与本机目录定位（含安全与热更加固）、新增跨会话默认静音被控端开关与单设备偏好记忆（PR #139）等 4 项更新

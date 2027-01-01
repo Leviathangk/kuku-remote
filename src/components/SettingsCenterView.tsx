@@ -11935,8 +11935,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       label: string;
                     }> = [
                       { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
+                      { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                       { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
-                      { mode: "always_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
+                      { mode: "always_portrait", label: t("kuku.mobileDefaultOrientLockPortrait") },
                     ];
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
@@ -11959,7 +11960,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           role="group"
                           aria-label={t("kuku.mobileDefaultOrientTitle")}
                           style={{
-                            display: "flex",
+                            display: "grid",
+                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                             gap: 6,
                             background: "var(--bg-subbox)",
                             padding: 3,

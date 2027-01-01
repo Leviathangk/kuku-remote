@@ -10,10 +10,10 @@
 | [@WilliamWang1721](https://github.com/WilliamWang1721) | 6 | [#9](https://github.com/kukuvm/kuku-remote/pull/9), [#12](https://github.com/kukuvm/kuku-remote/pull/12), [#13](https://github.com/kukuvm/kuku-remote/pull/13), [#14](https://github.com/kukuvm/kuku-remote/pull/14), [#15](https://github.com/kukuvm/kuku-remote/pull/15), [#16](https://github.com/kukuvm/kuku-remote/pull/16) | 2026-12-14 |
 | [@taogl88](https://github.com/taogl88) | 4 | [#105](https://github.com/kukuvm/kuku-remote/pull/105), [#124](https://github.com/kukuvm/kuku-remote/pull/124), [#128](https://github.com/kukuvm/kuku-remote/pull/128), [#130](https://github.com/kukuvm/kuku-remote/pull/130) | 2026-12-25 |
 | [@Ryan119911](https://github.com/Ryan119911) | 3 | [#76](https://github.com/kukuvm/kuku-remote/pull/76), [#115](https://github.com/kukuvm/kuku-remote/pull/115), [#121](https://github.com/kukuvm/kuku-remote/pull/121) | 2026-12-21 |
+| [@star2000](https://github.com/star2000) | 3 | [#139](https://github.com/kukuvm/kuku-remote/pull/139), [#140](https://github.com/kukuvm/kuku-remote/pull/140), [#141](https://github.com/kukuvm/kuku-remote/pull/141) | 2027-01-01 |
 | [@Sunakier](https://github.com/Sunakier) | 2 | [#17](https://github.com/kukuvm/kuku-remote/pull/17), [#20](https://github.com/kukuvm/kuku-remote/pull/20) | 2026-12-15 |
 | [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) | 2 | [#93](https://github.com/kukuvm/kuku-remote/pull/93), [#109](https://github.com/kukuvm/kuku-remote/pull/109) | 2026-12-23 |
 | [@CyrilPeng](https://github.com/CyrilPeng) | 2 | [#129](https://github.com/kukuvm/kuku-remote/pull/129), [#138](https://github.com/kukuvm/kuku-remote/pull/138) | 2026-12-31 |
-| [@star2000](https://github.com/star2000) | 2 | [#139](https://github.com/kukuvm/kuku-remote/pull/139), [#140](https://github.com/kukuvm/kuku-remote/pull/140) | 2027-01-01 |
 | [@stevessr](https://github.com/stevessr) | 1 | [#58](https://github.com/kukuvm/kuku-remote/pull/58) | 2026-12-19 |
 | [@ra9fael](https://github.com/ra9fael) | 1 | [#42](https://github.com/kukuvm/kuku-remote/pull/42) | 2026-12-19 |
 | [@MonteNegroX](https://github.com/MonteNegroX) | 1 | [#98](https://github.com/kukuvm/kuku-remote/pull/98) | 2026-12-24 |
@@ -26,6 +26,7 @@
 
 | PR | Contributor | Date | Status / Release | Title |
 | --- | --- | --- | --- | --- |
+| [#141](https://github.com/kukuvm/kuku-remote/pull/141) | [@star2000](https://github.com/star2000) | 2027-01-01 | Merged | 远控屏幕方向 调整为“自动、锁定横屏、锁定竖屏” |
 | [#140](https://github.com/kukuvm/kuku-remote/pull/140) | [@star2000](https://github.com/star2000) | 2027-01-01 | Merged | 修复视角触控区点击问题 |
 | [#139](https://github.com/kukuvm/kuku-remote/pull/139) | [@star2000](https://github.com/star2000) | 2027-01-01 | Merged | 可跨会话默认静音 |
 | [#138](https://github.com/kukuvm/kuku-remote/pull/138) | [@CyrilPeng](https://github.com/CyrilPeng) | 2027-01-01 | Merged | feat(transfer): 重构文件传输队列，支持暂停、继续、取消和本机文件定位 |

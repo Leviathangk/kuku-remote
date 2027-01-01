@@ -1777,8 +1777,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 label: string;
               }> = [
                 { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
+                { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                 { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
-                { mode: "always_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
+                { mode: "always_portrait", label: t("kuku.mobileDefaultOrientLockPortrait") },
               ];
               return (
                 <>
@@ -1786,7 +1787,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {t("kuku.mobileDefaultOrientTitle")}
                   </div>
                   <div className="kr-kuku-card-group" style={{ padding: 10, gap: 8 }}>
-                    <div className="kr-kuku-segmented">
+                    <div
+                      className="kr-kuku-segmented"
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                        gap: 4,
+                      }}
+                    >
                       {orientOptions.map((opt) => {
                         const active = currentOrientMode === opt.mode;
                         return (
@@ -1795,7 +1803,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             type="button"
                             aria-pressed={active}
                             className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
-                            style={{ height: 34, fontSize: 12 }}
+                            style={{ minHeight: 34, height: "auto", fontSize: 12 }}
                             onClick={() => {
                               const next = saveStageShortcutPreferences({
                                 mobileDefaultOrientation: opt.mode,

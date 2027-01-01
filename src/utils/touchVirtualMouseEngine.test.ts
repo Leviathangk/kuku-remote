@@ -1238,7 +1238,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       );
       assert.equal(
         normalizeMobileStageOrientationMode("keep_portrait", "auto_landscape"),
-        "auto_landscape"
+        "keep_portrait"
       );
       assert.equal(
         normalizeMobileStageOrientationMode("invalid", "auto_landscape"),
@@ -1258,20 +1258,31 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       assert.equal(savedLandscape.mobileDefaultOrientation, "always_landscape");
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "always_landscape");
 
-      const savedPortrait = saveStageShortcutPreferences({
+      const savedLockPortrait = saveStageShortcutPreferences({
         mobileDefaultOrientation: "always_portrait",
       });
-      assert.equal(savedPortrait.mobileDefaultOrientation, "always_portrait");
+      assert.equal(savedLockPortrait.mobileDefaultOrientation, "always_portrait");
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "always_portrait");
 
-      // Legacy / missing mobileDefaultOrientation in localStorage defaults to smart landscape
+      const savedKeepPortrait = saveStageShortcutPreferences({
+        mobileDefaultOrientation: "keep_portrait",
+      });
+      assert.equal(savedKeepPortrait.mobileDefaultOrientation, "keep_portrait");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+
+      // Missing mobileDefaultOrientation in localStorage defaults to "auto_landscape", while explicit "keep_portrait" is preserved
       backing.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobileImeShortcutBarMode: "never" }));
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
       backing.set(
         STAGE_PREFS_STORAGE_KEY,
         JSON.stringify({ mobileDefaultOrientation: "keep_portrait" })
       );
-      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+      backing.set(
+        STAGE_PREFS_STORAGE_KEY,
+        JSON.stringify({ mobileDefaultOrientation: "always_portrait" })
+      );
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "always_portrait");
     } finally {
       if (winObj && winObj !== globalThis) {
         if (prevWinDescriptor) {
@@ -1288,7 +1299,7 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
     }
   });
 
-  it("resolves automatic and explicitly locked mobile stage orientations", () => {
+  it("resolves follow-device, smart-landscape, and explicitly locked mobile stage orientations", () => {
     // Explicit landscape and portrait modes lock to their requested orientation.
     assert.equal(
       resolveDesiredMobileStageOrientation({
@@ -1309,6 +1320,27 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
         launchOrientation: "landscape",
       }),
       "portrait"
+    );
+    // Preserved optional keep_portrait uses unlocked OS auto-rotate ("auto")
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: "keep_portrait",
+        isDesktopTarget: true,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        launchOrientation: "landscape",
+      }),
+      "auto"
+    );
+    // Default mode is auto_landscape: desktop/wide streams start landscape
+    assert.equal(
+      resolveDesiredMobileStageOrientation({
+        mode: DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation,
+        isDesktopTarget: true,
+        frameWidth: 1920,
+        frameHeight: 1080,
+      }),
+      "auto_landscape"
     );
 
     // Smart auto_landscape honors explicit launchOrientation first, using auto_landscape (sensor-unlockable) or auto
@@ -1333,10 +1365,10 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       "auto"
     );
 
-    // The default smart mode rotates desktop and wide streams, while respecting portrait content.
+    // Smart auto_landscape rotates desktop and wide streams, while respecting portrait content.
     assert.equal(
       resolveDesiredMobileStageOrientation({
-        mode: DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation,
+        mode: "auto_landscape",
         isDesktopTarget: true,
         frameWidth: 1920,
         frameHeight: 1080,
