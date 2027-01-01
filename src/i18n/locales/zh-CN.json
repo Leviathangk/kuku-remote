@@ -1062,6 +1062,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "当前 Wayland 桌面环境暂不支持硬件防窥黑屏（需 GNOME/Mutter DisplayConfig Gamma 支持或已安装 Root 预登录服务控制笔记本背光）",
     "prefDefaultLockOnExitTitle": "断开远控后自动锁屏",
     "prefDefaultLockOnExitDesc": "主动断开远控时自动锁定被控端屏幕",
+    "prefDefaultMuteHostTitle": "默认静音运行被控端",
+    "prefDefaultMuteHostDesc": "连入远控会话时默认关闭被控端系统音频",
     "privacyDefaultsTitle": "远控会话隐私默认值",
     "privacyDefaultsDesc": "作为控制端连入时生效，单设备切换优先",
     "prefMobileAutoPipTitle": "移动端切后台自动开启画中画",

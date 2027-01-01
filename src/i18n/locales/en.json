@@ -1062,6 +1062,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "Hardware privacy curtain is unavailable on this Wayland compositor (requires GNOME/Mutter DisplayConfig gamma support or the Root pre-login service with backlight control)",
     "prefDefaultLockOnExitTitle": "Auto-lock host on disconnect",
     "prefDefaultLockOnExitDesc": "Lock the remote screen when you disconnect",
+    "prefDefaultMuteHostTitle": "Mute controlled device by default",
+    "prefDefaultMuteHostDesc": "Mute the controlled device's system audio when a remote session starts",
     "privacyDefaultsTitle": "Remote session privacy defaults",
     "privacyDefaultsDesc": "Defaults for outgoing control; per-device overrides",
     "prefMobileAutoPipTitle": "Auto Picture-in-Picture on Mobile Background",
