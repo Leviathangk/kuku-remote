@@ -7950,6 +7950,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           capabilities={activeTarget.capabilities.input}
                           cssRotated90={isMobile ? cssRotDeg : 0}
                           stageWrapRef={stageWrapRef}
+                          stageBoxRef={stageBoxRef}
                           inputSuspended={Boolean(mobileActionsOpen || touchKeymapDrawerOpen || isAutoReconnecting)}
                           sessionResetKey={`${activeHost.host_id}:${activeTarget.id}:${streamReconnectNonce}`}
                           onToggleControlsVisible={() =>
@@ -7966,6 +7967,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onHidKey={(usage, pressed, modifiers) =>
                             onHoldVirtualHidKey?.(usage, pressed, modifiers)
                           }
+                          onCanvasPointer={onCanvasPointer}
                           onRelativePointer={(buttonsMask, dx, dy) =>
                             onKeymapRelativePointer?.(buttonsMask, dx, dy)
                           }

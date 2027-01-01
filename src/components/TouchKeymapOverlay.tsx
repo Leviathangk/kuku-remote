@@ -2,6 +2,7 @@ import { Eye, EyeOff, Layers, Lock, Pencil } from "lucide-react";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -54,6 +55,7 @@ export interface TouchKeymapOverlayProps {
   capabilities?: TargetCapabilities["input"];
   cssRotated90: 0 | 90 | 180 | -90;
   stageWrapRef: RefObject<HTMLDivElement | null>;
+  stageBoxRef?: RefObject<HTMLDivElement | null>;
   previewMode?: boolean;
   inputSuspended?: boolean;
   sessionResetKey?: string;
@@ -61,6 +63,10 @@ export interface TouchKeymapOverlayProps {
   onOpenEditor?: () => void;
   onOpenPlans?: () => void;
   onHidKey?: (usage: number, pressed: boolean, modifiers: number) => void;
+  onCanvasPointer?: (
+    phase: "down" | "move" | "up",
+    e: ReactPointerEvent<HTMLDivElement>
+  ) => void;
   onRelativePointer?: (buttonsMask: number, dx: number, dy: number) => void;
   onWheel?: (dx: number, dy: number) => void;
   onGamepad?: (
@@ -232,6 +238,7 @@ export function TouchKeymapOverlay({
   isMacTarget,
   cssRotated90,
   stageWrapRef,
+  stageBoxRef,
   previewMode = false,
   inputSuspended = false,
   sessionResetKey = "",
@@ -239,12 +246,19 @@ export function TouchKeymapOverlay({
   onOpenEditor,
   onOpenPlans,
   onHidKey,
+  onCanvasPointer,
   onRelativePointer,
   onWheel,
   onGamepad,
   onReleaseAll,
 }: TouchKeymapOverlayProps) {
   const [bounds, setBounds] = useState<TouchKeymapBounds>(DEFAULT_BOUNDS);
+  const [viewportZoneBounds, setViewportZoneBounds] = useState({
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+  });
   const [activeIds, setActiveIds] = useState<Record<string, boolean>>({});
   const [lockedIds, setLockedIds] = useState<Record<string, boolean>>({});
   const [stickMasks, setStickMasks] = useState<Record<string, number>>({});
@@ -263,6 +277,7 @@ export function TouchKeymapOverlay({
 
   const callbacksRef = useRef({
     onHidKey,
+    onCanvasPointer,
     onRelativePointer,
     onWheel,
     onGamepad,
@@ -275,6 +290,7 @@ export function TouchKeymapOverlay({
   });
   callbacksRef.current = {
     onHidKey,
+    onCanvasPointer,
     onRelativePointer,
     onWheel,
     onGamepad,
@@ -293,10 +309,47 @@ export function TouchKeymapOverlay({
   const cssRotRef = useRef<0 | 90 | 180 | -90>(cssRotated90);
   cssRotRef.current = cssRotated90;
 
+  const syncViewportZoneBounds = useCallback(() => {
+    const root = overlayRootRef.current;
+    if (!root) return;
+    const rootRect = root.getBoundingClientRect();
+    const stageRect = stageBoxRef?.current?.getBoundingClientRect();
+    const next = stageRect
+      ? {
+          left: stageRect.left - rootRect.left,
+          top: stageRect.top - rootRect.top,
+          width: stageRect.width,
+          height: stageRect.height,
+        }
+      : { left: 0, top: 0, width: rootRect.width, height: rootRect.height };
+    setViewportZoneBounds((prev) =>
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.width === next.width &&
+      prev.height === next.height
+        ? prev
+        : next
+    );
+  }, [stageBoxRef]);
+
+  useLayoutEffect(() => {
+    syncViewportZoneBounds();
+  });
+
   const lockedControlsRef = useRef<Set<string>>(new Set());
   const activePointersRef = useRef<Map<number, ActivePointerBinding>>(new Map());
   const halfCapturePointersRef = useRef<Map<number, ActivePointerBinding>>(new Map());
-  const viewportPointersRef = useRef<Map<number, { lastX: number; lastY: number }>>(new Map());
+  const viewportPointersRef = useRef<
+    Map<
+      number,
+      {
+        lastX: number;
+        lastY: number;
+        allowCameraDrag: boolean;
+        forwardDirectTouch: boolean;
+      }
+    >
+  >(new Map());
   const handleControlUpRef = useRef<((pointerId: number) => void) | null>(null);
   const pillDragRef = useRef<{
     pointerId: number;
@@ -441,6 +494,7 @@ export function TouchKeymapOverlay({
         safeRight: sar,
         safeBottom: sab,
       });
+      syncViewportZoneBounds();
     };
     update();
     if (typeof ResizeObserver !== "undefined") {
@@ -450,7 +504,7 @@ export function TouchKeymapOverlay({
     }
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
-  }, [stageWrapRef, cssRotated90]);
+  }, [stageWrapRef, stageBoxRef, cssRotated90, syncViewportZoneBounds]);
 
   // Safety cleanup on plan/session/visibility/suspend transitions or unmount.
   useEffect(() => {
@@ -799,8 +853,17 @@ export function TouchKeymapOverlay({
       }
     }
 
-    if (allowCameraDrag) {
-      viewportPointersRef.current.set(e.pointerId, { lastX: e.clientX, lastY: e.clientY });
+    const forwardDirectTouch =
+      !planRef.current.viewportControl.forbidDirectTouch &&
+      !callbacksRef.current.inputSuspended;
+    viewportPointersRef.current.set(e.pointerId, {
+      lastX: e.clientX,
+      lastY: e.clientY,
+      allowCameraDrag,
+      forwardDirectTouch,
+    });
+    if (forwardDirectTouch) {
+      callbacksRef.current.onCanvasPointer?.("down", e);
     }
   };
 
@@ -812,6 +875,10 @@ export function TouchKeymapOverlay({
     }
     const vp = viewportPointersRef.current.get(e.pointerId);
     if (!vp) return;
+    if (vp.forwardDirectTouch) {
+      callbacksRef.current.onCanvasPointer?.("move", e);
+    }
+    if (!vp.allowCameraDrag) return;
     const rawDx = e.clientX - vp.lastX;
     const rawDy = e.clientY - vp.lastY;
     vp.lastX = e.clientX;
@@ -828,7 +895,11 @@ export function TouchKeymapOverlay({
       handleControlUp(e.pointerId);
       return;
     }
+    const vp = viewportPointersRef.current.get(e.pointerId);
     viewportPointersRef.current.delete(e.pointerId);
+    if (vp?.forwardDirectTouch) {
+      callbacksRef.current.onCanvasPointer?.("up", e);
+    }
   };
 
   const handleGridItemTap = (item: TouchSubKeyItem, ctl: TouchKeymapControl) => {
@@ -900,6 +971,16 @@ export function TouchKeymapOverlay({
     !vcFullActive && (leftZoneCameraDrag || hasLeftHalfCapture || (vc.enabled && vc.forbidDirectTouch));
   const mountRightZone =
     !vcFullActive && (rightZoneCameraDrag || hasRightHalfCapture || (vc.enabled && vc.forbidDirectTouch));
+  const viewportZoneStyle = (zone: "full" | "left_half" | "right_half") => ({
+    top: viewportZoneBounds.top,
+    left:
+      viewportZoneBounds.left +
+      (zone === "right_half" ? viewportZoneBounds.width / 2 : 0),
+    width: zone === "full" ? viewportZoneBounds.width : viewportZoneBounds.width / 2,
+    height: viewportZoneBounds.height,
+    right: "auto" as const,
+    bottom: "auto" as const,
+  });
   const openGridControl = openGridId
     ? plan.controls.find((c) => c.id === openGridId && c.visible) ?? null
     : null;
@@ -910,6 +991,7 @@ export function TouchKeymapOverlay({
       {controlsVisible && vcFullActive && (
         <div
           className="kr-tkm-viewport-zone kr-kuku-floating-ctl zone-full"
+          style={viewportZoneStyle("full")}
           onPointerDown={(e) => handleViewportZonePointerDown(e, true)}
           onPointerMove={handleViewportZonePointerMove}
           onPointerUp={handleViewportZonePointerUp}
@@ -921,6 +1003,7 @@ export function TouchKeymapOverlay({
       {controlsVisible && mountLeftZone && (
         <div
           className="kr-tkm-viewport-zone kr-kuku-floating-ctl zone-left_half"
+          style={viewportZoneStyle("left_half")}
           onPointerDown={(e) => handleViewportZonePointerDown(e, leftZoneCameraDrag)}
           onPointerMove={handleViewportZonePointerMove}
           onPointerUp={handleViewportZonePointerUp}
@@ -932,6 +1015,7 @@ export function TouchKeymapOverlay({
       {controlsVisible && mountRightZone && (
         <div
           className="kr-tkm-viewport-zone kr-kuku-floating-ctl zone-right_half"
+          style={viewportZoneStyle("right_half")}
           onPointerDown={(e) => handleViewportZonePointerDown(e, rightZoneCameraDrag)}
           onPointerMove={handleViewportZonePointerMove}
           onPointerUp={handleViewportZonePointerUp}
