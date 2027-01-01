@@ -1223,24 +1223,28 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       assert.equal(loadStageShortcutPreferences().mobileImeShortcutBarMode, "always");
 
       // StageShortcutPreferences mobileDefaultOrientation normalization & persistence
-      assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation, "keep_portrait");
+      assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation, "auto_landscape");
       assert.equal(
-        normalizeMobileStageOrientationMode("auto_landscape", "keep_portrait"),
+        normalizeMobileStageOrientationMode("auto_landscape", "auto_landscape"),
         "auto_landscape"
       );
       assert.equal(
-        normalizeMobileStageOrientationMode("always_landscape", "keep_portrait"),
+        normalizeMobileStageOrientationMode("always_landscape", "auto_landscape"),
         "always_landscape"
       );
       assert.equal(
-        normalizeMobileStageOrientationMode("keep_portrait", "keep_portrait"),
-        "keep_portrait"
+        normalizeMobileStageOrientationMode("always_portrait", "auto_landscape"),
+        "always_portrait"
       );
       assert.equal(
-        normalizeMobileStageOrientationMode("invalid", "keep_portrait"),
-        "keep_portrait"
+        normalizeMobileStageOrientationMode("keep_portrait", "auto_landscape"),
+        "auto_landscape"
       );
-      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+      assert.equal(
+        normalizeMobileStageOrientationMode("invalid", "auto_landscape"),
+        "auto_landscape"
+      );
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
 
       const savedAutoLandscape = saveStageShortcutPreferences({
         mobileDefaultOrientation: "auto_landscape",
@@ -1255,14 +1259,19 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "always_landscape");
 
       const savedPortrait = saveStageShortcutPreferences({
-        mobileDefaultOrientation: "keep_portrait",
+        mobileDefaultOrientation: "always_portrait",
       });
-      assert.equal(savedPortrait.mobileDefaultOrientation, "keep_portrait");
-      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+      assert.equal(savedPortrait.mobileDefaultOrientation, "always_portrait");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "always_portrait");
 
-      // Legacy / missing mobileDefaultOrientation in localStorage normalizes back to "keep_portrait"
+      // Legacy / missing mobileDefaultOrientation in localStorage defaults to smart landscape
       backing.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobileImeShortcutBarMode: "never" }));
-      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
+      backing.set(
+        STAGE_PREFS_STORAGE_KEY,
+        JSON.stringify({ mobileDefaultOrientation: "keep_portrait" })
+      );
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
     } finally {
       if (winObj && winObj !== globalThis) {
         if (prevWinDescriptor) {
@@ -1279,8 +1288,8 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
     }
   });
 
-  it("evaluates resolveDesiredMobileStageOrientation without locking out OS Auto-Rotate (+90/-90/0 deg)", () => {
-    // Explicit always_landscape locks to sensor landscape (+90/-90), while keep_portrait uses unlocked "auto"
+  it("resolves automatic and explicitly locked mobile stage orientations", () => {
+    // Explicit landscape and portrait modes lock to their requested orientation.
     assert.equal(
       resolveDesiredMobileStageOrientation({
         mode: "always_landscape",
@@ -1293,13 +1302,13 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
     );
     assert.equal(
       resolveDesiredMobileStageOrientation({
-        mode: "keep_portrait",
+        mode: "always_portrait",
         isDesktopTarget: true,
         frameWidth: 1920,
         frameHeight: 1080,
         launchOrientation: "landscape",
       }),
-      "auto"
+      "portrait"
     );
 
     // Smart auto_landscape honors explicit launchOrientation first, using auto_landscape (sensor-unlockable) or auto
@@ -1324,10 +1333,10 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       "auto"
     );
 
-    // Smart auto_landscape inspects frame aspect ratio when dimensions are known (> 0)
+    // The default smart mode rotates desktop and wide streams, while respecting portrait content.
     assert.equal(
       resolveDesiredMobileStageOrientation({
-        mode: "auto_landscape",
+        mode: DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation,
         isDesktopTarget: true,
         frameWidth: 1920,
         frameHeight: 1080,

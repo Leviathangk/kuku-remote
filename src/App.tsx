@@ -24282,21 +24282,9 @@ export default function App() {
         typeof window !== "undefined" && window.innerWidth > window.innerHeight;
     }
     if (prevMobileDefaultOrientModeRef.current !== stageShortcutPrefs.mobileDefaultOrientation) {
-      const prevMode = prevMobileDefaultOrientModeRef.current;
       prevMobileDefaultOrientModeRef.current = stageShortcutPrefs.mobileDefaultOrientation;
       manualStageOrientationSessionRef.current = null;
       lastAppliedStageOrientRef.current = null;
-      if (
-        inActiveStage &&
-        stageShortcutPrefs.mobileDefaultOrientation === "keep_portrait" &&
-        prevMode !== "keep_portrait" &&
-        typeof window !== "undefined" &&
-        (window.innerWidth > window.innerHeight || cssRotated90Ref.current !== 0)
-      ) {
-        lastAppliedStageOrientRef.current = "auto";
-        applyMobileStageOrientation("manual_portrait", 0);
-        return;
-      }
     }
     if (!inActiveStage) {
       manualStageOrientationSessionRef.current = null;
