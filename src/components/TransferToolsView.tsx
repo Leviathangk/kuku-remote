@@ -1,20 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent } from "react";
+import {
+  ArrowLeft, ArrowRight, ArrowUp, Check, File as FileIcon, FileUp, Folder, FolderDown,
+  FolderPlus, HardDrive, House, Lock, Monitor, Package, Pencil, RefreshCw, Share2, Trash2, X,
+} from "lucide-react";
+import { formatBatchBytes as formatBytes } from "../utils/batchFilePush";
+import { buildFolderUploadTasks } from "../utils/transferPaths";
+import {
+  TransferFileName, TransferQueue, TransferSplitter, type QueueMode, type QueueScope,
+} from "./TransferQueue";
 import { listenHostEvent, remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
 import {
-  cancelBatchTransfers,
-  clearFinishedFileTransferJobs,
   enqueueFileTransferTasks,
   ensureFileTransferProgressListener,
-  getBatchTransferSummary,
   getRememberedLocalDir,
   getRememberedRemoteDir,
-  retryFailedBatchTransfers,
   setRememberedLocalDir,
   setRememberedRemoteDir,
   updateFileTransferRunnerHooks,
-  useFileTransferJobs,
   type FileTransferRunnerHooks,
   type FileTransferTaskSpec,
 } from "../utils/fileTransferStore";
@@ -26,7 +30,6 @@ import {
 import type {
   ConnectedHostView,
   DiscoveredPeer,
-  FileTransferJob,
   MeshNodeSummary,
   RemoteFileEntry,
   RemoteFilesListing,
@@ -46,6 +49,7 @@ export interface TransferToolsViewProps {
   selectedSelfHostedId?: string | null;
   selectedOfficialNodeId?: string | null;
   activeHost: ConnectedHostView | null;
+  transferHostId?: string;
   activeTarget: RemoteTargetSummary | null;
   fileTransferHooks: FileTransferRunnerHooks;
   installingApk?: boolean;
@@ -75,19 +79,6 @@ interface CrossPaneDragPayload {
     isDir: boolean;
     sizeBytes: number;
   }>;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function formatSpeed(bps?: number): string | null {
-  if (!bps || !Number.isFinite(bps) || bps <= 0) return null;
-  return `${formatBytes(bps)}/s`;
 }
 
 interface PathBreadcrumbItem {
@@ -378,7 +369,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
   return (
     <div
       className="kr-fm-pane"
-      style={{ position: "relative" }}
+      data-side={side}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -406,7 +397,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             pointerEvents: "none",
           }}
         >
-          <div style={{ fontSize: 22 }}>📥</div>
+          <FolderDown size={22} aria-hidden />
           <div style={{ fontSize: 13.5, fontWeight: 700 }}>
             {side === "local" ? t("drawer.fmDropReceiveTitle") : t("drawer.fmDropOverlayTitle")}
           </div>
@@ -428,80 +419,57 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
       )}
 
       <div className="kr-fm-pane-head">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <span
-              style={{
-                width: 26,
-                height: 26,
-                borderRadius: 7,
-                background: side === "local" ? "var(--accent-soft)" : "var(--bg-elevated)",
-                color: side === "local" ? "var(--accent-text)" : "var(--text-primary)",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: 13,
-                fontWeight: 700,
-                flexShrink: 0,
-              }}
-            >
-              {side === "local" ? "💻" : "📱"}
-            </span>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {title}
-              </div>
-              {subtitle && (
-                <div style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {subtitle}
-                </div>
-              )}
-            </div>
+        <div className="kr-fm-heading">
+          {side === "local" ? <HardDrive size={16} aria-hidden /> : <Monitor size={16} aria-hidden />}
+          <div className="kr-fm-heading-name">
+            <strong title={title}>{title}</strong>
+            {subtitle && <span title={subtitle}>{subtitle}</span>}
           </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {singleSelectedApkPath && onInstallSelectedApk && (
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-                disabled={installingApk}
-                onClick={() => onInstallSelectedApk(singleSelectedApkPath)}
-              >
-                {installingApk ? t("drawer.installingApk") : t("proHome.toolInstallApk")}
-              </button>
-            )}
-            {side === "local" && onQuickUploadClick && (
-              <button
-                type="button"
-                className="kr-fm-icon-btn"
-                onClick={onQuickUploadClick}
-                title={t("drawer.fmUploadPickerBtn")}
-              >
-                {t("drawer.fmUploadPickerBtn")}
-              </button>
-            )}
-            {side === "local" && onMultiSendClick && (
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-                onClick={onMultiSendClick}
-                title={t("drawer.fmMultiSendTooltip")}
-              >
-                {t("drawer.fmMultiSendBtn")}
-              </button>
-            )}
+          {singleSelectedApkPath && onInstallSelectedApk && (
             <button
               type="button"
-              className="kr-btn primary"
-              style={{ height: 28, padding: "0 11px", fontSize: 12 }}
-              disabled={transferDisabled}
-              onClick={onTransferSelected}
+              className="kr-fm-icon-btn"
+              disabled={installingApk}
+              onClick={() => onInstallSelectedApk(singleSelectedApkPath)}
+              title={installingApk ? t("drawer.installingApk") : t("proHome.toolInstallApk")}
+              aria-label={t("proHome.toolInstallApk")}
             >
-              {transferLabel}
+              <Package size={16} aria-hidden />
             </button>
-          </div>
+          )}
+          {onQuickUploadClick && (
+            <button
+              type="button"
+              className="kr-fm-icon-btn"
+              onClick={onQuickUploadClick}
+              title={t("drawer.fmUploadPickerBtn")}
+              aria-label={t("drawer.fmUploadPickerBtn")}
+            >
+              <FileUp size={16} aria-hidden />
+              <span className="kr-fm-optional-label">{t("drawer.fmUploadPickerBtn")}</span>
+            </button>
+          )}
+          {onMultiSendClick && (
+            <button
+              type="button"
+              className="kr-fm-icon-btn"
+              onClick={onMultiSendClick}
+              title={t("drawer.fmMultiSendTooltip")}
+              aria-label={t("drawer.fmMultiSendBtn")}
+            >
+              <Share2 size={16} aria-hidden />
+              <span className="kr-fm-optional-label">{t("drawer.fmMultiSendBtn")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="kr-fm-icon-btn kr-fm-transfer-btn"
+            disabled={transferDisabled}
+            onClick={onTransferSelected}
+          >
+            {side === "local" ? <ArrowRight size={15} aria-hidden /> : <ArrowLeft size={15} aria-hidden />}
+            {transferLabel}
+          </button>
         </div>
 
         <div className="kr-fm-toolbar">
@@ -511,8 +479,9 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             disabled={disabled || !canBack}
             onClick={onBack}
             title={t("drawer.fmBackBtn")}
+            aria-label={t("drawer.fmBackBtn")}
           >
-            ‹
+            <ArrowLeft size={15} aria-hidden />
           </button>
           <button
             type="button"
@@ -520,12 +489,13 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             disabled={disabled || !listing?.parent_path}
             onClick={onUp}
             title={t("drawer.fmUpBtn")}
+            aria-label={t("drawer.fmUpBtn")}
           >
-            ↑
+            <ArrowUp size={15} aria-hidden />
           </button>
           {editingPath ? (
             <form
-              style={{ flex: 1, minWidth: 110, display: "flex", gap: 4 }}
+              className="kr-fm-path-editor"
               onSubmit={(e) => {
                 e.preventDefault();
                 setEditingPath(false);
@@ -535,6 +505,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               <input
                 className="kr-input"
                 style={{ height: 28, fontSize: 12, padding: "0 8px", borderRadius: 7, flex: 1 }}
+                aria-label={t("drawer.fmEditPathTitle")}
                 value={pathDraft}
                 disabled={disabled}
                 autoFocus
@@ -552,7 +523,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             <div
               style={{
                 flex: 1,
-                minWidth: 110,
+                minWidth: 0,
                 height: 28,
                 padding: "0 6px",
                 borderRadius: 7,
@@ -634,26 +605,51 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                   flexShrink: 0,
                 }}
               >
-                ✎
+                <Pencil size={13} aria-hidden />
               </button>
             </div>
           )}
           <button
             type="button"
             className="kr-fm-icon-btn"
+            disabled={disabled || loading}
+            onClick={onRefresh}
+            title={t("drawer.fmRefreshBtn")}
+            aria-label={t("drawer.fmRefreshBtn")}
+          >
+            <RefreshCw size={15} aria-hidden />
+          </button>
+        </div>
+
+        <div className="kr-fm-toolbar">
+          <input
+            type="search"
+            className="kr-input"
+            value={filterText}
+            disabled={disabled}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder={t("drawer.fmFilterPlaceholder")}
+            aria-label={t("drawer.fmFilterPlaceholder")}
+          />
+          <button
+            type="button"
+            className="kr-fm-icon-btn"
             disabled={disabled}
             onClick={onHome}
             title={t("drawer.fmHomeBtn")}
+            aria-label={t("drawer.fmHomeBtn")}
           >
-            ⌂
+            <House size={15} aria-hidden />
           </button>
           <button
             type="button"
             className="kr-fm-icon-btn"
             disabled={disabled}
             onClick={onQuickDir}
+            title={quickLabel}
+            aria-label={quickLabel}
           >
-            {quickLabel}
+            <FolderDown size={15} aria-hidden />
           </button>
           <button
             type="button"
@@ -664,8 +660,9 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               setCreatingFolder((v) => !v);
             }}
             title={t("drawer.fmNewFolderBtn")}
+            aria-label={t("drawer.fmNewFolderBtn")}
           >
-            +📁
+            <FolderPlus size={15} aria-hidden />
           </button>
           <button
             type="button"
@@ -676,45 +673,10 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               setConfirmingDelete((v) => !v);
             }}
             title={t("drawer.fmDeleteBtn")}
+            aria-label={t("drawer.fmDeleteBtn")}
           >
-            🗑
+            <Trash2 size={15} aria-hidden />
           </button>
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled || loading}
-            onClick={onRefresh}
-            title={t("drawer.fmRefreshBtn")}
-          >
-            ↻
-          </button>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <input
-            className="kr-input"
-            style={{ height: 26, fontSize: 11.5, padding: "0 8px", borderRadius: 7, flex: 1 }}
-            value={filterText}
-            disabled={disabled}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder={t("drawer.fmFilterPlaceholder")}
-          />
-          {sortedFilteredEntries.length > 0 && !atDrivesRoot && (
-            <button
-              type="button"
-              className="kr-fm-icon-btn"
-              style={{ height: 24, fontSize: 11 }}
-              disabled={disabled}
-              onClick={() => onSelectAll(sortedFilteredEntries)}
-            >
-              {t("drawer.fmSelectAll")}
-            </button>
-          )}
-          {selectedCount > 0 && (
-            <span style={{ fontSize: 11, color: "var(--accent-text)", fontWeight: 600, whiteSpace: "nowrap" }}>
-              {t("drawer.fmSelectedCount", { count: selectedCount })}
-            </span>
-          )}
         </div>
 
         {creatingFolder && (
@@ -738,16 +700,16 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               placeholder={t("drawer.fmNewFolderPrompt")}
               autoFocus
             />
-            <button type="submit" className="kr-btn primary" style={{ height: 28, fontSize: 12 }}>
-              ✓
+            <button type="submit" className="kr-btn primary" aria-label={t("drawer.fmNewFolderBtn")}>
+              <Check size={15} aria-hidden />
             </button>
             <button
               type="button"
               className="kr-btn"
-              style={{ height: 28, fontSize: 12 }}
+              aria-label={t("common.cancel")}
               onClick={() => setCreatingFolder(false)}
             >
-              ✕
+              <X size={15} aria-hidden />
             </button>
           </form>
         )}
@@ -757,6 +719,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             style={{
               display: "flex",
               alignItems: "center",
+              flexWrap: "wrap",
               justifyContent: "space-between",
               gap: 8,
               padding: "6px 8px",
@@ -784,9 +747,10 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                 type="button"
                 className="kr-btn"
                 style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                aria-label={t("common.cancel")}
                 onClick={() => setConfirmingDelete(false)}
               >
-                ✕
+                <X size={15} aria-hidden />
               </button>
             </div>
           </div>
@@ -800,55 +764,31 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
       </div>
 
       <div className="kr-fm-table-head">
-        <button
-          type="button"
-          onClick={() => toggleSort("name")}
-          style={{
-            border: "none",
-            background: "transparent",
-            color: "inherit",
-            font: "inherit",
-            textAlign: "left",
-            padding: 0,
-            cursor: "pointer",
-          }}
-        >
-          {t("drawer.fmColName")} {sortField === "name" ? (sortDir === "asc" ? "↑" : "↓") : ""}
+        <div className="kr-fm-name">
+          <input
+            type="checkbox"
+            aria-label={t("drawer.fmSelectAll")}
+            title={t("drawer.fmSelectAll")}
+            disabled={disabled || atDrivesRoot || !sortedFilteredEntries.length}
+            checked={sortedFilteredEntries.length > 0 && sortedFilteredEntries.every((entry) => selectedPaths.has(entry.path))}
+            onChange={(event) => onSelectAll(event.target.checked ? sortedFilteredEntries : [])}
+          />
+          <button type="button" onClick={() => toggleSort("name")}>
+            {t("drawer.fmColName")} {sortField === "name" ? (sortDir === "asc" ? "↑" : "↓") : ""}
+          </button>
+          {selectedCount > 0 && (
+            <span className="kr-fm-selected-count">{t("drawer.fmSelectedCount", { count: selectedCount })}</span>
+          )}
+        </div>
+        <button type="button" onClick={() => toggleSort("modified")}>
+          {t("drawer.fmColModified")} {sortField === "modified" ? (sortDir === "asc" ? "↑" : "↓") : ""}
         </button>
-        <button
-          type="button"
-          onClick={() => toggleSort("modified")}
-          style={{
-            border: "none",
-            background: "transparent",
-            color: "inherit",
-            font: "inherit",
-            textAlign: "left",
-            padding: 0,
-            cursor: "pointer",
-          }}
-        >
-          {t("drawer.fmColModified")}{" "}
-          {sortField === "modified" ? (sortDir === "asc" ? "↑" : "↓") : ""}
-        </button>
-        <button
-          type="button"
-          onClick={() => toggleSort("size")}
-          style={{
-            border: "none",
-            background: "transparent",
-            color: "inherit",
-            font: "inherit",
-            textAlign: "right",
-            padding: 0,
-            cursor: "pointer",
-          }}
-        >
+        <button type="button" onClick={() => toggleSort("size")}>
           {t("drawer.fmColSize")} {sortField === "size" ? (sortDir === "asc" ? "↑" : "↓") : ""}
         </button>
       </div>
 
-      <div className="kr-fm-list">
+      <div className="kr-fm-list" title={canAcceptCrossPane ? t("drawer.fmDragTip") : undefined}>
         {side === "local" && isAndroidControllerOnly ? (
           <div
             style={{
@@ -900,7 +840,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
           >
             {errorPermissionDenied && (
               <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                🔒 {t("drawer.fmPermDeniedTitle")}
+                <Lock size={14} aria-hidden /> {t("drawer.fmPermDeniedTitle")}
               </div>
             )}
             <span>{error}</span>
@@ -958,7 +898,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               </>
             ) : (
               <>
-                <span>📂 {t("drawer.fmEmptyDir")}</span>
+                <span>{t("drawer.fmEmptyDir")}</span>
                 {(canAcceptOsFiles || canAcceptCrossPane) && (
                   <span style={{ fontSize: 11.5, opacity: 0.8 }}>{t("drawer.fmDropHintEmpty")}</span>
                 )}
@@ -1001,22 +941,28 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                 <div className="kr-fm-name">
                   <input
                     type="checkbox"
+                    aria-label={entry.name}
                     checked={isSel}
-                    onChange={() => {}}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleSelect(entry, true);
-                    }}
-                    style={{ margin: 0, cursor: "pointer", flexShrink: 0 }}
+                    onChange={() => onToggleSelect(entry, true)}
+                    onClick={(event) => event.stopPropagation()}
                   />
-                  <span style={{ flexShrink: 0 }}>{entry.is_dir ? "📁" : "📄"}</span>
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} title={entry.name}>
-                    {entry.name}
-                  </span>
+                  {entry.is_dir ? <Folder size={16} aria-hidden /> : <FileIcon size={16} aria-hidden />}
+                  {entry.is_dir ? (
+                    <button
+                      type="button"
+                      className="kr-fm-dir"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onNavigate(entry.path);
+                      }}
+                    >
+                      <TransferFileName name={entry.name} />
+                    </button>
+                  ) : <TransferFileName name={entry.name} />}
                 </div>
-                <span className="kr-fm-meta">{formatModifiedTime(entry.modified_ms)}</span>
-                <span className="kr-fm-meta" style={{ textAlign: "right" }}>
-                  {entry.is_dir ? "—" : formatBytes(entry.size_bytes)}
+                <span className="kr-fm-meta kr-fm-modified">{formatModifiedTime(entry.modified_ms)}</span>
+                <span className="kr-fm-meta kr-fm-size">
+                  {entry.is_dir ? t("batchPush.folderTag") : formatBytes(entry.size_bytes)}
                 </span>
               </div>
             );
@@ -1026,35 +972,6 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     </div>
   );
 }
-
-function renderJobStatusText(
-  job: FileTransferJob,
-  t: (key: string, params?: Record<string, string | number>) => string
-): string {
-  if (job.status === "cancelled") {
-    return t("drawer.fmStatusCancelled");
-  }
-  if (job.status === "done") {
-    if (job.skippedReason === "existing_skipped") {
-      return t("drawer.fmStatusSkipped");
-    }
-    return job.dedupHit
-      ? `${t("drawer.fmStatusDone")} · ${t("drawer.fmDedupBadge")}`
-      : t("drawer.fmStatusDone");
-  }
-  if (job.status === "error") return t("drawer.fmStatusError");
-  if (job.status === "queued") return t("drawer.fmStatusQueued");
-  if (job.status === "reconnecting") return t("drawer.fmStatusReconnecting");
-  if (job.phase === "preparing") return t("drawer.fmStatusPreparing");
-  if (typeof job.percent === "number" && job.percent > 0) {
-    return `${Math.min(100, Math.round(job.percent))}%`;
-  }
-  return t("drawer.fmStatusRunning");
-}
-
-type QueueRenderEntry =
-  | { kind: "single"; job: FileTransferJob }
-  | { kind: "batch"; batchId: string; jobs: FileTransferJob[] };
 
 /**
  * Native core dual-pane bidirectional file manager and background transfer queue.
@@ -1072,6 +989,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     selectedSelfHostedId = null,
     selectedOfficialNodeId = null,
     activeHost,
+    transferHostId = activeHost?.host_id,
     activeTarget,
     fileTransferHooks,
     installingApk = false,
@@ -1088,12 +1006,12 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     onShowToast,
   } = props;
 
-  const jobs = useFileTransferJobs();
   const [addressOrId, setAddressOrId] = useState("");
-  const [queueOpen, setQueueOpen] = useState(true);
+  const [queueMode, setQueueMode] = useState<QueueMode>("split");
+  const [queueScope, setQueueScope] = useState<QueueScope>("current");
+  const [browserSide, setBrowserSide] = useState<"local" | "remote">("local");
   const [batchPushOpen, setBatchPushOpen] = useState(false);
   const [batchPushInitialItems, setBatchPushInitialItems] = useState<BatchSourceItem[]>([]);
-  const [collapsedBatches, setCollapsedBatches] = useState<Record<string, boolean>>({});
   const quickUploadInputRef = useRef<HTMLInputElement | null>(null);
   const quickApkInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1327,33 +1245,19 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       const specs: FileTransferTaskSpec[] = [];
       for (const item of entries) {
         if (item.isDir) {
-          const expanded = await remoteApi.expandLocalDropPaths([item.path]).catch(() => []);
-          for (const ex of expanded) {
-            const rel = ex.relativePath.replace(/\\/g, "/");
-            const idx = rel.lastIndexOf("/");
-            const sub =
-              idx > 0 ? `${destDir.replace(/\/+$/, "")}/${rel.slice(0, idx)}` : destDir;
-            if (ex.isDir) {
-              specs.push({
-                kind: "create_remote_dir",
-                hostId: activeHost.host_id,
-                targetId: activeTarget.id,
-                remoteDir: `${destDir.replace(/\/+$/, "")}/${rel}`,
-                batchDestDir: destDir,
-              });
-            } else {
-              specs.push({
-                kind: "upload_local",
-                hostId: activeHost.host_id,
-                hostName: activeHost.host_name,
-                targetId: activeTarget.id,
-                localPath: ex.localPath,
-                fileName: ex.fileName,
-                sizeBytes: ex.sizeBytes,
-                destDir: sub,
-                batchDestDir: destDir,
-              });
-            }
+          try {
+            const expanded = await remoteApi.expandLocalDropPaths([item.path]);
+            const folderTasks = buildFolderUploadTasks({
+              hostId: activeHost.host_id,
+              targetId: activeTarget.id,
+              hostName: activeHost.host_name,
+              folderName: item.name,
+              folderPath: item.path,
+              destDir,
+            }, expanded);
+            specs.push(...folderTasks);
+          } catch (err) {
+            onShowToast(localizeRemoteError(err, t));
           }
         } else {
           specs.push({
@@ -1370,11 +1274,11 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         }
       }
       if (specs.length > 0) {
-        setQueueOpen(true);
+        setQueueMode("split");
         enqueueFileTransferTasks(specs, mergedHooks);
       }
     },
-    [activeHost, activeTarget, mergedHooks, remoteListing]
+    [activeHost, activeTarget, mergedHooks, remoteListing, onShowToast, t]
   );
 
   const enqueuePullEntries = useCallback(
@@ -1392,7 +1296,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         sizeBytes: item.sizeBytes,
         localDest,
       }));
-      setQueueOpen(true);
+      setQueueMode("split");
       enqueueFileTransferTasks(specs, mergedHooks);
     },
     [activeHost, activeTarget, localListing, mergedHooks]
@@ -1414,7 +1318,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         destDir,
         batchDestDir: destDir,
       }));
-      setQueueOpen(true);
+      setQueueMode("split");
       enqueueFileTransferTasks(specs, mergedHooks);
     },
     [activeHost, activeTarget, mergedHooks, remoteListing?.current_path]
@@ -1438,25 +1342,6 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     setBatchPushInitialItems(items);
     setBatchPushOpen(true);
   }, [localListing, localSelected]);
-
-  const queueEntries = useMemo<QueueRenderEntry[]>(() => {
-    const entries: QueueRenderEntry[] = [];
-    const batchMap = new Map<string, { kind: "batch"; batchId: string; jobs: FileTransferJob[] }>();
-    for (const job of jobs) {
-      if (!job.batchId) {
-        entries.push({ kind: "single", job });
-        continue;
-      }
-      let group = batchMap.get(job.batchId);
-      if (!group) {
-        group = { kind: "batch", batchId: job.batchId, jobs: [] };
-        batchMap.set(job.batchId, group);
-        entries.push(group);
-      }
-      group.jobs.push(job);
-    }
-    return entries;
-  }, [jobs]);
 
   const handleSendSelectedToRemote = () => {
     if (!localListing) return;
@@ -1490,25 +1375,8 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       ? "/sdcard/Download/KukuShare"
       : "/";
 
-  const activeJobCount = useMemo(
-    () =>
-      jobs.filter(
-        (j) => j.status === "running" || j.status === "queued" || j.status === "reconnecting"
-      ).length,
-    [jobs]
-  );
-
   return (
-    <div
-      className="kr-scroll"
-      style={{
-        flex: 1,
-        padding: "14px 18px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 12,
-      }}
-    >
+    <div className="kr-fm-workspace kr-scroll">
       <input
         ref={quickUploadInputRef}
         type="file"
@@ -1567,20 +1435,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         </div>
       )}
 
-      <div
-        className="kr-card"
-        style={{ display: "flex", flexDirection: "column", gap: 10, padding: "10px 13px" }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flex: "1 1 300px", minWidth: 0 }}>
+      <div className="kr-fm-connections">
+        <div className="kr-fm-device-bar">
+          <div className="kr-fm-device-picker">
             <span style={{ fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap" }}>
               {t("drawer.targetDeviceLabel")}
             </span>
@@ -1630,7 +1487,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           </div>
 
           <form
-            style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 300px", minWidth: 0 }}
+            className="kr-fm-connect-form"
             onSubmit={(e) => {
               e.preventDefault();
               const address = addressOrId.trim();
@@ -1652,28 +1509,16 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             </button>
           </form>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            {isTargetLive && isAndroidOrVmTarget && onQuickInstallApkPath && (
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 30, fontSize: 12 }}
-                disabled={installingApk}
-                onClick={() => quickApkInputRef.current?.click()}
-              >
-                {installingApk ? t("drawer.installingApk") : t("proHome.toolInstallApk")}
-              </button>
-            )}
+          {isTargetLive && isAndroidOrVmTarget && onQuickInstallApkPath && (
             <button
               type="button"
-              className={`kr-btn ${queueOpen ? "active" : ""}`}
-              style={{ height: 30, fontSize: 12 }}
-              onClick={() => setQueueOpen((v) => !v)}
+              className="kr-btn"
+              disabled={installingApk}
+              onClick={() => quickApkInputRef.current?.click()}
             >
-              {t("drawer.fmQueueTitle")}
-              {jobs.length > 0 ? ` (${activeJobCount > 0 ? `${activeJobCount}/` : ""}${jobs.length})` : ""}
+              {installingApk ? t("drawer.installingApk") : t("proHome.toolInstallApk")}
             </button>
-          </div>
+          )}
         </div>
 
         {pickerGroups.withoutTargets.length > 0 && (
@@ -1691,492 +1536,187 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             ))}
           </div>
         )}
-
-        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{t("drawer.fmDragTip")}</div>
       </div>
 
-      <div className="kr-fm-shell">
-        <FileBrowserPane
-          t={t}
-          side="local"
-          title={t("drawer.fmLocalTitle")}
-          subtitle={localListing?.current_path}
-          listing={localListing}
-          loading={localLoading}
-          error={localError}
-          errorPermissionDenied={localPermDenied}
-          isAndroidControllerOnly={isAndroidControllerOnly}
-          canQuickInstallApk={Boolean(
-            isTargetLive && isAndroidOrVmTarget && onQuickInstallApkPath
-          )}
-          installingApk={installingApk}
-          canBack={localHistory.length > 0}
-          selectedPaths={localSelected}
-          transferDisabled={
-            !isTargetLive ||
-            !remoteListing ||
-            isVirtualDrivesRoot(remoteListing.current_path) ||
-            localSelected.size === 0
-          }
-          transferLabel={t("drawer.fmSendToRemoteBtn")}
-          quickLabel={t("drawer.fmDownloadsBtn")}
-          onBack={() => {
-            const prev = localHistory[localHistory.length - 1];
-            if (!prev) return;
-            setLocalHistory((h) => h.slice(0, -1));
-            void loadLocalDir(prev, false);
-          }}
-          onUp={() => {
-            if (localListing?.parent_path) void loadLocalDir(localListing.parent_path, true);
-          }}
-          onHome={() => void loadLocalDir("@home", true)}
-          onQuickDir={() => void loadLocalDir("@downloads", true)}
-          onRefresh={() => void loadLocalDir(localListing?.current_path ?? null, false)}
-          onNavigate={(p) => void loadLocalDir(p, true)}
-          onToggleSelect={(entry, multi) => toggleSelection(setLocalSelected, entry, multi)}
-          onSelectAll={(entries) => setLocalSelected(new Set(entries.map((e) => e.path)))}
-          onCreateDir={async (name) => {
-            if (!localListing) return;
-            try {
-              await remoteApi.createLocalDir(joinChildPath(localListing.current_path, name));
-              await loadLocalDir(localListing.current_path, false);
-            } catch (err) {
-              onShowToast(localizeRemoteError(err, t));
-            }
-          }}
-          onDeleteSelected={async () => {
-            if (!localListing) return;
-            for (const p of Array.from(localSelected)) {
-              try {
-                await remoteApi.deleteLocalFile(p);
-              } catch (err) {
-                onShowToast(localizeRemoteError(err, t));
-              }
-            }
-            await loadLocalDir(localListing.current_path, false);
-          }}
-          onTransferSelected={handleSendSelectedToRemote}
-          onQuickUploadClick={
-            isTargetLive ? () => quickUploadInputRef.current?.click() : undefined
-          }
-          onMultiSendClick={handleOpenBatchPush}
-          onDropCrossPaneEntries={
-            isTargetLive && localListing && !isVirtualDrivesRoot(localListing.current_path)
-              ? (entries) => enqueuePullEntries(entries)
-              : undefined
-          }
-          onInstallSelectedApk={
-            onQuickInstallApkPath ? (path) => void onQuickInstallApkPath(path) : undefined
-          }
-        />
-
-        <FileBrowserPane
-          t={t}
-          side="remote"
-          title={
-            activeTarget
-              ? `${t("drawer.fmRemoteTitle")} · ${activeTarget.name}`
-              : t("drawer.fmRemoteTitle")
-          }
-          subtitle={activeHost ? activeHost.host_name : undefined}
-          listing={remoteListing}
-          loading={remoteLoading}
-          error={remoteError}
-          errorPermissionDenied={remotePermDenied}
-          disabled={!isTargetLive}
-          disabledHint={t("drawer.fmSelectTargetHint")}
-          isAndroidRemoteTarget={isAndroidOrVmTarget}
-          canBack={remoteHistory.length > 0}
-          selectedPaths={remoteSelected}
-          transferDisabled={
-            !isTargetLive ||
-            !localListing ||
-            isVirtualDrivesRoot(localListing.current_path) ||
-            remoteSelected.size === 0
-          }
-          transferLabel={t("drawer.fmReceiveFromRemoteBtn")}
-          quickLabel={t("drawer.fmShareDirBtn")}
-          dropDestFallback={remoteQuickPath}
-          onBack={() => {
-            const prev = remoteHistory[remoteHistory.length - 1];
-            if (!prev) return;
-            setRemoteHistory((h) => h.slice(0, -1));
-            void loadRemoteDir(prev, false);
-          }}
-          onUp={() => {
-            if (remoteListing?.parent_path) void loadRemoteDir(remoteListing.parent_path, true);
-          }}
-          onHome={() => void loadRemoteDir(null, true)}
-          onQuickDir={() => void loadRemoteDir(remoteQuickPath, true)}
-          onRefresh={() => void loadRemoteDir(remoteListing?.current_path ?? null, false)}
-          onNavigate={(p) => void loadRemoteDir(p, true)}
-          onToggleSelect={(entry, multi) => toggleSelection(setRemoteSelected, entry, multi)}
-          onSelectAll={(entries) => setRemoteSelected(new Set(entries.map((e) => e.path)))}
-          onCreateDir={async (name) => {
-            if (!activeHost || !activeTarget || !remoteListing) return;
-            try {
-              await remoteApi.createRemoteDir(
-                activeHost.host_id,
-                activeTarget.id,
-                joinChildPath(remoteListing.current_path, name)
-              );
-              await loadRemoteDir(remoteListing.current_path, false);
-            } catch (err) {
-              onShowToast(localizeRemoteError(err, t));
-            }
-          }}
-          onDeleteSelected={async () => {
-            if (!activeHost || !activeTarget || !remoteListing) return;
-            for (const p of Array.from(remoteSelected)) {
-              try {
-                await remoteApi.deleteRemoteFile(activeHost.host_id, activeTarget.id, p);
-              } catch (err) {
-                onShowToast(localizeRemoteError(err, t));
-              }
-            }
-            await loadRemoteDir(remoteListing.current_path, false);
-          }}
-          onTransferSelected={handleReceiveSelectedFromRemote}
-          onDropUploadFiles={isTargetLive ? handleDropWebFiles : undefined}
-          onDropCrossPaneEntries={
-            isTargetLive && remoteListing && !isVirtualDrivesRoot(remoteListing.current_path)
-              ? (entries) => void enqueuePushEntries(entries)
-              : undefined
-          }
-        />
-
-        {queueOpen && (
-          <div className="kr-fm-pane kr-fm-queue-pane">
-            <div
-              className="kr-fm-pane-head"
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-              }}
-            >
-              <span style={{ fontSize: 13, fontWeight: 700 }}>{t("drawer.fmQueueTitle")}</span>
-              {jobs.length > 0 && (
-                <button
-                  type="button"
-                  className="kr-fm-icon-btn"
-                  style={{ height: 24, fontSize: 11 }}
-                  onClick={() => clearFinishedFileTransferJobs()}
-                >
-                  {t("drawer.fmQueueClearBtn")}
-                </button>
-              )}
-            </div>
-            <div
-              className="kr-fm-list"
-              style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}
-            >
-              {queueEntries.length === 0 ? (
-                <div
-                  style={{
-                    margin: "auto",
-                    textAlign: "center",
-                    fontSize: 12,
-                    color: "var(--text-muted)",
-                    lineHeight: 1.5,
-                  }}
-                >
-                  ⇄
-                  <br />
-                  {t("drawer.fmQueueEmpty")}
-                </div>
-              ) : (
-                queueEntries.map((entry) => {
-                  const renderJobCard = (job: FileTransferJob, compact = false) => (
-                    <div
-                      key={job.id}
-                      style={{
-                        padding: compact ? "7px 8px" : 9,
-                        borderRadius: 9,
-                        border: "1px solid var(--border-subtle)",
-                        background: "var(--bg-subbox)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        fontSize: 12,
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 5,
-                            minWidth: 0,
-                            flex: 1,
-                          }}
-                        >
-                          <span
-                            style={{
-                              fontWeight: 600,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {job.direction === "upload" ? "→" : "←"} {job.fileName}
-                          </span>
-                          {job.hostName && (
-                            <span
-                              style={{
-                                fontSize: 10.5,
-                                padding: "1px 5px",
-                                borderRadius: 5,
-                                background: "var(--bg-elevated)",
-                                color: "var(--text-secondary)",
-                                whiteSpace: "nowrap",
-                                flexShrink: 0,
-                                maxWidth: 110,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
-                              title={job.hostName}
-                            >
-                              {job.hostName}
-                            </span>
-                          )}
-                        </div>
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            color:
-                              job.status === "done"
-                                ? "var(--online-text)"
-                                : job.status === "error"
-                                  ? "var(--danger-text)"
-                                  : job.status === "cancelled"
-                                    ? "var(--text-muted)"
-                                    : "var(--accent-text)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {renderJobStatusText(job, t)}
-                        </span>
-                      </div>
-                      {job.status === "running" &&
-                        typeof job.percent === "number" &&
-                        job.percent > 0 && (
-                          <div
-                            style={{
-                              height: 4,
-                              borderRadius: 999,
-                              background: "var(--border-subtle)",
-                              overflow: "hidden",
-                            }}
-                          >
-                            <div
-                              style={{
-                                height: "100%",
-                                width: `${Math.min(100, Math.max(2, job.percent))}%`,
-                                background: "var(--accent)",
-                                transition: "width 0.15s ease",
-                              }}
-                            />
-                          </div>
-                        )}
-                      <div
-                        style={{
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          fontVariantNumeric: "tabular-nums",
-                        }}
-                        title={job.detail ?? job.toPath}
-                      >
-                        {formatBytes(job.sizeBytes)}
-                        {formatSpeed(job.speedBps) ? ` · ${formatSpeed(job.speedBps)}` : ""} ·{" "}
-                        {job.detail ?? job.toPath}
-                      </div>
-                    </div>
-                  );
-
-                  if (entry.kind === "single") {
-                    return renderJobCard(entry.job);
-                  }
-
-                  const summary = getBatchTransferSummary(entry.batchId, entry.jobs);
-                  const isCollapsed = Boolean(collapsedBatches[entry.batchId]);
-                  const title =
-                    summary?.batchLabel ||
-                    t("batchPush.batchLabel", { count: summary?.hostCount ?? 1 });
-
-                  return (
-                    <div
-                      key={entry.batchId}
-                      style={{
-                        borderRadius: 10,
-                        border: "1px solid var(--border-subtle)",
-                        background: "var(--bg-elevated)",
-                        padding: 8,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCollapsedBatches((prev) => ({
-                              ...prev,
-                              [entry.batchId]: !prev[entry.batchId],
-                            }))
-                          }
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--text-primary)",
-                            padding: 0,
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 5,
-                            fontSize: 12,
-                            fontWeight: 700,
-                            cursor: "pointer",
-                            minWidth: 0,
-                            textAlign: "left",
-                          }}
-                        >
-                          <span style={{ fontSize: 10, opacity: 0.75 }}>
-                            {isCollapsed ? "▸" : "▾"}
-                          </span>
-                          <span
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {title}
-                          </span>
-                        </button>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 600,
-                            color:
-                              summary && summary.failedJobs > 0
-                                ? "var(--danger-text)"
-                                : summary && summary.allFinished
-                                  ? "var(--online-text)"
-                                  : "var(--accent-text)",
-                            whiteSpace: "nowrap",
-                            fontVariantNumeric: "tabular-nums",
-                          }}
-                        >
-                          {summary
-                            ? t("batchPush.queueBatchProgress", {
-                                done: summary.doneJobs,
-                                total: summary.totalJobs,
-                              })
-                            : ""}
-                        </span>
-                      </div>
-
-                      {summary && summary.activeJobs > 0 && (
-                        <div
-                          style={{
-                            height: 4,
-                            borderRadius: 999,
-                            background: "var(--border-subtle)",
-                            overflow: "hidden",
-                          }}
-                        >
-                          <div
-                            style={{
-                              height: "100%",
-                              width: `${Math.min(100, Math.max(3, summary.percent))}%`,
-                              background: "var(--accent)",
-                              transition: "width 0.15s ease",
-                            }}
-                          />
-                        </div>
-                      )}
-
-                      {summary && (
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 6,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                            {t("batchPush.queueBatchMeta", {
-                              hosts: summary.hostCount,
-                              failed: summary.failedJobs,
-                              skipped: summary.skippedJobs,
-                            })}
-                          </span>
-                          <div style={{ display: "flex", gap: 5 }}>
-                            {summary.activeJobs > 0 && (
-                              <button
-                                type="button"
-                                className="kr-fm-icon-btn"
-                                style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
-                                onClick={() => cancelBatchTransfers(entry.batchId)}
-                              >
-                                {t("batchPush.queueCancelBtn")}
-                              </button>
-                            )}
-                            {summary.activeJobs === 0 &&
-                              (summary.failedJobs > 0 || summary.cancelledJobs > 0) && (
-                                <button
-                                  type="button"
-                                  className="kr-fm-icon-btn"
-                                  style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
-                                  onClick={() =>
-                                    retryFailedBatchTransfers(entry.batchId, mergedHooks)
-                                  }
-                                >
-                                  {t("batchPush.queueRetryBtn")}
-                                </button>
-                              )}
-                          </div>
-                        </div>
-                      )}
-
-                      {!isCollapsed && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                          {entry.jobs.map((job) => renderJobCard(job, true))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
+      <div className="kr-fm-shell" data-mode={queueMode}>
+        <div className="kr-fm-browser" data-side={browserSide}>
+          <div className="kr-fm-tabs">
+            <button type="button" aria-pressed={browserSide === "local"} onClick={() => setBrowserSide("local")}>
+              {t("transferQueue.local")}
+            </button>
+            <button type="button" aria-pressed={browserSide === "remote"} onClick={() => setBrowserSide("remote")}>
+              {t("transferQueue.remote")}{activeHost && " · " + activeHost.host_name}
+            </button>
           </div>
-        )}
+          <FileBrowserPane
+            t={t}
+            side="local"
+            title={t("drawer.fmLocalTitle")}
+            subtitle={localListing?.current_path}
+            listing={localListing}
+            loading={localLoading}
+            error={localError}
+            errorPermissionDenied={localPermDenied}
+            isAndroidControllerOnly={isAndroidControllerOnly}
+            canQuickInstallApk={Boolean(
+              isTargetLive && isAndroidOrVmTarget && onQuickInstallApkPath
+            )}
+            installingApk={installingApk}
+            canBack={localHistory.length > 0}
+            selectedPaths={localSelected}
+            transferDisabled={
+              !isTargetLive ||
+              !remoteListing ||
+              isVirtualDrivesRoot(remoteListing.current_path) ||
+              localSelected.size === 0
+            }
+            transferLabel={t("transferQueue.upload")}
+            quickLabel={t("drawer.fmDownloadsBtn")}
+            onBack={() => {
+              const prev = localHistory[localHistory.length - 1];
+              if (!prev) return;
+              setLocalHistory((h) => h.slice(0, -1));
+              void loadLocalDir(prev, false);
+            }}
+            onUp={() => {
+              if (localListing?.parent_path) void loadLocalDir(localListing.parent_path, true);
+            }}
+            onHome={() => void loadLocalDir("@home", true)}
+            onQuickDir={() => void loadLocalDir("@downloads", true)}
+            onRefresh={() => void loadLocalDir(localListing?.current_path ?? null, false)}
+            onNavigate={(p) => void loadLocalDir(p, true)}
+            onToggleSelect={(entry, multi) => toggleSelection(setLocalSelected, entry, multi)}
+            onSelectAll={(entries) => setLocalSelected(new Set(entries.map((e) => e.path)))}
+            onCreateDir={async (name) => {
+              if (!localListing) return;
+              try {
+                await remoteApi.createLocalDir(joinChildPath(localListing.current_path, name));
+                await loadLocalDir(localListing.current_path, false);
+              } catch (err) {
+                onShowToast(localizeRemoteError(err, t));
+              }
+            }}
+            onDeleteSelected={async () => {
+              if (!localListing) return;
+              for (const p of Array.from(localSelected)) {
+                try {
+                  await remoteApi.deleteLocalFile(p);
+                } catch (err) {
+                  onShowToast(localizeRemoteError(err, t));
+                }
+              }
+              await loadLocalDir(localListing.current_path, false);
+            }}
+            onTransferSelected={handleSendSelectedToRemote}
+            onQuickUploadClick={
+              isTargetLive ? () => quickUploadInputRef.current?.click() : undefined
+            }
+            onMultiSendClick={handleOpenBatchPush}
+            onDropCrossPaneEntries={
+              isTargetLive && localListing && !isVirtualDrivesRoot(localListing.current_path)
+                ? (entries) => enqueuePullEntries(entries)
+                : undefined
+            }
+            onInstallSelectedApk={
+              onQuickInstallApkPath ? (path) => void onQuickInstallApkPath(path) : undefined
+            }
+          />
+
+          <FileBrowserPane
+            t={t}
+            side="remote"
+            title={
+              activeTarget
+                ? `${t("drawer.fmRemoteTitle")} · ${activeTarget.name}`
+                : t("drawer.fmRemoteTitle")
+            }
+            subtitle={activeHost ? activeHost.host_name : undefined}
+            listing={remoteListing}
+            loading={remoteLoading}
+            error={remoteError}
+            errorPermissionDenied={remotePermDenied}
+            disabled={!isTargetLive}
+            disabledHint={t("drawer.fmSelectTargetHint")}
+            isAndroidRemoteTarget={isAndroidOrVmTarget}
+            canBack={remoteHistory.length > 0}
+            selectedPaths={remoteSelected}
+            transferDisabled={
+              !isTargetLive ||
+              !localListing ||
+              isVirtualDrivesRoot(localListing.current_path) ||
+              remoteSelected.size === 0
+            }
+            transferLabel={t("transferQueue.download")}
+            quickLabel={t("drawer.fmShareDirBtn")}
+            dropDestFallback={remoteQuickPath}
+            onBack={() => {
+              const prev = remoteHistory[remoteHistory.length - 1];
+              if (!prev) return;
+              setRemoteHistory((h) => h.slice(0, -1));
+              void loadRemoteDir(prev, false);
+            }}
+            onUp={() => {
+              if (remoteListing?.parent_path) void loadRemoteDir(remoteListing.parent_path, true);
+            }}
+            onHome={() => void loadRemoteDir(null, true)}
+            onQuickDir={() => void loadRemoteDir(remoteQuickPath, true)}
+            onRefresh={() => void loadRemoteDir(remoteListing?.current_path ?? null, false)}
+            onNavigate={(p) => void loadRemoteDir(p, true)}
+            onToggleSelect={(entry, multi) => toggleSelection(setRemoteSelected, entry, multi)}
+            onSelectAll={(entries) => setRemoteSelected(new Set(entries.map((e) => e.path)))}
+            onCreateDir={async (name) => {
+              if (!activeHost || !activeTarget || !remoteListing) return;
+              try {
+                await remoteApi.createRemoteDir(
+                  activeHost.host_id,
+                  activeTarget.id,
+                  joinChildPath(remoteListing.current_path, name)
+                );
+                await loadRemoteDir(remoteListing.current_path, false);
+              } catch (err) {
+                onShowToast(localizeRemoteError(err, t));
+              }
+            }}
+            onDeleteSelected={async () => {
+              if (!activeHost || !activeTarget || !remoteListing) return;
+              for (const p of Array.from(remoteSelected)) {
+                try {
+                  await remoteApi.deleteRemoteFile(activeHost.host_id, activeTarget.id, p);
+                } catch (err) {
+                  onShowToast(localizeRemoteError(err, t));
+                }
+              }
+              await loadRemoteDir(remoteListing.current_path, false);
+            }}
+            onTransferSelected={handleReceiveSelectedFromRemote}
+            onDropUploadFiles={isTargetLive ? handleDropWebFiles : undefined}
+            onDropCrossPaneEntries={
+              isTargetLive && remoteListing && !isVirtualDrivesRoot(remoteListing.current_path)
+                ? (entries) => void enqueuePushEntries(entries)
+                : undefined
+            }
+          />
+        </div>
+
+        <TransferSplitter label={t("transferQueue.resize")} />
+        <TransferQueue
+          t={t}
+          hostId={transferHostId}
+          mode={queueMode}
+          onChangeMode={setQueueMode}
+          scope={queueScope}
+          onChangeScope={setQueueScope}
+          onShowToast={onShowToast}
+        />
       </div>
 
       <BatchFilePushModal
         open={batchPushOpen}
         onClose={() => setBatchPushOpen(false)}
+        onBatchStart={() => {
+          setQueueScope("all");
+          setQueueMode("split");
+        }}
         t={t}
         initialItems={batchPushInitialItems}
         connectedHosts={hosts}

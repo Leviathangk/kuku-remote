@@ -95,6 +95,15 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     .replace(/^Error:\s*/i, "")
     .trim();
   if (!raw) return t("errors.genericOperationFailed");
+  if (raw === "file_transfer_control_unavailable") return t("transferQueue.controlUnavailable");
+  if (raw.startsWith("upload_commit:")) {
+    const reason = raw.slice("upload_commit:".length).trim();
+    if (/timed out|timeout|closed|disconnect|connection reset|broken pipe/i.test(reason)) {
+      return t("transferQueue.commitUnknown");
+    }
+    return reason || t("errors.genericOperationFailed");
+  }
+  if (/^(upload|download)_cleanup_failed:/.test(raw)) return t("transferQueue.cleanupFailed");
 
   if (raw.startsWith("PINNED_DIRECT_FAILED|")) {
     const parts = raw.split("|");

@@ -8,6 +8,7 @@ pub mod boss_key;
 pub mod cloud_commands;
 pub mod commands;
 pub mod desktop_tray;
+mod file_transfer;
 pub mod mcp;
 pub mod pointer_lock;
 pub mod system_key_hook;
@@ -3537,6 +3538,11 @@ fn run_gui_app() {
                 _ => {}
             }
             if matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(transfers) = window.app_handle().try_state::<file_transfer::TransferRegistry>()
+            {
+                transfers.window_closed(window.label());
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed)
                 && window.label() == "main"
                 && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
                 && let Ok(mut hosts) = st.file_transfer_hosts.lock()
@@ -3545,6 +3551,7 @@ fn run_gui_app() {
             }
         })
         .setup(move |app| {
+            app.manage(file_transfer::TransferRegistry::default());
             #[cfg(mobile)]
             let data_dir = {
                 let d = app
@@ -4298,6 +4305,9 @@ fn run_gui_app() {
             commands::launch_remote_app,
             commands::ensure_remote_app_ready,
             commands::stage_local_package_chunk,
+            file_transfer::discard_staged_file,
+            file_transfer::control_file_transfer,
+            file_transfer::file_transfer_capabilities,
             commands::inspect_local_package,
             commands::install_local_package_to_remote,
             commands::push_local_file_to_remote,

@@ -3330,6 +3330,29 @@ export const remoteApi = {
     });
   },
 
+  controlFileTransfer(transferId: string, action: "pause" | "resume" | "cancel") {
+    return invoke<"paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported">(
+      "control_file_transfer",
+      { transferId, action }
+    );
+  },
+
+  async fileTransferCapabilities(hostId: string) {
+    try {
+      return await invoke<{ cancelUpload: boolean }>("file_transfer_capabilities", { hostId });
+    } catch (error) {
+      // An updated UI can still run on a native shell predating transfer controls.
+      if (/file_transfer_capabilities.*not found|unknown command.*file_transfer_capabilities/i.test(String(error))) {
+        return { cancelUpload: false };
+      }
+      throw error;
+    }
+  },
+
+  discardStagedFile(path: string): Promise<void> {
+    return invoke<void>("discard_staged_file", { path });
+  },
+
   pushLocalFileToRemote(
     hostId: string,
     targetId: string,
@@ -4691,26 +4714,36 @@ export const remoteApi = {
     return getCurrentWindow().close();
   },
 
-  async stageLocalPackageFile(file: File): Promise<string> {
+  async stageLocalPackageFile(
+    file: File,
+    options?: { disposable: boolean; checkpoint?: () => Promise<void> }
+  ): Promise<string> {
     if (!hasNativeRuntime()) {
       const rt = await loadWebRuntime();
       return rt.stageWebBrowserFile(file);
     }
     const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const buf = new Uint8Array(await file.arrayBuffer());
     const chunkSize = 1024 * 1024;
     let stagedPath = "";
-    for (let offset = 0; offset < buf.length || offset === 0; offset += chunkSize) {
-      const slice = Array.from(buf.subarray(offset, Math.min(buf.length, offset + chunkSize)));
-      stagedPath = await invoke<string>("stage_local_package_chunk", {
-        uploadId,
-        fileName: file.name,
-        chunk: slice,
-        reset: offset === 0,
-      });
-      if (buf.length === 0) break;
+    try {
+      for (let offset = 0; offset < file.size || offset === 0; offset += chunkSize) {
+        await options?.checkpoint?.();
+        const chunk = await file.slice(offset, offset + chunkSize).arrayBuffer();
+        stagedPath = await invoke<string>("stage_local_package_chunk", {
+          uploadId,
+          fileName: file.name,
+          chunk: Array.from(new Uint8Array(chunk)),
+          reset: offset === 0,
+          disposable: options?.disposable ?? false,
+        });
+      }
+      return stagedPath;
+    } catch (error) {
+      if (options?.disposable && stagedPath) {
+        await remoteApi.discardStagedFile(stagedPath).catch(() => {});
+      }
+      throw error;
     }
-    return stagedPath;
   },
 
   readLocalClipboardText(): Promise<string> {
@@ -5189,7 +5222,7 @@ export const remoteApi = {
       };
     } catch (err) {
       const msg = String(err ?? "");
-      if (msg.includes("not found") || msg.includes("unknown")) {
+      if (/pull_remote_drag_files_to_local.*not found|unknown command.*pull_remote_drag_files_to_local/i.test(msg)) {
         return remoteApi.syncRemoteClipboardFilesToLocal(targetId, remotePaths, hostId);
       }
       throw err;
@@ -5207,15 +5240,11 @@ export const remoteApi = {
     }
   },
 
-  async revealLocalPathInFolder(localPath: string): Promise<void> {
+  async revealLocalPathInFolder(localPath: string, openDirectory = false): Promise<void> {
     if (!hasNativeRuntime() || !localPath.trim()) {
       return;
     }
-    try {
-      await invoke("reveal_local_path_in_folder", { localPath: localPath.trim() });
-    } catch {
-      // ignore on unsupported shells
-    }
+    await invoke("reveal_local_path_in_folder", { localPath, openDirectory });
   },
 
   listPortMappingRules(deviceId?: string | null): Promise<PortMappingRuleRuntimeView[]> {

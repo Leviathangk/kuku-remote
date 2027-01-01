@@ -19,6 +19,7 @@ import {
   isRelayTransportKind,
   type ConnectedHostView,
   type FileTransferConflictPolicy,
+  type LocalDropExpandedFile,
   type MeshNodeSummary,
   type SavedHostBookmark,
   type TransportPathKind,
@@ -29,12 +30,16 @@ import {
   cancelBatchTransfers,
   enqueueFileTransferTasks,
   getBatchTransferSummary,
+  makeTransferId,
+  registerBatchDispatch,
   registerBatchHostCleanup,
   retryFailedBatchTransfers,
+  summarizeTransferJobs,
   useFileTransferJobs,
   type FileTransferRunnerHooks,
   type FileTransferTaskSpec,
 } from "../utils/fileTransferStore";
+import { buildFolderUploadTasks } from "../utils/transferPaths";
 import {
   formatBatchBytes,
   isDesktopBatchTarget,
@@ -68,6 +73,7 @@ export interface BatchSourceItem {
 export interface BatchFilePushModalProps {
   open: boolean;
   onClose: () => void;
+  onBatchStart?: () => void;
   t: TranslateFn;
   initialItems: BatchSourceItem[];
   connectedHosts: ConnectedHostView[];
@@ -113,11 +119,11 @@ interface TargetHostCandidate {
 }
 
 interface PreparedTransferEntry {
-  kind: "dir" | "file";
   localPath: string;
-  relativePath: string;
   fileName: string;
   sizeBytes: number;
+  expanded?: LocalDropExpandedFile[];
+  staged?: boolean;
 }
 
 function isAuthOrApprovalError(err: unknown): boolean {
@@ -154,16 +160,10 @@ async function runWithConcurrency<T>(
   await Promise.all(workers);
 }
 
-function makeBatchId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `batch-push-${crypto.randomUUID()}`;
-  }
-  return `batch-push-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
 export function BatchFilePushModal({
   open,
   onClose,
+  onBatchStart,
   t,
   initialItems,
   connectedHosts,
@@ -310,7 +310,7 @@ export function BatchFilePushModal({
     setHostRunStates({});
     setDispatching(false);
     setStagingFiles(false);
-    stagedWebPathCacheRef.current.clear();
+    stagedWebPathCacheRef.current = new Map();
     preparedEntriesRef.current = [];
     // Pre-select currently connected hosts by default so 1→N is 1 click away.
     const defaultSel = new Set<string>();
@@ -456,43 +456,33 @@ export function BatchFilePushModal({
     });
   }, []);
 
-  const prepareSourceEntriesOnce = useCallback(async (): Promise<PreparedTransferEntry[]> => {
+  const prepareSourceEntriesOnce = useCallback(async (
+    isCancelled: () => boolean
+  ): Promise<PreparedTransferEntry[]> => {
     const entries: PreparedTransferEntry[] = [];
+    const cache = stagedWebPathCacheRef.current;
     for (const item of sourceItems) {
+      if (isCancelled()) return [];
       if (item.kind === "web" && item.file) {
-        let stagedPath = stagedWebPathCacheRef.current.get(item.id);
+        let stagedPath = cache.get(item.id);
         if (!stagedPath) {
+          // Shared paths remain usable by every target and by explicit retries.
           stagedPath = await remoteApi.stageLocalPackageFile(item.file);
-          stagedWebPathCacheRef.current.set(item.id, stagedPath);
+          cache.set(item.id, stagedPath);
         }
         entries.push({
-          kind: "file",
+          staged: true,
           localPath: stagedPath,
-          relativePath: item.name,
           fileName: item.name,
           sizeBytes: item.sizeBytes,
         });
       } else if (item.kind === "local" && item.localPath) {
-        if (item.isDir) {
-          const expanded = await remoteApi.expandLocalDropPaths([item.localPath]).catch(() => []);
-          for (const ex of expanded) {
-            entries.push({
-              kind: ex.isDir ? "dir" : "file",
-              localPath: ex.localPath,
-              relativePath: ex.relativePath.replace(/\\/g, "/"),
-              fileName: ex.fileName,
-              sizeBytes: ex.sizeBytes,
-            });
-          }
-        } else {
-          entries.push({
-            kind: "file",
-            localPath: item.localPath,
-            relativePath: item.name,
-            fileName: item.name,
-            sizeBytes: item.sizeBytes,
-          });
-        }
+        entries.push({
+          localPath: item.localPath,
+          fileName: item.name,
+          sizeBytes: item.sizeBytes,
+          expanded: item.isDir ? await remoteApi.expandLocalDropPaths([item.localPath]) : undefined,
+        });
       }
     }
     return entries;
@@ -504,50 +494,31 @@ export function BatchFilePushModal({
       hostName: string;
       targetId: string;
       isDesktop: boolean;
-      batchId: string;
-      batchLabel: string;
       entries: PreparedTransferEntry[];
     }): FileTransferTaskSpec[] => {
-      const baseDir = resolveBatchDestDir(destPreset, customSubpath, params.isDesktop).replace(
-        /\/+$/,
-        ""
-      );
-      const specs: FileTransferTaskSpec[] = [];
-      for (const entry of params.entries) {
-        if (entry.kind === "dir") {
-          specs.push({
-            kind: "create_remote_dir",
-            hostId: params.hostId,
-            targetId: params.targetId,
-            remoteDir: `${baseDir}/${entry.relativePath}`,
-            batchDestDir: baseDir,
-            batchId: params.batchId,
-            batchLabel: params.batchLabel,
-            hostName: params.hostName,
-            conflictPolicy,
-          });
-        } else {
-          const idx = entry.relativePath.lastIndexOf("/");
-          const subDir = idx > 0 ? `${baseDir}/${entry.relativePath.slice(0, idx)}` : baseDir;
-          specs.push({
-            kind: "upload_local",
-            hostId: params.hostId,
-            targetId: params.targetId,
-            localPath: entry.localPath,
-            fileName: entry.fileName,
-            sizeBytes: entry.sizeBytes,
-            destDir: subDir,
-            batchDestDir: baseDir,
-            batchId: params.batchId,
-            batchLabel: params.batchLabel,
-            hostName: params.hostName,
-            conflictPolicy,
-          });
+      const { hostId, hostName, targetId, isDesktop, entries } = params;
+      const destDir = resolveBatchDestDir(destPreset, customSubpath, isDesktop);
+      return entries.flatMap<FileTransferTaskSpec>((entry) => {
+        const source = { hostId, hostName, targetId, destDir };
+        if (entry.expanded) {
+          return buildFolderUploadTasks({
+            ...source,
+            folderName: entry.fileName,
+            folderPath: entry.localPath,
+          }, entry.expanded);
         }
-      }
-      return specs;
+        return [{
+          ...source,
+          kind: "upload_local",
+          localPath: entry.localPath,
+          fileName: entry.fileName,
+          sizeBytes: entry.sizeBytes,
+          staged: entry.staged,
+          batchDestDir: destDir,
+        }];
+      });
     },
-    [conflictPolicy, customSubpath, destPreset]
+    [customSubpath, destPreset]
   );
 
   const connectAndEnqueueHost = useCallback(
@@ -556,11 +527,13 @@ export function BatchFilePushModal({
       batchId: string,
       batchLabel: string,
       entries: PreparedTransferEntry[],
-      isCancelled: () => boolean
+      isCancelled: () => boolean,
+      report: typeof updateHostState,
+      retryHostId?: string
     ): Promise<void> => {
       if (isCancelled()) return;
       if (!candidate.preConnected && candidate.requiresAuthLikely) {
-        updateHostState(candidate.deviceId, {
+        report(candidate.deviceId, {
           phase: "skipped_auth",
           resolvedHostId: null,
           resolvedTargetId: null,
@@ -574,7 +547,7 @@ export function BatchFilePushModal({
       let openedEphemeral = false;
 
       if (!hostView && candidate.node) {
-        updateHostState(candidate.deviceId, {
+        report(candidate.deviceId, {
           phase: "connecting",
           isDesktop: candidate.isDesktop,
           error: "",
@@ -588,8 +561,9 @@ export function BatchFilePushModal({
           );
           const alreadyLive = isCurrentlyUserConnected(view.host_id);
           if (isCancelled()) {
-            if (!alreadyLive) safeDisconnectEphemeral(view.host_id);
-            updateHostState(candidate.deviceId, { phase: "cancelled", error: "" });
+            if (!alreadyLive) {
+              registerBatchHostCleanup(batchId, view.host_id, () => safeDisconnectEphemeral(view.host_id));
+            }
             return;
           }
           hostView = view;
@@ -597,21 +571,18 @@ export function BatchFilePushModal({
             openedEphemeral = true;
           }
         } catch (err) {
-          if (isCancelled()) {
-            updateHostState(candidate.deviceId, { phase: "cancelled", error: "" });
-            return;
-          }
+          if (isCancelled()) return;
           if (isAuthOrApprovalError(err)) {
             if (!candidate.preConnected) {
               void remoteApi.cancelPendingConnectAuth({ hostId: candidate.deviceId });
             }
-            updateHostState(candidate.deviceId, {
+            report(candidate.deviceId, {
               phase: "skipped_auth",
               resolvedHostId: null,
               error: "",
             });
           } else {
-            updateHostState(candidate.deviceId, {
+            report(candidate.deviceId, {
               phase: "connect_error",
               resolvedHostId: null,
               error: localizeRemoteError(err, tRef.current),
@@ -622,7 +593,7 @@ export function BatchFilePushModal({
       }
 
       if (!hostView) {
-        updateHostState(candidate.deviceId, {
+        report(candidate.deviceId, {
           phase: "skipped_auth",
           resolvedHostId: null,
           error: "",
@@ -637,22 +608,23 @@ export function BatchFilePushModal({
         targets: hostView.targets,
       });
 
-      const specs = buildSpecsForHost({
+      const specs = retryHostId ? [] : buildSpecsForHost({
         hostId: hostView.host_id,
         hostName: candidate.displayName,
         targetId,
         isDesktop,
-        batchId,
-        batchLabel,
         entries,
       });
 
-      if (specs.length === 0) {
-        if (openedEphemeral) safeDisconnectEphemeral(hostView.host_id);
+      if (!retryHostId && specs.length === 0) {
+        if (openedEphemeral) {
+          const id = hostView.host_id;
+          registerBatchHostCleanup(batchId, id, () => safeDisconnectEphemeral(id));
+        }
         return;
       }
 
-      updateHostState(candidate.deviceId, {
+      report(candidate.deviceId, {
         phase: "enqueued",
         resolvedHostId: hostView.host_id,
         resolvedTargetId: targetId,
@@ -660,7 +632,11 @@ export function BatchFilePushModal({
         error: "",
       });
 
-      enqueueFileTransferTasks(specs, hooksRef.current);
+      if (retryHostId) {
+        retryFailedBatchTransfers(batchId, hooksRef.current, [retryHostId]);
+      } else {
+        enqueueFileTransferTasks(specs, hooksRef.current, { batchId, batchLabel, conflictPolicy });
+      }
 
       if (openedEphemeral) {
         const ephemeralId = hostView.host_id;
@@ -675,24 +651,84 @@ export function BatchFilePushModal({
       safeDisconnectEphemeral,
       selectedOfficialNodeId,
       selectedSelfHostedId,
-      updateHostState,
+      conflictPolicy,
     ]
   );
 
-  const handleStartPush = async () => {
-    if (isBatchActive || sourceItems.length === 0 || selectedOnlineCandidates.length === 0) return;
-
-    runIdRef.current += 1;
-    const runId = runIdRef.current;
-    const isCancelled = () => runIdRef.current !== runId;
-
-    const batchId = makeBatchId();
-    const batchLabel = t("batchPush.batchLabel", { count: selectedOnlineCandidates.length });
-
-    setActiveBatchId(batchId);
+  const dispatchBatch = async (
+    batchId: string,
+    batchLabel: string,
+    candidates: TargetHostCandidate[],
+    retry: boolean
+  ) => {
+    const runId = ++runIdRef.current;
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+    // Closing the dialog detaches its controls. The queue still owns this dispatch.
+    const isCurrent = () => runIdRef.current === runId && !cancelled;
+    const report: typeof updateHostState = (deviceId, patch) => {
+      if (isCurrent()) updateHostState(deviceId, patch);
+    };
+    const unregister = registerBatchDispatch(batchId, () => {
+      cancelled = true;
+      if (runIdRef.current !== runId) return;
+      setDispatching(false);
+      setStagingFiles(false);
+      setHostRunStates((prev) => {
+        const next = { ...prev };
+        for (const [id, state] of Object.entries(next)) {
+          if (state.phase === "idle" || state.phase === "connecting") {
+            next[id] = { ...state, phase: "cancelled" };
+          }
+        }
+        return next;
+      });
+    });
     setDispatching(true);
     setStagingFiles(true);
+    onBatchStart?.();
+    try {
+      const entries = retry && preparedEntriesRef.current.length > 0
+        ? preparedEntriesRef.current
+        : await prepareSourceEntriesOnce(isCancelled);
+      if (isCancelled() || !entries.length) return;
+      if (isCurrent()) {
+        preparedEntriesRef.current = entries;
+        setStagingFiles(false);
+      }
+      await runWithConcurrency(candidates, 3, async (candidate) => {
+        const state = hostRunStates[candidate.deviceId];
+        const hostId = state?.resolvedHostId ?? candidate.deviceId;
+        const retryHost = retry && jobsByHostId.get(hostId)?.some(
+          (job) => job.status === "error" || job.status === "cancelled"
+        );
+        await connectAndEnqueueHost(
+          candidate,
+          batchId,
+          batchLabel,
+          entries,
+          isCancelled,
+          report,
+          retryHost ? hostId : undefined
+        );
+      }, isCancelled);
+    } catch (err) {
+      if (!isCancelled()) onShowToast?.(localizeRemoteError(err, t));
+    } finally {
+      unregister();
+      if (isCurrent()) {
+        setDispatching(false);
+        setStagingFiles(false);
+      }
+    }
+  };
 
+  const handleStartPush = async () => {
+    if (isBatchActive || sourceItems.length === 0 || selectedOnlineCandidates.length === 0) return;
+    const batchId = makeTransferId("batch-push");
+    const batchLabel = t("batchPush.batchLabel", { count: selectedOnlineCandidates.length });
+    setActiveBatchId(batchId);
+    preparedEntriesRef.current = [];
     const initStates: Record<string, HostRunState> = {};
     for (const c of selectedOnlineCandidates) {
       initStates[c.deviceId] = {
@@ -704,150 +740,20 @@ export function BatchFilePushModal({
       };
     }
     setHostRunStates(initStates);
-
-    let entries: PreparedTransferEntry[] = [];
-    try {
-      entries = await prepareSourceEntriesOnce();
-      preparedEntriesRef.current = entries;
-    } catch (err) {
-      if (!isCancelled()) {
-        onShowToast?.(localizeRemoteError(err, t));
-        setStagingFiles(false);
-        setDispatching(false);
-      }
-      return;
-    }
-
-    if (isCancelled()) {
-      setStagingFiles(false);
-      setDispatching(false);
-      return;
-    }
-
-    setStagingFiles(false);
-
-    if (entries.length === 0) {
-      setDispatching(false);
-      return;
-    }
-
-    await runWithConcurrency(
-      selectedOnlineCandidates,
-      3,
-      async (candidate) => {
-        await connectAndEnqueueHost(candidate, batchId, batchLabel, entries, isCancelled);
-      },
-      isCancelled
-    );
-
-    if (!isCancelled()) {
-      setDispatching(false);
-    }
+    await dispatchBatch(batchId, batchLabel, selectedOnlineCandidates, false);
   };
 
   const handleCancelRemaining = () => {
-    runIdRef.current += 1;
-    setDispatching(false);
-    setStagingFiles(false);
-    if (activeBatchId) {
-      cancelBatchTransfers(activeBatchId);
-    }
-    setHostRunStates((prev) => {
-      const next = { ...prev };
-      for (const [id, st] of Object.entries(next)) {
-        if (st.phase === "idle" || st.phase === "connecting") {
-          next[id] = { ...st, phase: "cancelled" };
-        }
-      }
-      return next;
-    });
+    if (activeBatchId) cancelBatchTransfers(activeBatchId);
   };
 
   const handleRetryFailedHosts = async () => {
     if (!activeBatchId || failedHostIds.length === 0 || isBatchActive) return;
-
-    runIdRef.current += 1;
-    const runId = runIdRef.current;
-    const isCancelled = () => runIdRef.current !== runId;
-    setDispatching(true);
-
     const batchLabel =
       batchSummary?.batchLabel || t("batchPush.batchLabel", { count: selectedOnlineCandidates.length });
 
     const targetsToRetry = onlineCandidates.filter((c) => failedHostIds.includes(c.deviceId));
-    const entries =
-      preparedEntriesRef.current.length > 0
-        ? preparedEntriesRef.current
-        : await prepareSourceEntriesOnce().catch(() => []);
-    preparedEntriesRef.current = entries;
-
-    await runWithConcurrency(
-      targetsToRetry,
-      3,
-      async (candidate) => {
-        if (isCancelled()) return;
-        const st = hostRunStates[candidate.deviceId];
-        const resolvedId = st?.resolvedHostId ?? candidate.deviceId;
-        const hostJobs = jobsByHostId.get(resolvedId) ?? [];
-        const hasRetryableJobs = hostJobs.some(
-          (j) => j.status === "error" || j.status === "cancelled"
-        );
-
-        if (hasRetryableJobs) {
-          let openedEphemeral = false;
-          let liveHostId = resolvedId;
-          if (!isCurrentlyUserConnected(resolvedId) && candidate.node) {
-            updateHostState(candidate.deviceId, { phase: "connecting", error: "" });
-            try {
-              const view = await remoteApi.smartConnectMeshNode(
-                candidate.node,
-                candidate.savedPin,
-                selectedSelfHostedId || null,
-                selectedOfficialNodeId || null
-              );
-              liveHostId = view.host_id;
-              if (!isCurrentlyUserConnected(liveHostId)) {
-                openedEphemeral = true;
-              }
-            } catch (err) {
-              if (isCancelled()) return;
-              if (isAuthOrApprovalError(err)) {
-                void remoteApi.cancelPendingConnectAuth({ hostId: candidate.deviceId });
-                updateHostState(candidate.deviceId, { phase: "skipped_auth", error: "" });
-              } else {
-                updateHostState(candidate.deviceId, {
-                  phase: "connect_error",
-                  error: localizeRemoteError(err, tRef.current),
-                });
-              }
-              return;
-            }
-          }
-          if (isCancelled()) {
-            if (openedEphemeral) safeDisconnectEphemeral(liveHostId);
-            return;
-          }
-          updateHostState(candidate.deviceId, {
-            phase: "enqueued",
-            resolvedHostId: liveHostId,
-            error: "",
-          });
-          retryFailedBatchTransfers(activeBatchId, hooksRef.current, [liveHostId]);
-          if (openedEphemeral) {
-            registerBatchHostCleanup(activeBatchId, liveHostId, () => {
-              safeDisconnectEphemeral(liveHostId);
-            });
-          }
-        } else {
-          await connectAndEnqueueHost(candidate, activeBatchId, batchLabel, entries, isCancelled);
-        }
-      },
-      isCancelled
-    );
-
-    if (!isCancelled()) {
-      setDispatching(false);
-    }
+    await dispatchBatch(activeBatchId, batchLabel, targetsToRetry, true);
   };
 
   const desktopDestPreview = resolveBatchDestDir(destPreset, customSubpath, true);
@@ -892,28 +798,16 @@ export function BatchFilePushModal({
         return <Badge variant="secondary">{t("batchPush.statusCancelled")}</Badge>;
       }
       if (hostJobs.length > 0) {
-        const done = hostJobs.filter((j) => j.status === "done").length;
-        const skipped = hostJobs.filter((j) => j.skippedReason === "existing_skipped").length;
+        const {
+          doneJobs: done,
+          skippedJobs: skipped,
+          failedJobs: failed,
+          cancelledJobs: cancelled,
+          activeJobs: active,
+          percent: pct,
+        } = summarizeTransferJobs(hostJobs);
         const dedup = hostJobs.filter((j) => j.dedupHit).length;
-        const failed = hostJobs.filter((j) => j.status === "error").length;
-        const cancelled = hostJobs.filter((j) => j.status === "cancelled").length;
-        const active = hostJobs.filter(
-          (j) => j.status === "queued" || j.status === "running" || j.status === "reconnecting"
-        ).length;
         if (active > 0) {
-          const totalBytes = hostJobs.reduce((acc, j) => acc + Math.max(0, j.totalBytes ?? j.sizeBytes), 0);
-          const doneBytes = hostJobs.reduce(
-            (acc, j) =>
-              acc +
-              (j.status === "done"
-                ? Math.max(0, j.totalBytes ?? j.sizeBytes)
-                : Math.max(0, j.transferredBytes ?? 0)),
-            0
-          );
-          const pct =
-            totalBytes > 0
-              ? Math.min(100, Math.round((doneBytes / totalBytes) * 100))
-              : Math.round((done / hostJobs.length) * 100);
           return (
             <Badge className="gap-1 tabular-nums">
               <Loader2 className="size-3 animate-spin" />

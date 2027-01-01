@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod cloud_gate;
 pub mod discovery;
 pub mod e2ee;
+pub mod file_transfer;
 pub mod frame_ws;
 pub mod gfx_hybrid;
 pub mod h264_vt;
@@ -773,6 +774,85 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_paused_transfer_cleans_staging_and_keeps_the_connection() {
+        use crate::file_transfer::{CANCELLED, DownloadDestination, TransferAction, TransferControl};
+
+        let root = std::env::temp_dir().join(format!("kuku-queue-{}", uuid::Uuid::new_v4()));
+        let staging = root.join("staging");
+        let local = root.join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        let backend = Arc::new(FakePhoneAgentBackend {
+            staging: staging.clone(),
+            received_touches: Default::default(),
+            received_navs: Default::default(),
+            installed_packages: Default::default(),
+            clipboard: Default::default(),
+            frame_rgba: Default::default(),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend, shutdown_rx).unwrap();
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"), "Queue", "windows", Some("654321".into()), None,
+        ).await.unwrap();
+        assert!(client.supports_upload_abort().await);
+        let source = root.join("sample.bin");
+        let data = vec![0x55; kuku_proto::APK_UPLOAD_CHUNK_BYTES * 4];
+        std::fs::write(&source, &data).unwrap();
+        let saved = local.join("sample.bin");
+        std::fs::write(&saved, b"existing").unwrap();
+        client.create_dir("primary", "/docs").await.unwrap();
+
+        for upload in [true, false] {
+            let control = TransferControl::new(client.subscribe_disconnect());
+            let (first, progress) = tokio::sync::oneshot::channel();
+            let mut first = Some(first);
+            let mut report = |bytes: u64, _: u64| {
+                if bytes > 0 && let Some(tx) = first.take() {
+                    tx.send(()).unwrap();
+                }
+            };
+            let worker = async {
+                let result = if upload {
+                    client.upload_file_controlled(&source, "primary", Some("/docs"), &control, &mut report)
+                        .await.map(|_| ())
+                } else {
+                    client.download_file_controlled(
+                        "primary", "/docs/sample.bin", DownloadDestination::Directory(&local),
+                        Some(&control), &mut report,
+                    ).await.map(|_| ())
+                };
+                control.finish(result.as_ref().is_err_and(|e| e == CANCELLED));
+                assert_eq!(result.unwrap_err(), CANCELLED);
+            };
+            let actions = async {
+                progress.await.unwrap();
+                assert_eq!(control.request(TransferAction::Pause).await, "paused");
+                // Other RPCs must still make progress on this same connection.
+                client.list_files("primary", Some("/docs")).await.unwrap();
+                assert_eq!(control.request(TransferAction::Cancel).await, "cancelled");
+            };
+            tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(biased; actions, worker);
+            }).await.unwrap();
+
+            assert!(client.is_connected());
+            assert!(!std::fs::read_dir(&staging).unwrap().any(|entry| {
+                entry.unwrap().file_name().to_string_lossy().starts_with("part-")
+            }));
+            assert_eq!(std::fs::read_dir(&local).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&saved).unwrap(), b"existing");
+            if upload {
+                let entries = client.list_files("primary", Some("/docs")).await.unwrap();
+                assert!(entries.entries.is_empty());
+                let (_, dedup) = client.upload_and_push_file_to(&source, "primary", Some("/docs")).await.unwrap();
+                assert!(!dedup);
+            }
+        }
+        let _ = shutdown_tx.send(true);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
