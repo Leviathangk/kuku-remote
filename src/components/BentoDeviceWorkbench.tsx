@@ -563,6 +563,7 @@ export interface BentoDeviceHomeViewProps {
   onOpenFolderMapping?: (deviceId?: string) => void;
   folderMappingRuleCountByDevice?: Record<string, number>;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
+  onRenameMeshDevice?: (deviceId: string, displayName: string) => Promise<void> | void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelogModal: () => void;
   onOpenFaqFeedbackModal: () => void;
@@ -626,6 +627,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onOpenFolderMapping,
     folderMappingRuleCountByDevice,
     onSetDeviceRemark,
+    onRenameMeshDevice,
     onToggleDeviceFavorite,
     onOpenChangelogModal,
     onOpenFaqFeedbackModal,
@@ -705,6 +707,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [selectedMonitorIdx, setSelectedMonitorIdx] = useState(0);
   const [remarkModalOpen, setRemarkModalOpen] = useState(false);
   const [remarkDraft, setRemarkDraft] = useState(selectedItem.remark ?? "");
+  const [globalNameDraft, setGlobalNameDraft] = useState(selectedItem.rawTitle);
+  const [globalRenameBusy, setGlobalRenameBusy] = useState(false);
   const [powerConfirmAction, setPowerConfirmAction] = useState<"reboot" | "shutdown" | null>(null);
   const [powerBusy, setPowerBusy] = useState(false);
   const [quickBusyLabel, setQuickBusyLabel] = useState<string | null>(null);
@@ -1377,8 +1381,40 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     ? t("terminal.enterTerminalBtn") : isHandheldMarker(marker) ? t("proHome.enterPhoneBtn")
     : isBrowserMarker(marker) || marker === "unknown" || marker === "harmony"
     ? t("desk.connectNow") : t("proHome.enterDesktopBtn");
-  const editRemark = () => { setRemarkDraft(selectedItem.remark || ""); setRemarkModalOpen(true); };
-  const saveRemark = (value:string) => { onSetDeviceRemark(selectedItem.deviceId, value); setRemarkModalOpen(false); };
+  const canGlobalRenameSelected = Boolean(
+    onRenameMeshDevice && (selectedItem.kind === "cloud" || Boolean(matchedCloudNode))
+  );
+  const editRemark = () => {
+    setGlobalNameDraft(selectedItem.rawTitle);
+    setGlobalRenameBusy(false);
+    setRemarkDraft(selectedItem.remark || "");
+    setRemarkModalOpen(true);
+  };
+  const saveRemark = (value: string) => {
+    onSetDeviceRemark(selectedItem.deviceId, value);
+    setRemarkModalOpen(false);
+  };
+  const submitRenameAndRemark = async () => {
+    if (globalRenameBusy) return;
+    const nextGlobal = globalNameDraft.trim();
+    const globalChanged =
+      canGlobalRenameSelected && Boolean(nextGlobal) && nextGlobal !== selectedItem.rawTitle.trim();
+    const remarkChanged = remarkDraft.trim() !== (selectedItem.remark ?? "").trim();
+    if (globalChanged && onRenameMeshDevice) {
+      setGlobalRenameBusy(true);
+      try {
+        await onRenameMeshDevice(routeDeviceId, nextGlobal);
+      } catch {
+        setGlobalRenameBusy(false);
+        return;
+      }
+      setGlobalRenameBusy(false);
+    }
+    if (remarkChanged) {
+      onSetDeviceRemark(selectedItem.deviceId, remarkDraft);
+    }
+    setRemarkModalOpen(false);
+  };
   const status = paused ? t("desk.hostPaused") : !selectedItem.online ? t("proHome.statusOffline") :
     isDeviceConnected ? (isTerminalOnly ? t("bento.terminalConnectedTag") : isTransferOnly ? t("bento.transferConnectedTag") : t("bento.deviceConnectedTag")) : t("proHome.statusOnline");
   const showTerminalPreview = isHeadless || isTerminalOnly;
@@ -2205,17 +2241,72 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </div>
         </TabsContent>
       </Tabs>
-      <Dialog open={remarkModalOpen} onOpenChange={setRemarkModalOpen}>
+      <Dialog open={remarkModalOpen} onOpenChange={(open) => { if (!globalRenameBusy) setRemarkModalOpen(open); }}>
         <DialogContent showCloseButton={false}>
-          <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
-            <DialogDescription>{selectedItem.rawTitle}</DialogDescription></DialogHeader>
-          <form onSubmit={e=>{e.preventDefault();saveRemark(remarkDraft)}} className="grid gap-5">
-            <Input autoFocus maxLength={48} value={remarkDraft} aria-label={t("bento.remarkModalTitle")}
-              placeholder={t("bento.remarkPlaceholder")} onChange={e => setRemarkDraft(e.target.value)} />
+          <DialogHeader>
+            <DialogTitle>
+              {canGlobalRenameSelected ? t("bento.deviceRenameModalTitle") : t("bento.remarkModalTitle")}
+            </DialogTitle>
+            <DialogDescription>{selectedItem.rawTitle}</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => { e.preventDefault(); void submitRenameAndRemark(); }} className="grid gap-4">
+            {canGlobalRenameSelected && (
+              <div className="grid gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-foreground" htmlFor="ku-bento-global-name">
+                    {t("hosts.deviceGlobalNameLabel")}
+                  </label>
+                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                    {t("hosts.deviceGlobalNameSyncBadge")}
+                  </Badge>
+                </div>
+                <Input
+                  id="ku-bento-global-name"
+                  autoFocus
+                  maxLength={48}
+                  disabled={globalRenameBusy}
+                  value={globalNameDraft}
+                  aria-label={t("hosts.deviceGlobalNameLabel")}
+                  placeholder={t("hosts.deviceGlobalNamePlaceholder")}
+                  onChange={(e) => setGlobalNameDraft(e.target.value)}
+                />
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {t("hosts.deviceGlobalNameHint")}
+                </p>
+              </div>
+            )}
+            <div className="grid gap-1.5">
+              <label className="text-xs font-semibold text-muted-foreground" htmlFor="ku-bento-local-remark">
+                {canGlobalRenameSelected ? t("bento.remarkOptionalLabel") : t("bento.remarkModalTitle")}
+              </label>
+              <Input
+                id="ku-bento-local-remark"
+                autoFocus={!canGlobalRenameSelected}
+                maxLength={48}
+                disabled={globalRenameBusy}
+                value={remarkDraft}
+                aria-label={t("bento.remarkModalTitle")}
+                placeholder={t("bento.remarkPlaceholder")}
+                onChange={(e) => setRemarkDraft(e.target.value)}
+              />
+              {canGlobalRenameSelected && (remarkDraft.trim() || selectedItem.remark) && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {t("bento.remarkOverridesGlobalHint")}
+                </p>
+              )}
+            </div>
             <DialogFooter>
-              {selectedItem.remark && <Button type="button" variant="ghost" className="mr-auto" onClick={()=>saveRemark("")}>{t("bento.remarkClearBtn")}</Button>}
-              <Button type="button" variant="outline" onClick={()=>setRemarkModalOpen(false)}>{t("bento.cancelBtn")}</Button>
-              <Button type="submit">{t("bento.saveBtn")}</Button>
+              {(remarkDraft.trim() || selectedItem.remark) && (
+                <Button type="button" variant="ghost" className="mr-auto" disabled={globalRenameBusy} onClick={() => saveRemark("")}>
+                  {t("bento.remarkClearBtn")}
+                </Button>
+              )}
+              <Button type="button" variant="outline" disabled={globalRenameBusy} onClick={() => setRemarkModalOpen(false)}>
+                {t("bento.cancelBtn")}
+              </Button>
+              <Button type="submit" disabled={globalRenameBusy}>
+                {globalRenameBusy ? "…" : t("bento.saveBtn")}
+              </Button>
             </DialogFooter>
           </form>
         </DialogContent>

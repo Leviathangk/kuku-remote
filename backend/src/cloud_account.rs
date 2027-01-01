@@ -51,6 +51,7 @@ pub struct CloudRuntimeState {
     pub refresh_in_flight: Arc<AtomicBool>,
     pub last_refresh_attempt_ms: AtomicU64,
     pub last_synced_profile_rev: AtomicU64,
+    pub last_synced_self_name_ts_ms: AtomicU64,
 }
 
 #[cfg(feature = "cloud")]
@@ -79,6 +80,7 @@ impl CloudRuntimeState {
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             last_refresh_attempt_ms: AtomicU64::new(0),
             last_synced_profile_rev: AtomicU64::new(0),
+            last_synced_self_name_ts_ms: AtomicU64::new(0),
         }
     }
 
@@ -103,6 +105,7 @@ impl CloudRuntimeState {
             }
             *ch = next;
             self.last_synced_profile_rev.store(0, Ordering::SeqCst);
+            self.last_synced_self_name_ts_ms.store(0, Ordering::SeqCst);
             self.handle_gen.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -134,6 +137,7 @@ impl CloudRuntimeState {
         {
             prev.shutdown();
             self.last_synced_profile_rev.store(0, Ordering::SeqCst);
+            self.last_synced_self_name_ts_ms.store(0, Ordering::SeqCst);
             self.handle_gen.fetch_add(1, Ordering::SeqCst);
         }
     }

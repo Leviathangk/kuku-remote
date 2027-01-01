@@ -326,6 +326,8 @@ pub enum LiteMsg {
     #[cfg(feature = "cloud")]
     MeshNodes(Result<Vec<MeshNodeSummary>, String>),
     #[cfg(feature = "cloud")]
+    MeshDeviceRenamed(Result<kuku_proto::CloudRenameMeshDeviceResponse, String>),
+    #[cfg(feature = "cloud")]
     QrChallenge(Result<DesktopQrLoginChallengeView, String>),
     #[cfg(feature = "cloud")]
     QrPolled(Result<DesktopQrLoginChallengeView, String>),
@@ -712,6 +714,10 @@ pub struct LiteAppState {
 
     // Host tab inputs
     pub device_name_input: String,
+    #[cfg(feature = "cloud")]
+    pub rename_device_target_id: Option<String>,
+    #[cfg(feature = "cloud")]
+    pub rename_device_input: String,
     pub static_pin_input: String,
     pub dynamic_token_toggle: bool,
     pub manual_approval_toggle: bool,
@@ -965,6 +971,10 @@ impl LiteAppState {
             pending_toasts: Vec::new(),
 
             device_name_input: host_status.host_name.clone(),
+            #[cfg(feature = "cloud")]
+            rename_device_target_id: None,
+            #[cfg(feature = "cloud")]
+            rename_device_input: String::new(),
             static_pin_input: String::new(),
             dynamic_token_toggle: host_status.dynamic_token_enabled,
             manual_approval_toggle: host_status.manual_approval_enabled,

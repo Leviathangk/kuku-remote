@@ -231,8 +231,8 @@
     "mobileRefresh": "Aktualisieren",
     "mobileHeading": "Navigation",
     "mobileTools": "Verbindungstools",
-    "mobileDetails": "Name & Gruppen",
-    "mobileDetailsSingle": "Gerätename",
+    "mobileDetails": "Name, Notiz & Gruppen",
+    "mobileDetailsSingle": "Gerätename & Notiz",
     "scanPaste": "QR-Link einfügen",
     "scanAlternative": "QR-Link oder Geräte-ID einfügen",
     "groupName": "Gruppenname",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "Geteilte Community-Relay-Knoten",
     "relayPoolOnboardingLabel": "Neue Knoten (Beobachtung)",
     "relayPoolOnboardingShort": "Neu",
-    "relayPoolOnboardingDesc": "Neu beigetretene Knoten, vom Premium-Pool getrennt"
+    "relayPoolOnboardingDesc": "Neu beigetretene Knoten, vom Premium-Pool getrennt",
+    "deviceGlobalNameLabel": "Gerätename (überall synchronisiert)",
+    "deviceGlobalNameSyncBadge": "Global synchron",
+    "deviceGlobalNamePlaceholder": "Globalen Gerätenamen eingeben (z. B. Büro-PC)",
+    "deviceGlobalNameHint": "Wird auf allen Clients Ihres Kontos und auf dem Host synchronisiert – kein erneutes Umbenennen nach Login",
+    "saveGlobalNameBtn": "Namen speichern",
+    "deviceGlobalNameSavedToast": "Gerätename auf „{name}“ aktualisiert (überall synchronisiert)",
+    "deviceGlobalNameNeedLogin": "Bitte melden Sie sich an, um Cloud-Gerätenamen zu ändern"
   },
   "stage": {
     "emptyTitle": "Keine aktive Fernanzeige",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "vor {count}m",
     "offlineHoursAgo": "vor {count}h",
     "offlineDaysAgo": "vor {count}T",
-    "remarkBtn": "Notiz",
+    "remarkBtn": "Name / Notiz",
     "setFavoriteBtn": "Favorit",
     "favoritedBtn": "Favorisiert",
     "copyDeviceAddr": "Adresse kopieren",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "Webhook ausgelöst (HTTP {status}), warte auf Host...",
     "wolInlineHostOnline": "Host ist online und bereit.",
     "wolInlineVpnBlockedHint": "Aktives VPN/Proxy blockiert evtl. LAN-Broadcasts.",
-    "wolInlineTroubleshootingTip": "Tipp: 1) VPN aus & ins selbe WLAN; 2) Zweitgerät im LAN als Helfer; 3) WoL im BIOS aktivieren; 4) Alternativ Smart-Plug-Webhook nutzen."
+    "wolInlineTroubleshootingTip": "Tipp: 1) VPN aus & ins selbe WLAN; 2) Zweitgerät im LAN als Helfer; 3) WoL im BIOS aktivieren; 4) Alternativ Smart-Plug-Webhook nutzen.",
+    "deviceRenameModalTitle": "Gerätename & Notiz bearbeiten",
+    "remarkOptionalLabel": "Lokale Notiz (optional, überschreibt Anzeige)",
+    "remarkOverridesGlobalHint": "Falls gesetzt, überschreibt die lokale Notiz den Gerätenamen; zum Anzeigen des globalen Namens leeren"
   },
   "powerWebhook": {
     "entryBtn": "Power-Webhook",

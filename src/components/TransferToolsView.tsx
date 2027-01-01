@@ -1541,11 +1541,21 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       <div className="kr-fm-shell" data-mode={queueMode}>
         <div className="kr-fm-browser" data-side={browserSide}>
           <div className="kr-fm-tabs">
-            <button type="button" aria-pressed={browserSide === "local"} onClick={() => setBrowserSide("local")}>
-              {t("transferQueue.local")}
+            <button
+              type="button"
+              aria-pressed={browserSide === "local"}
+              title={t("transferQueue.local")}
+              onClick={() => setBrowserSide("local")}
+            >
+              <span>{t("transferQueue.local")}</span>
             </button>
-            <button type="button" aria-pressed={browserSide === "remote"} onClick={() => setBrowserSide("remote")}>
-              {t("transferQueue.remote")}{activeHost && " · " + activeHost.host_name}
+            <button
+              type="button"
+              aria-pressed={browserSide === "remote"}
+              title={activeHost ? `${t("transferQueue.remote")} · ${activeHost.host_name}` : t("transferQueue.remote")}
+              onClick={() => setBrowserSide("remote")}
+            >
+              <span>{t("transferQueue.remote")}{activeHost && " · " + activeHost.host_name}</span>
             </button>
           </div>
           <FileBrowserPane

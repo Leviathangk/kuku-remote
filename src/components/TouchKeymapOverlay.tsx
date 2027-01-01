@@ -30,6 +30,7 @@ import {
   computeControlRadiusPx,
   controlPercentToPx,
   hitTestTouchControls,
+  projectStageBoxToOverlayLocal,
   solveEightWayStickMask,
   solveRadialSectorIndex,
   type TouchKeymapBounds,
@@ -314,14 +315,7 @@ export function TouchKeymapOverlay({
     if (!root) return;
     const rootRect = root.getBoundingClientRect();
     const stageRect = stageBoxRef?.current?.getBoundingClientRect();
-    const next = stageRect
-      ? {
-          left: stageRect.left - rootRect.left,
-          top: stageRect.top - rootRect.top,
-          width: stageRect.width,
-          height: stageRect.height,
-        }
-      : { left: 0, top: 0, width: rootRect.width, height: rootRect.height };
+    const next = projectStageBoxToOverlayLocal(rootRect, stageRect, cssRotRef.current);
     setViewportZoneBounds((prev) =>
       prev.left === next.left &&
       prev.top === next.top &&
@@ -334,7 +328,16 @@ export function TouchKeymapOverlay({
 
   useLayoutEffect(() => {
     syncViewportZoneBounds();
-  });
+  }, [
+    syncViewportZoneBounds,
+    visible,
+    controlsVisible,
+    cssRotated90,
+    plan.id,
+    plan.viewportControl.enabled,
+    plan.viewportControl.zone,
+    plan.viewportControl.forbidDirectTouch,
+  ]);
 
   const lockedControlsRef = useRef<Set<string>>(new Set());
   const activePointersRef = useRef<Map<number, ActivePointerBinding>>(new Map());
@@ -500,6 +503,10 @@ export function TouchKeymapOverlay({
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(update);
       ro.observe(el);
+      const stageBoxEl = stageBoxRef?.current;
+      if (stageBoxEl && stageBoxEl !== el) {
+        ro.observe(stageBoxEl);
+      }
       return () => ro.disconnect();
     }
     window.addEventListener("resize", update);

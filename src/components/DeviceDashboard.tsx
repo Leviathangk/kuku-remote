@@ -206,6 +206,7 @@ interface DeviceDashboardProps {
   onShowToast?: (msg: string) => void;
   deviceMetaMap?: DeviceUserMetaMap;
   onSetDeviceRemark?: (deviceId: string, remark: string) => void;
+  onRenameMeshDevice?: (deviceId: string, displayName: string) => Promise<void> | void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
   onOpenPortMapping?: (
@@ -456,6 +457,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onShowToast,
     deviceMetaMap,
     onSetDeviceRemark,
+    onRenameMeshDevice,
     hasWirelessSecondDisplayTarget = false,
     onOpenWirelessSecondDisplay,
     onOpenPortMapping,
@@ -484,6 +486,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [mobileDetail, setMobileDetail] = useState<MobileDeviceSheetTarget | null>(null);
   const [sheetDeleteConfirm, setSheetDeleteConfirm] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
+  const [globalNameDraft, setGlobalNameDraft] = useState("");
+  const [globalNameBusy, setGlobalNameBusy] = useState(false);
   const [endpointDraft, setEndpointDraft] = useState("");
   const [endpointBusy, setEndpointBusy] = useState(false);
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
@@ -599,6 +603,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         : target.kind === "discovered"
         ? target.peer.beacon.host_id
         : target.bookmark.host_id;
+    const origTitle =
+      target.kind === "connected"
+        ? target.host.host_name
+        : target.kind === "cloud"
+        ? target.node.display_name
+        : target.kind === "discovered"
+        ? target.peer.beacon.host_name
+        : target.bookmark.host_name;
+    setGlobalNameDraft(origTitle);
+    setGlobalNameBusy(false);
     setAliasDraft(deviceMetaMap?.[devKey]?.remark ?? deviceAliases[devKey] ?? "");
     setEndpointDraft("");
     setEndpointBusy(false);
@@ -3996,29 +4010,87 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                           </Button>
                         </CollapsibleTrigger>
-                        <CollapsibleContent className="ku-collapsible-body grid gap-2 py-2">
-                          <label className="text-xs text-muted-foreground" htmlFor="ku-device-alias">
-                            {t("hosts.deviceAliasLabel")}
-                          </label>
-                          <div style={{ display: "flex", gap: 8 }}>
-                            <Input
-                              id="ku-device-alias" className="h-10 min-w-0 flex-1"
-                              value={aliasDraft}
-                              maxLength={40}
-                              placeholder={originalName}
-                              onChange={(e) => setAliasDraft(e.target.value)}
-                            />
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                saveAlias(devId, aliasDraft);
-                                onSetDeviceRemark?.(devId, aliasDraft);
-                                triggerHapticSafe("light");
-                                onShowToast?.(t("hosts.deviceAliasSavedToast"));
-                              }}
-                            >
-                              {t("hosts.saveAliasBtn")}
-                            </Button>
+                        <CollapsibleContent className="ku-collapsible-body grid gap-3 py-2">
+                          {Boolean(
+                            onRenameMeshDevice &&
+                              ((account?.signed_in &&
+                                (d.kind === "cloud" ||
+                                  cloudNodes.some((n) => n.device_id === devId))) ||
+                                (account?.device_id && devId === account.device_id) ||
+                                (agentHostStatus?.host_id && devId === agentHostStatus.host_id))
+                          ) && (
+                            <div className="grid gap-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="text-xs font-medium text-foreground" htmlFor="ku-device-global-name">
+                                  {t("hosts.deviceGlobalNameLabel")}
+                                </label>
+                                <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                                  {t("hosts.deviceGlobalNameSyncBadge")}
+                                </Badge>
+                              </div>
+                              <div style={{ display: "flex", gap: 8 }}>
+                                <Input
+                                  id="ku-device-global-name"
+                                  className="h-10 min-w-0 flex-1"
+                                  value={globalNameDraft}
+                                  maxLength={48}
+                                  disabled={globalNameBusy}
+                                  placeholder={originalName}
+                                  onChange={(e) => setGlobalNameDraft(e.target.value)}
+                                />
+                                <Button
+                                  variant="default"
+                                  size="default"
+                                  type="button"
+                                  disabled={
+                                    globalNameBusy ||
+                                    !globalNameDraft.trim() ||
+                                    globalNameDraft.trim() === originalName.trim()
+                                  }
+                                  onClick={() => {
+                                    const next = globalNameDraft.trim();
+                                    if (!next || !onRenameMeshDevice || globalNameBusy) return;
+                                    setGlobalNameBusy(true);
+                                    Promise.resolve(onRenameMeshDevice(devId, next))
+                                      .then(() => {
+                                        triggerHapticSafe("light");
+                                      })
+                                      .catch(() => {})
+                                      .finally(() => setGlobalNameBusy(false));
+                                  }}
+                                >
+                                  {globalNameBusy ? "…" : t("hosts.saveGlobalNameBtn")}
+                                </Button>
+                              </div>
+                              <span className="text-[11px] leading-relaxed text-muted-foreground">
+                                {t("hosts.deviceGlobalNameHint")}
+                              </span>
+                            </div>
+                          )}
+                          <div className="grid gap-1.5">
+                            <label className="text-xs text-muted-foreground" htmlFor="ku-device-alias">
+                              {t("hosts.deviceAliasLabel")}
+                            </label>
+                            <div style={{ display: "flex", gap: 8 }}>
+                              <Input
+                                id="ku-device-alias" className="h-10 min-w-0 flex-1"
+                                value={aliasDraft}
+                                maxLength={40}
+                                placeholder={originalName}
+                                onChange={(e) => setAliasDraft(e.target.value)}
+                              />
+                              <Button variant="outline" size="default"
+                                type="button"
+                                onClick={() => {
+                                  saveAlias(devId, aliasDraft);
+                                  onSetDeviceRemark?.(devId, aliasDraft);
+                                  triggerHapticSafe("light");
+                                  onShowToast?.(t("hosts.deviceAliasSavedToast"));
+                                }}
+                              >
+                                {t("hosts.saveAliasBtn")}
+                              </Button>
+                            </div>
                           </div>
                           {customGroups.length > 0 && (
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

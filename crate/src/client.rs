@@ -10414,14 +10414,17 @@ impl KrpRemoteClient {
     }
 
     /// The capability belongs to this authenticated connection, never to a host ID
-    /// re-used after reconnect. Unknown extensions fall back to legacy behavior.
+    /// re-used after reconnect. Unknown extensions fall back to legacy behavior;
+    /// transient RPC timeouts are left uncached so subsequent uploads can re-probe.
     pub async fn supports_upload_abort(&self) -> bool {
-        *self.upload_abort_supported.get_or_init(|| async {
-            matches!(
-                self.file_transfer_rpc(TransferRequest::Capabilities).await,
-                Ok(KrpRpcMessage::ActionOk { action, .. }) if action == "upload_abort_supported"
-            )
-        }).await
+        self.upload_abort_supported
+            .get_or_try_init(|| async {
+                let res = self.file_transfer_rpc(TransferRequest::Capabilities).await;
+                classify_upload_abort_probe_result(&res)
+            })
+            .await
+            .copied()
+            .unwrap_or(false)
     }
 
     async fn abort_upload(&self, upload_id: String) -> Result<(), String> {
@@ -16188,6 +16191,29 @@ pub(crate) fn decode_video_packet_with_state(
     })
 }
 
+/// Classifies a `TransferRequest::Capabilities` RPC outcome into a cacheable capability
+/// decision (`Ok(true)` / `Ok(false)`) or a transient failure (`Err(())`) that must NOT
+/// be cached by `OnceCell::get_or_try_init`.
+fn classify_upload_abort_probe_result(res: &Result<KrpRpcMessage, String>) -> Result<bool, ()> {
+    match res {
+        Ok(KrpRpcMessage::ActionOk { action, .. }) if action == "upload_abort_supported" => {
+            Ok(true)
+        }
+        Ok(KrpRpcMessage::Error { code, .. })
+            if matches!(
+                code.as_str(),
+                "unsupported_extension" | "scope_denied" | "bad_request" | "unknown_action"
+            ) =>
+        {
+            Ok(false)
+        }
+        // Any other definitive RPC reply from the peer indicates the extension is not supported.
+        Ok(_) => Ok(false),
+        // Transient RPC timeout / transport hiccup: leave uncached so later transfers re-probe.
+        Err(_) => Err(()),
+    }
+}
+
 fn record_pushed_clipboard_slot(slot: &mut (u64, u64, String), text: &str, seq: u64) -> bool {
     if (seq != 0 && slot.1 != seq) || slot.2 != text {
         slot.0 = slot.0.saturating_add(1);
@@ -19543,5 +19569,68 @@ mod tests {
         client.disconnect();
         let _ = shut_tx.send(true);
         let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[tokio::test]
+    async fn classify_upload_abort_probe_result_only_caches_definitive_peer_replies() {
+        let supported = Ok(KrpRpcMessage::ActionOk {
+            action: "upload_abort_supported".into(),
+            detail: String::new(),
+        });
+        assert_eq!(classify_upload_abort_probe_result(&supported), Ok(true));
+
+        for code in [
+            "unsupported_extension",
+            "scope_denied",
+            "bad_request",
+            "unknown_action",
+        ] {
+            let rejected = Ok(KrpRpcMessage::Error {
+                code: code.into(),
+                message: "not supported".into(),
+            });
+            assert_eq!(classify_upload_abort_probe_result(&rejected), Ok(false));
+        }
+
+        let other_action = Ok(KrpRpcMessage::ActionOk {
+            action: "other".into(),
+            detail: String::new(),
+        });
+        assert_eq!(classify_upload_abort_probe_result(&other_action), Ok(false));
+
+        let timeout = Err("remote RPC timed out".to_owned());
+        assert_eq!(classify_upload_abort_probe_result(&timeout), Err(()));
+
+        // Verify OnceCell::get_or_try_init leaves transient timeouts uncached so a later probe
+        // can still cache `true`, while a definitive rejection caches `false`.
+        let cell: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::new();
+        let first = cell
+            .get_or_try_init(|| async { classify_upload_abort_probe_result(&timeout) })
+            .await
+            .copied()
+            .unwrap_or(false);
+        assert!(!first);
+        assert!(!cell.initialized(), "transient timeout must not be cached");
+
+        let second = cell
+            .get_or_try_init(|| async { classify_upload_abort_probe_result(&supported) })
+            .await
+            .copied()
+            .unwrap_or(false);
+        assert!(second);
+        assert_eq!(cell.get(), Some(&true));
+
+        let rejected_cell: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::new();
+        let unsupported = Ok(KrpRpcMessage::Error {
+            code: "unsupported_extension".into(),
+            message: "unknown schema".into(),
+        });
+        let probe = rejected_cell
+            .get_or_try_init(|| async { classify_upload_abort_probe_result(&unsupported) })
+            .await
+            .copied()
+            .unwrap_or(false);
+        assert!(!probe);
+        assert_eq!(rejected_cell.get(), Some(&false));
     }
 }

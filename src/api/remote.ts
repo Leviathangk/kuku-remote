@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
+import { isUnknownTauriCommandError } from "../utils/errorLocalizer";
 import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import type {
   AccountSessionView,
@@ -3330,27 +3331,54 @@ export const remoteApi = {
     });
   },
 
-  controlFileTransfer(transferId: string, action: "pause" | "resume" | "cancel") {
-    return invoke<"paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported">(
-      "control_file_transfer",
-      { transferId, action }
-    );
+  async controlFileTransfer(
+    transferId: string,
+    action: "pause" | "resume" | "cancel"
+  ): Promise<"paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported"> {
+    if (!hasNativeRuntime() || (typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__))) {
+      return "unsupported";
+    }
+    try {
+      return await invoke<
+        "paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported"
+      >("control_file_transfer", { transferId, action });
+    } catch (error) {
+      // An L1 hot-UI bundle can run on an older native Tauri shell predating transfer controls.
+      if (isUnknownTauriCommandError(error, "control_file_transfer")) {
+        return "unsupported";
+      }
+      throw error;
+    }
   },
 
-  async fileTransferCapabilities(hostId: string) {
+  async fileTransferCapabilities(hostId: string): Promise<{ cancelUpload: boolean }> {
+    if (!hasNativeRuntime() || (typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__))) {
+      return { cancelUpload: false };
+    }
     try {
       return await invoke<{ cancelUpload: boolean }>("file_transfer_capabilities", { hostId });
     } catch (error) {
       // An updated UI can still run on a native shell predating transfer controls.
-      if (/file_transfer_capabilities.*not found|unknown command.*file_transfer_capabilities/i.test(String(error))) {
+      if (isUnknownTauriCommandError(error, "file_transfer_capabilities")) {
         return { cancelUpload: false };
       }
       throw error;
     }
   },
 
-  discardStagedFile(path: string): Promise<void> {
-    return invoke<void>("discard_staged_file", { path });
+  async discardStagedFile(path: string): Promise<void> {
+    if (!hasNativeRuntime() || (typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__))) {
+      return undefined;
+    }
+    try {
+      await invoke<void>("discard_staged_file", { path });
+    } catch (error) {
+      // Older native shells running an L1 UI hot-update may not expose `discard_staged_file`.
+      if (isUnknownTauriCommandError(error, "discard_staged_file")) {
+        return undefined;
+      }
+      throw error;
+    }
   },
 
   pushLocalFileToRemote(
@@ -3859,6 +3887,19 @@ export const remoteApi = {
     return invoke<AgentHostStatusView>("set_local_device_name", {
       deviceName: deviceName && deviceName.trim() ? deviceName.trim() : null,
     });
+  },
+
+  renameMeshDevice(
+    deviceId: string,
+    displayName: string
+  ): Promise<{ device_id: string; display_name: string; updated_at_ms: number }> {
+    return invoke<{ device_id: string; display_name: string; updated_at_ms: number }>(
+      "rename_mesh_device",
+      {
+        deviceId: deviceId.trim(),
+        displayName: displayName.trim(),
+      }
+    );
   },
 
   stopAllAgentSessions(reason?: string): Promise<AgentHostStatusView> {
@@ -5401,6 +5442,13 @@ export function isIosClient(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent || "";
   return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+export function isNativeMobilePlatform(): boolean {
+  if (typeof window === "undefined") return false;
+  if (isAndroidClient() || isIosClient()) return true;
+  if (typeof navigator === "undefined") return false;
+  return /openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent || "");
 }
 
 /**

@@ -231,8 +231,8 @@
     "mobileRefresh": "Actualiser",
     "mobileHeading": "Navigation",
     "mobileTools": "Outils de connexion",
-    "mobileDetails": "Nom et groupes",
-    "mobileDetailsSingle": "Nom de l’appareil",
+    "mobileDetails": "Nom, note et groupes",
+    "mobileDetailsSingle": "Nom et note de l’appareil",
     "scanPaste": "Coller un lien QR",
     "scanAlternative": "Coller un lien QR ou ID",
     "groupName": "Nom du groupe",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "Relais partagés de la communauté",
     "relayPoolOnboardingLabel": "Nouveaux nœuds (observation)",
     "relayPoolOnboardingShort": "Nouveau",
-    "relayPoolOnboardingDesc": "Nouveaux nœuds isolés du pool Premium"
+    "relayPoolOnboardingDesc": "Nouveaux nœuds isolés du pool Premium",
+    "deviceGlobalNameLabel": "Nom de l’appareil (synchronisé)",
+    "deviceGlobalNameSyncBadge": "Synchro globale",
+    "deviceGlobalNamePlaceholder": "Nom global de l’appareil (ex. PC Bureau)",
+    "deviceGlobalNameHint": "Synchronisé sur tous les clients du compte et sur l’hôte lui-même, même après reconnexion",
+    "saveGlobalNameBtn": "Enregistrer",
+    "deviceGlobalNameSavedToast": "Nom de l’appareil mis à jour : « {name} » (synchronisé)",
+    "deviceGlobalNameNeedLogin": "Connectez-vous pour renommer un appareil synchronisé"
   },
   "stage": {
     "emptyTitle": "Aucun écran distant actif",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "il y a {count}m",
     "offlineHoursAgo": "il y a {count}h",
     "offlineDaysAgo": "il y a {count}j",
-    "remarkBtn": "Note",
+    "remarkBtn": "Nom / Note",
     "setFavoriteBtn": "Favori",
     "favoritedBtn": "Favori ✓",
     "copyDeviceAddr": "Copier l’adresse",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "Webhook envoyé (HTTP {status}), en attente…",
     "wolInlineHostOnline": "Hôte en ligne et prêt.",
     "wolInlineVpnBlockedHint": "VPN/proxy actif susceptible de bloquer le broadcast WoL.",
-    "wolInlineTroubleshootingTip": "Conseils : coupez le VPN, gardez un pair du même compte en ligne sur le LAN, activez WoL dans le BIOS, ou configurez un webhook prise connectée."
+    "wolInlineTroubleshootingTip": "Conseils : coupez le VPN, gardez un pair du même compte en ligne sur le LAN, activez WoL dans le BIOS, ou configurez un webhook prise connectée.",
+    "deviceRenameModalTitle": "Modifier le nom et la note",
+    "remarkOptionalLabel": "Note locale (optionnelle, remplace l’affichage)",
+    "remarkOverridesGlobalHint": "Lorsqu’elle est définie, la note locale remplace le nom global ; effacez-la pour afficher le nom global"
   },
   "powerWebhook": {
     "entryBtn": "Webhook alim.",

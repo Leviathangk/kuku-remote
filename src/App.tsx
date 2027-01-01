@@ -4097,6 +4097,86 @@ export default function App() {
     }, 4000);
   }, []);
 
+  const handleRenameMeshDevice = useCallback(
+    async (deviceId: string, displayName: string) => {
+      const cleanId = deviceId.trim();
+      const cleanName = displayName.trim().slice(0, 48);
+      if (!cleanId || !cleanName) return;
+      const selfId =
+        accountLatestRef.current?.device_id?.trim() ||
+        selfDeviceIdRef.current?.trim() ||
+        "";
+      const isSelf = Boolean(selfId && cleanId === selfId);
+      const isSignedIn = Boolean(accountLatestRef.current?.signed_in);
+      let finalName = cleanName;
+      if (isSignedIn) {
+        try {
+          const resp = await remoteApi.renameMeshDevice(cleanId, cleanName);
+          finalName = (resp?.display_name || cleanName).trim() || cleanName;
+        } catch (err) {
+          const msg = String(err ?? "");
+          if (
+            isSelf &&
+            (msg.includes("rename_mesh_device") ||
+              msg.toLowerCase().includes("unknown command") ||
+              msg.toLowerCase().includes("not found"))
+          ) {
+            const st = await remoteApi.setLocalDeviceName(cleanName);
+            setAgentHostStatus(st);
+            finalName = st.host_name || cleanName;
+          } else {
+            showToast(localizeRemoteError(err, t));
+            throw err;
+          }
+        }
+      } else if (isSelf) {
+        const st = await remoteApi.setLocalDeviceName(cleanName);
+        setAgentHostStatus(st);
+        finalName = st.host_name || cleanName;
+      } else {
+        const errMsg = t("hosts.deviceGlobalNameNeedLogin");
+        showToast(errMsg);
+        throw new Error(errMsg);
+      }
+
+      if (officialCloudNodesRef.current.some((n) => n.device_id === cleanId)) {
+        const updatedOfficial = officialCloudNodesRef.current.map((n) =>
+          n.device_id === cleanId ? { ...n, display_name: finalName } : n
+        );
+        applyCloudNodeSources({ official: updatedOfficial });
+      }
+      setHosts((prev) =>
+        prev.map((h) =>
+          h.host_id === cleanId && h.host_name !== finalName
+            ? { ...h, host_name: finalName }
+            : h
+        )
+      );
+      setBookmarks((prev) =>
+        dedupeBookmarks(
+          prev.map((b) =>
+            b.host_id === cleanId && b.host_name !== finalName
+              ? { ...b, host_name: finalName }
+              : b
+          )
+        )
+      );
+      setRetainedStage((prev) => {
+        if (!prev || prev.host.host_id !== cleanId || prev.host.host_name === finalName) {
+          return prev;
+        }
+        return { ...prev, host: { ...prev.host, host_name: finalName } };
+      });
+      if (isSelf) {
+        setAgentHostStatus((prev) =>
+          prev && prev.host_name !== finalName ? { ...prev, host_name: finalName } : prev
+        );
+      }
+      showToast(t("hosts.deviceGlobalNameSavedToast", { name: finalName }));
+    },
+    [applyCloudNodeSources, showToast, t]
+  );
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const consumeVerifiedHotUiToast = (fallbackVersion?: string) => {
@@ -4427,6 +4507,7 @@ export default function App() {
     let unlistenUiPrefs: (() => void) | undefined;
     let unlistenSsoApproved: (() => void) | undefined;
     let unlistenCloudNodes: (() => void) | undefined;
+    let unlistenHostStatus: (() => void) | undefined;
     let unlistenConnectedHosts: (() => void) | undefined;
     let unlistenCaptureReauth: (() => void) | undefined;
     let unlistenSshFallbacks: (() => void) | undefined;
@@ -4699,6 +4780,17 @@ export default function App() {
           if (trimmed) nameMap.set(n.device_id, trimmed);
         }
         if (nameMap.size > 0) {
+          const selfId = selfDeviceIdRef.current;
+          if (selfId) {
+            const selfNextName = nameMap.get(selfId);
+            if (selfNextName) {
+              setAgentHostStatus((prev) =>
+                prev && prev.host_name !== selfNextName
+                  ? { ...prev, host_name: selfNextName }
+                  : prev
+              );
+            }
+          }
           setHosts((prev) =>
             prev.map((h) => {
               const nextName = nameMap.get(h.host_id);
@@ -4722,6 +4814,13 @@ export default function App() {
         }
       }).then((fn) => {
         unlistenCloudNodes = fn;
+      });
+      void listen<AgentHostStatusView>("agent-host-status-updated", (ev) => {
+        if (ev.payload && typeof ev.payload === "object") {
+          setAgentHostStatus(ev.payload);
+        }
+      }).then((fn) => {
+        unlistenHostStatus = fn;
       });
     }
     void listen("connected-hosts-updated", () => {
@@ -4757,6 +4856,7 @@ export default function App() {
       unlistenUiPrefs?.();
       unlistenSsoApproved?.();
       unlistenCloudNodes?.();
+      unlistenHostStatus?.();
       unlistenConnectedHosts?.();
       unlistenCaptureReauth?.();
       unlistenSshFallbacks?.();
@@ -7930,12 +8030,19 @@ export default function App() {
       return;
     }
     if (!activeHostConnected || !activeTargetId) {
+      delete hostMutedByHostRef.current[activeHostId];
       delete hostMuteAutoAppliedKeyRef.current[activeHostId];
-      setHostMuted(Boolean(hostMutedByHostRef.current[activeHostId]));
+      setHostMuted(false);
       return;
     }
+    const targetKind = activeTarget?.capabilities.node_kind;
+    const isMobileMuteUnsupported =
+      targetKind === "android_device" ||
+      targetKind === "harmony_os_mobile" ||
+      /(android|ios|harmony)/i.test(activeHost?.host_platform ?? "");
     const isScreenStageActive =
-      activeTarget?.capabilities.node_kind !== "linux_server" &&
+      targetKind !== "linux_server" &&
+      !isMobileMuteUnsupported &&
       activeTargetNativeW > 0 &&
       (windowView.kind === "vm" || activeSection === "stage");
     if (!isScreenStageActive) return;
@@ -7952,11 +8059,18 @@ export default function App() {
       setHostMuted(true);
       void remoteApi
         .sendRemoteKeyCombo(activeHostId, activeTargetId, "host_mute_on")
-        .catch((e) => showToast(localizeRemoteError(e, t)));
+        .catch((e) => {
+          hostMutedByHostRef.current[activeHostId] = false;
+          if (selectedHostIdRef.current === activeHostId) {
+            setHostMuted(false);
+          }
+          showToast(localizeRemoteError(e, t));
+        });
     }
   }, [
     activeHostId,
     activeHostConnected,
+    activeHost?.host_platform,
     activeTargetId,
     activeTarget?.capabilities.node_kind,
     activeTargetNativeW,
@@ -21982,11 +22096,15 @@ export default function App() {
       if (closingDesktop && hostPrivacy.lockHostOnExit && !isAndroidTarget) {
         void remoteApi.sendRemoteKeyCombo(hostId, tid, "lock_screen").catch(() => {});
       }
-      if (closingDesktop && isCurrentHost && restoreSoundOnExit && hostMuted) {
-        void remoteApi.sendRemoteKeyCombo(hostId, tid, "host_mute_off").catch(() => {});
+      if (closingDesktop) {
+        if (isCurrentHost && restoreSoundOnExit && hostMuted) {
+          void remoteApi.sendRemoteKeyCombo(hostId, tid, "host_mute_off").catch(() => {});
+        }
         delete hostMutedByHostRef.current[hostId];
         delete hostMuteAutoAppliedKeyRef.current[hostId];
-        setHostMuted(false);
+        if (isCurrentHost) {
+          setHostMuted(false);
+        }
       }
       const wasBlackoutActive =
         Boolean(blackoutActiveByHostRef.current[hostId]) ||
@@ -22284,10 +22402,10 @@ export default function App() {
             void remoteApi
               .sendRemoteKeyCombo(entry.hostId, entry.targetId, "host_mute_off")
               .catch(() => {});
-            delete hostMutedByHostRef.current[entry.hostId];
-            delete hostMuteAutoAppliedKeyRef.current[entry.hostId];
-            setHostMuted(false);
           }
+          delete hostMutedByHostRef.current[entry.hostId];
+          delete hostMuteAutoAppliedKeyRef.current[entry.hostId];
+          setHostMuted(false);
           const wasBlackoutActive =
             Boolean(blackoutActiveByHostRef.current[entry.hostId]) || blackoutEnabled;
           blackoutActiveByHostRef.current[entry.hostId] = false;
@@ -30470,6 +30588,7 @@ export default function App() {
           themePrefs={themePrefs}
           deviceMetaMap={deviceMetaMap}
           onSetDeviceRemark={setDeviceRemark}
+          onRenameMeshDevice={handleRenameMeshDevice}
           onToggleDeviceFavorite={toggleDeviceFavorite}
           onOpenChangelog={() => {
             setAboutInitialCategory(undefined);
@@ -31077,6 +31196,7 @@ export default function App() {
                 onDisconnectAllHosts={handleDisconnectAllHosts}
                 deviceMetaMap={deviceMetaMap}
                 onSetDeviceRemark={setDeviceRemark}
+                onRenameMeshDevice={handleRenameMeshDevice}
                 onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
                   handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "hosts.deviceRemovedToast")
                 }

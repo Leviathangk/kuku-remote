@@ -231,8 +231,8 @@
     "mobileRefresh": "Atualizar dispositivos",
     "mobileHeading": "Navegação",
     "mobileTools": "Ferramentas de conexão",
-    "mobileDetails": "Nome e grupos",
-    "mobileDetailsSingle": "Nome do dispositivo",
+    "mobileDetails": "Nome, nota e grupos",
+    "mobileDetailsSingle": "Nome e nota do dispositivo",
     "scanPaste": "Colar link QR",
     "scanAlternative": "Cole um link QR ou ID",
     "groupName": "Nome do grupo",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "Relays compartilhados da comunidade",
     "relayPoolOnboardingLabel": "Novos nós (observação)",
     "relayPoolOnboardingShort": "Novo",
-    "relayPoolOnboardingDesc": "Novos nós separados do pool Premium"
+    "relayPoolOnboardingDesc": "Novos nós separados do pool Premium",
+    "deviceGlobalNameLabel": "Nome do dispositivo (sincronizado)",
+    "deviceGlobalNameSyncBadge": "Sincronizado",
+    "deviceGlobalNamePlaceholder": "Nome global do dispositivo (ex.: PC Escritório)",
+    "deviceGlobalNameHint": "Sincronizado em todos os clientes da sua conta e no próprio host, sem renomear a cada login",
+    "saveGlobalNameBtn": "Salvar nome",
+    "deviceGlobalNameSavedToast": "Nome atualizado para \"{name}\" (sincronizado)",
+    "deviceGlobalNameNeedLogin": "Faça login na conta para renomear dispositivos sincronizados"
   },
   "stage": {
     "emptyTitle": "Nenhuma tela remota ativa",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "há {count}min",
     "offlineHoursAgo": "há {count}h",
     "offlineDaysAgo": "há {count}d",
-    "remarkBtn": "Nota",
+    "remarkBtn": "Nome / Nota",
     "setFavoriteBtn": "Favoritar",
     "favoritedBtn": "Favorito",
     "copyDeviceAddr": "Copiar endereço",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "Webhook acionado (HTTP {status}), aguardando host ficar online...",
     "wolInlineHostOnline": "Host online e pronto para conectar.",
     "wolInlineVpnBlockedHint": "VPN / proxy (TUN) ativa pode estar bloqueando broadcast LAN WoL (0 pacotes locais). Desative VPN / proxy ou mantenha outro disp. na LAN.",
-    "wolInlineTroubleshootingTip": "Dica: 1) Desative VPN/proxy no celular e conecte no Wi-Fi do host; 2) Mantenha outro dispositivo da mesma conta online na LAN (NAS, mini-PC ou celular); 3) Ative PCI-E/LAN Wake-on-LAN e desative ErP na BIOS; 4) Sem auxiliar LAN, configure tomada inteligente + recuperação de energia AC na BIOS em \"Mais -> Webhook de energia\"."
+    "wolInlineTroubleshootingTip": "Dica: 1) Desative VPN/proxy no celular e conecte no Wi-Fi do host; 2) Mantenha outro dispositivo da mesma conta online na LAN (NAS, mini-PC ou celular); 3) Ative PCI-E/LAN Wake-on-LAN e desative ErP na BIOS; 4) Sem auxiliar LAN, configure tomada inteligente + recuperação de energia AC na BIOS em \"Mais -> Webhook de energia\".",
+    "deviceRenameModalTitle": "Editar nome e nota do dispositivo",
+    "remarkOptionalLabel": "Nota local (opcional, substitui a exibição)",
+    "remarkOverridesGlobalHint": "Quando definida, a nota local substitui o nome global; limpe-a para exibir o nome global"
   },
   "powerWebhook": {
     "entryBtn": "Webhook energia",

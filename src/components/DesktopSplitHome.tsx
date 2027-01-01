@@ -121,6 +121,7 @@ export interface DesktopSplitHomeProps {
   themePrefs: ThemePreferencesV2;
   deviceMetaMap: DeviceUserMetaMap;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
+  onRenameMeshDevice?: (deviceId: string, displayName: string) => Promise<void> | void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelog?: () => void;
   announcementsButton: ReactNode;
@@ -395,6 +396,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     themePrefs,
     deviceMetaMap,
     onSetDeviceRemark,
+    onRenameMeshDevice,
     onToggleDeviceFavorite,
     onOpenChangelog,
     onStartControlWithRecording,
@@ -482,6 +484,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     rawTitle: string;
     draft: string;
   } | null>(null);
+  const [mgrGlobalNameDraft, setMgrGlobalNameDraft] = useState("");
+  const [mgrRenameBusy, setMgrRenameBusy] = useState(false);
   const [endpointDraft, setEndpointDraft] = useState("");
   const [endpointBusy, setEndpointBusy] = useState(false);
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
@@ -544,7 +548,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   useEffect(() => {
     setEndpointDraft("");
     setEndpointBusy(false);
-  }, [mgrRemarkModal?.deviceId]);
+    setMgrGlobalNameDraft(mgrRemarkModal?.rawTitle ?? "");
+    setMgrRenameBusy(false);
+  }, [mgrRemarkModal?.deviceId, mgrRemarkModal?.rawTitle]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -2852,6 +2858,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onOpenFolderMapping={onOpenFolderMapping}
                       folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
                       onSetDeviceRemark={onSetDeviceRemark}
+                      onRenameMeshDevice={onRenameMeshDevice}
                       onToggleDeviceFavorite={onToggleDeviceFavorite}
                       onOpenChangelogModal={() => {
                         if (onOpenChangelog) {
@@ -3832,17 +3839,99 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             .catch(() => {})
             .finally(() => setEndpointBusy(false));
         };
+        const isCloudModalDevice = Boolean(
+          account?.signed_in && cloudNodes.some((n) => n.device_id === endpointHostId)
+        );
+        const isSelfModalDevice = Boolean(
+          (account?.device_id && endpointHostId === account.device_id) ||
+            (agentHostStatus?.host_id && endpointHostId === agentHostStatus.host_id)
+        );
+        const canGlobalRename = Boolean(
+          onRenameMeshDevice && (isCloudModalDevice || isSelfModalDevice)
+        );
+        const currentSavedRemark = (deviceMetaMap[mgrRemarkModal.deviceId]?.remark ?? "").trim();
+        const submitModalChanges = async () => {
+          if (mgrRenameBusy) return;
+          const nextGlobalName = mgrGlobalNameDraft.trim();
+          const globalChanged =
+            canGlobalRename && Boolean(nextGlobalName) && nextGlobalName !== endpointHostName.trim();
+          const remarkChanged = mgrRemarkModal.draft.trim() !== currentSavedRemark;
+          if (globalChanged && onRenameMeshDevice) {
+            setMgrRenameBusy(true);
+            try {
+              await onRenameMeshDevice(endpointHostId, nextGlobalName);
+            } catch {
+              setMgrRenameBusy(false);
+              return;
+            }
+            setMgrRenameBusy(false);
+          }
+          if (remarkChanged) {
+            onSetDeviceRemark(mgrRemarkModal.deviceId, mgrRemarkModal.draft);
+          }
+          setMgrRemarkModal(null);
+        };
         return (
-          <Dialog open onOpenChange={open=>{if(!open)setMgrRemarkModal(null)}}>
+          <Dialog open onOpenChange={open=>{if(!open && !mgrRenameBusy)setMgrRemarkModal(null)}}>
             <DialogContent showCloseButton={false}>
-              <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
-                <DialogDescription>{mgrRemarkModal.rawTitle}</DialogDescription></DialogHeader>
-              <form className="grid gap-4" onSubmit={e=>{
-                e.preventDefault();onSetDeviceRemark(mgrRemarkModal.deviceId,mgrRemarkModal.draft);setMgrRemarkModal(null);
-              }}>
-                <Input maxLength={48} autoFocus value={mgrRemarkModal.draft} aria-label={t("bento.remarkModalTitle")}
-                  placeholder={t("bento.remarkPlaceholder")}
-                  onChange={e=>setMgrRemarkModal({...mgrRemarkModal,draft:e.target.value})} />
+              <DialogHeader>
+                <DialogTitle>
+                  {canGlobalRename ? t("bento.deviceRenameModalTitle") : t("bento.remarkModalTitle")}
+                </DialogTitle>
+                <DialogDescription>{endpointHostName}</DialogDescription>
+              </DialogHeader>
+              <form
+                className="grid gap-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitModalChanges();
+                }}
+              >
+                {canGlobalRename && (
+                  <div className="grid gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-foreground" htmlFor="ku-mgr-global-name">
+                        {t("hosts.deviceGlobalNameLabel")}
+                      </label>
+                      <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                        {t("hosts.deviceGlobalNameSyncBadge")}
+                      </Badge>
+                    </div>
+                    <Input
+                      id="ku-mgr-global-name"
+                      maxLength={48}
+                      autoFocus
+                      disabled={mgrRenameBusy}
+                      value={mgrGlobalNameDraft}
+                      aria-label={t("hosts.deviceGlobalNameLabel")}
+                      placeholder={t("hosts.deviceGlobalNamePlaceholder")}
+                      onChange={(e) => setMgrGlobalNameDraft(e.target.value)}
+                    />
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {t("hosts.deviceGlobalNameHint")}
+                    </p>
+                  </div>
+                )}
+                <div className="grid gap-1.5">
+                  <label className="text-xs font-semibold text-muted-foreground" htmlFor="ku-mgr-local-remark">
+                    {canGlobalRename ? t("bento.remarkOptionalLabel") : t("bento.remarkModalTitle")}
+                  </label>
+                  <Input
+                    id="ku-mgr-local-remark"
+                    maxLength={48}
+                    autoFocus={!canGlobalRename}
+                    disabled={mgrRenameBusy}
+                    value={mgrRemarkModal.draft}
+                    aria-label={t("bento.remarkModalTitle")}
+                    placeholder={t("bento.remarkPlaceholder")}
+                    onChange={(e) => setMgrRemarkModal({ ...mgrRemarkModal, draft: e.target.value })}
+                  />
+                  {canGlobalRename && (mgrRemarkModal.draft.trim() || currentSavedRemark) && (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {t("bento.remarkOverridesGlobalHint")}
+                    </p>
+                  )}
+                </div>
                 {onUpdateHostEndpoints && Boolean(endpointHostId) && (
                   <div className="grid gap-2 border-t pt-3">
                     <div className="text-xs font-semibold text-muted-foreground">
@@ -3960,8 +4049,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         : t("sshFallback.configShortBtn")}
                     </Button>
                   )}
-                  <Button type="button" variant="outline" onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
-                  <Button type="submit">{t("bento.saveBtn")}</Button>
+                  <Button type="button" variant="outline" disabled={mgrRenameBusy} onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
+                  <Button type="submit" disabled={mgrRenameBusy}>{mgrRenameBusy ? "…" : t("bento.saveBtn")}</Button>
                 </DialogFooter>
               </form>
             </DialogContent>

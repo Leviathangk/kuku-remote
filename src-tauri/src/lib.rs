@@ -3565,6 +3565,13 @@ fn run_gui_app() {
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
 
+            if !is_crash_dialog {
+                let sweep_data_dir = data_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    file_transfer::sweep_stale_transfer_staging_dir(&sweep_data_dir);
+                });
+            }
+
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             crate::desktop_host::startup_recover_host_cursor_cloak();
             #[cfg(target_os = "linux")]
@@ -4101,6 +4108,7 @@ fn run_gui_app() {
             cloud_commands::create_device_enroll_token,
             commands::expire_temporary_session,
             cloud_commands::remote_sign_out_desktop_device,
+            cloud_commands::rename_mesh_device,
             cloud_commands::refresh_cloud_session,
             cloud_commands::update_account_profile,
             cloud_commands::change_cloud_password,

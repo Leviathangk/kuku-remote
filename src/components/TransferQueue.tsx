@@ -15,7 +15,11 @@ import {
   usePendingBatchDispatches,
   type FileTransferJobAction,
 } from "../utils/fileTransferStore";
-import { getTransferLocation, revealTransferLocation } from "../utils/transferLocation";
+import {
+  canRevealLocalTransferLocation,
+  getTransferLocation,
+  revealTransferLocation,
+} from "../utils/transferLocation";
 import { DecisionDialog } from "./DecisionDialog";
 import { Button } from "./ui/button";
 
@@ -107,7 +111,10 @@ export function TransferSplitter({ label }: { label: string }) {
       }}
       onPointerMove={(e) => {
         if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-        const bounds = e.currentTarget.parentElement!.getBoundingClientRect();
+        const parent = e.currentTarget.parentElement;
+        if (!parent) return;
+        const bounds = parent.getBoundingClientRect();
+        if (!bounds.height) return;
         setHeight(100 * (e.clientY - bounds.top - dragOffset.current) / bounds.height);
       }}
       onLostPointerCapture={rememberHeight}
@@ -215,10 +222,13 @@ function DownloadContents({ job, t }: { job: FileTransferJob; t: Translate }) {
 
 interface RowProps {
   t: Translate;
+  showLocalLocation: boolean;
   onLocate: (job: FileTransferJob) => void;
 }
 
-function LocationButton({ job, directory = getTransferLocation(job), onLocate, t }: RowProps & {
+function LocationButton({ job, directory = getTransferLocation(job), onLocate, t }: {
+  t: Translate;
+  onLocate: (job: FileTransferJob) => void;
   job: FileTransferJob;
   directory?: string;
 }) {
@@ -248,12 +258,24 @@ function TransferDetails({ job, size, t, onClose }: {
   const remotePath = upload ? job.toPath : job.fromPath;
   return (
     <div className="kr-tq-inspect" ref={ref}>
-      <div>
-        <strong>{job.fileName}</strong> · {size}
-        <div>{t("transferQueue.local")}　{localPath}</div>
-        <div>{job.hostName || job.hostId || t("transferQueue.remote")}　{remotePath}</div>
+      <div className="kr-tq-inspect-body">
+        <div>
+          <strong>{job.fileName}</strong> · {size}
+        </div>
+        {localPath && (
+          <div className="kr-tq-detail-row">
+            <span className="kr-tq-detail-label">{t("transferQueue.local")}</span>
+            <span className="kr-tq-detail-value">{localPath}</span>
+          </div>
+        )}
+        {remotePath && (
+          <div className="kr-tq-detail-row">
+            <span className="kr-tq-detail-label">{job.hostName || job.hostId || t("transferQueue.remote")}</span>
+            <span className="kr-tq-detail-value">{remotePath}</span>
+          </div>
+        )}
         {job.detail && job.detail !== localPath && job.detail !== remotePath && (
-          <div data-status={job.status}>{job.detail}</div>
+          <div className="kr-tq-detail-note" data-status={job.status}>{job.detail}</div>
         )}
       </div>
       <QueueButton icon={X} label={t("common.close")} onClick={onClose} />
@@ -261,7 +283,7 @@ function TransferDetails({ job, size, t, onClose }: {
   );
 }
 
-const TransferRow = memo(function TransferRow({ job, t, onLocate, onDetails, selected }: RowProps & {
+const TransferRow = memo(function TransferRow({ job, t, showLocalLocation, onLocate, onDetails, selected }: RowProps & {
   job: FileTransferJob;
   onDetails: (id?: string) => void;
   selected: boolean;
@@ -276,7 +298,7 @@ const TransferRow = memo(function TransferRow({ job, t, onLocate, onDetails, sel
   const pending = job.status === "pausing" || job.status === "cancelling";
   const paused = job.status === "paused";
   const percent = Math.max(0, Math.min(100, Math.round(job.percent ?? 0)));
-  const directory = getTransferLocation(job);
+  const directory = showLocalLocation ? getTransferLocation(job) : "";
   const size = job.isDirectory && !job.totalBytes ? "—" : formatBytes(job.totalBytes || job.sizeBytes);
   const available = (action: FileTransferJobAction) => canControlFileTransferJob(job, action);
   const control = (action: FileTransferJobAction) => controlFileTransferJobs([job.id], action);
@@ -315,6 +337,9 @@ const TransferRow = memo(function TransferRow({ job, t, onLocate, onDetails, sel
             {job.status === "running" && job.speedBps && job.speedBps > 0 ? <small>{formatBytes(job.speedBps)}/s</small> : null}
           </div>
           {!finished && <TransferProgress percent={percent} label={job.fileName} />}
+          {job.status === "error" && job.detail && (
+            <small className="kr-tq-error-detail" title={job.detail}>{job.detail}</small>
+          )}
           {totalFiles > 0 && (
             <small>{t("transferQueue.folderProgress", {
               done: job.status === "done" ? totalFiles : job.folderDone ?? 0,
@@ -323,7 +348,9 @@ const TransferRow = memo(function TransferRow({ job, t, onLocate, onDetails, sel
           )}
         </div>
         <span className="kr-tq-size">{size}</span>
-        <span className="kr-tq-local" title={directory || t("transferQueue.noLocation")}>{directory || "—"}</span>
+        {showLocalLocation && (
+          <span className="kr-tq-local" title={directory || t("transferQueue.noLocation")}>{directory || "—"}</span>
+        )}
         <div className="kr-tq-actions">
           {finished && job.status !== "done" && (
             <QueueButton icon={RotateCcw} label={t("transferQueue.retry")} tone="main"
@@ -337,7 +364,7 @@ const TransferRow = memo(function TransferRow({ job, t, onLocate, onDetails, sel
               disabled={!available("pause")} onClick={() => control("pause")}
               hint={job.pauseUnsupported ? t("transferQueue.unsupported") : undefined} />
           ))}
-          <LocationButton t={t} job={job} directory={directory} onLocate={onLocate} />
+          {showLocalLocation && <LocationButton t={t} job={job} directory={directory} onLocate={onLocate} />}
           {finished ? (
             <QueueButton icon={Trash2} label={t("transferQueue.remove")} tone="danger"
               disabled={!available("remove")} onClick={() => control("remove")} />
@@ -364,7 +391,7 @@ interface CancelRequest {
   hostId?: string;
 }
 
-function GroupRow({ group, t, onLocate, onCancel, allHosts, children }: RowProps & {
+function GroupRow({ group, t, showLocalLocation, onLocate, onCancel, allHosts, children }: RowProps & {
   group: QueueGroup;
   onCancel: (target: CancelRequest) => void;
   allHosts: boolean;
@@ -414,7 +441,7 @@ function GroupRow({ group, t, onLocate, onCancel, allHosts, children }: RowProps
             onClick={() => controlFileTransferJobs(resumeIds, "resume")} />}
           {retryIds.length > 0 && <QueueButton icon={RotateCcw} label={t("batchPush.queueRetryBtn")} tone="main"
             onClick={() => controlFileTransferJobs(retryIds, "retry")} />}
-          {!batchId && sample.folderPath && (
+          {showLocalLocation && !batchId && sample.folderPath && (
             <LocationButton job={{ ...sample, localPath: sample.folderPath, isDirectory: true }} t={t} onLocate={onLocate} />
           )}
           {canCancel && <QueueButton icon={X} label={t("batchPush.queueCancelBtn")} tone="danger"
@@ -489,6 +516,7 @@ function CancelDialog({ request, jobs, allHosts, onClose, t }: {
 
 export function TransferQueue({ t, hostId, mode, scope, onChangeMode, onChangeScope, onShowToast }: TransferQueueProps) {
   const jobs = useFileTransferJobs();
+  const showLocalLocation = canRevealLocalTransferLocation();
   const activeScope = hostId ? scope : "all";
   const dispatches = usePendingBatchDispatches();
   const preparing = activeScope === "all" && dispatches > 0;
@@ -521,20 +549,20 @@ export function TransferQueue({ t, hostId, mode, scope, onChangeMode, onChangeSc
   const renderEntries = (entries: (FileTransferJob | QueueGroup)[]): ReactNode => entries.map((entry) => {
     if ("jobs" in entry) {
       return (
-        <GroupRow key={entry.key} group={entry} t={t} onLocate={locate}
+        <GroupRow key={entry.key} group={entry} t={t} showLocalLocation={showLocalLocation} onLocate={locate}
           allHosts={activeScope === "all"} onCancel={setCancelRequest}>
           {() => renderEntries(entry.batchId ? groupJobs(entry.jobs, true) : entry.jobs)}
         </GroupRow>
       );
     }
     return (
-      <TransferRow key={entry.id} job={entry} t={t} onLocate={locate}
+      <TransferRow key={entry.id} job={entry} t={t} showLocalLocation={showLocalLocation} onLocate={locate}
         selected={entry.id === detailsId} onDetails={setDetailsId} />
     );
   });
 
   return (
-    <section className="kr-tq" aria-label={t("drawer.fmQueueTitle")}>
+    <section className={showLocalLocation ? "kr-tq" : "kr-tq kr-tq-no-local"} aria-label={t("drawer.fmQueueTitle")}>
       <div className="kr-tq-toolbar">
         <div className="kr-tq-headline">
           <button type="button" className="kr-tq-toggle" aria-expanded={!collapsed} aria-controls={listId}
@@ -577,7 +605,7 @@ export function TransferQueue({ t, hostId, mode, scope, onChangeMode, onChangeSc
           <span>{t("transferQueue.filename")}</span>
           <span>{t("transferQueue.status")}</span>
           <span className="kr-tq-size">{t("drawer.fmColSize")}</span>
-          <span className="kr-tq-local">{t("transferQueue.localDir")}</span>
+          {showLocalLocation && <span className="kr-tq-local">{t("transferQueue.localDir")}</span>}
           <span className="kr-tq-actions">{t("transferQueue.actions")}</span>
         </div>
         {preparing && <div className="kr-tq-preparing" role="status">{t("transferQueue.pending", { count: dispatches })}</div>}

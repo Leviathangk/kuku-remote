@@ -61,6 +61,17 @@ export function parseHostKeyChangedError(err: unknown): HostKeyChangedInfo | nul
   return { hostId: m[1], oldFp: m[2], newFp: m[3] };
 }
 
+export function isUnknownTauriCommandError(err: unknown, command: string): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const escaped = command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (
+    new RegExp(`command\\s+['"\`]?${escaped}['"\`]?\\s+not\\s+found`, "i").test(raw) ||
+    new RegExp(`unknown\\s+command\\b[^\\n]*\\b${escaped}\\b`, "i").test(raw) ||
+    new RegExp(`\\b${escaped}['"\`]?\\s+(?:is\\s+)?not\\s+found`, "i").test(raw) ||
+    new RegExp(`\\b${escaped}\\b[^\\n]*command\\s+not\\s+found`, "i").test(raw)
+  );
+}
+
 export function isPermissionDeniedError(err: unknown): boolean {
   const raw = String(err ?? "");
   return /PERMISSION_DENIED|permission denied|access is denied|operation not permitted|os error 13|os error 5|\u62d2\u7edd\u8bbf\u95ee|\u6743\u9650\u4e0d\u8db3/i.test(
@@ -98,7 +109,11 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw === "file_transfer_control_unavailable") return t("transferQueue.controlUnavailable");
   if (raw.startsWith("upload_commit:")) {
     const reason = raw.slice("upload_commit:".length).trim();
-    if (/timed out|timeout|closed|disconnect|connection reset|broken pipe/i.test(reason)) {
+    if (
+      /timed out|timeout|closed|disconnect|not connected|connection reset|connection aborted|broken pipe|early eof/i.test(
+        reason
+      )
+    ) {
       return t("transferQueue.commitUnknown");
     }
     return reason || t("errors.genericOperationFailed");

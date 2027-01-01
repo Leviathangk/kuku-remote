@@ -587,7 +587,50 @@ impl KuKuLiteApp {
             #[cfg(feature = "cloud")]
             LiteMsg::SessionMaintenanceIdle => {}
             #[cfg(feature = "cloud")]
-            LiteMsg::MeshNodes(Ok(nodes)) => self.state.mesh_nodes = nodes,
+            LiteMsg::MeshNodes(Ok(nodes)) => {
+                if ops::sync_self_device_name_from_cloud_nodes(&self.state.backend, &nodes) {
+                    let st = ops::get_agent_host_status_inner(&self.state.backend);
+                    self.state.device_name_input = st.host_name.clone();
+                    self.state.apply_host_status(st);
+                }
+                self.state.mesh_nodes = nodes;
+            }
+            #[cfg(feature = "cloud")]
+            LiteMsg::MeshDeviceRenamed(Ok(resp)) => {
+                self.state.set_busy("rename_device", false);
+                for n in &mut self.state.mesh_nodes {
+                    if n.device_id == resp.device_id {
+                        n.display_name = resp.display_name.clone();
+                        if resp.updated_at_ms > 0 {
+                            n.set_display_name_updated_at_ms(resp.updated_at_ms);
+                        }
+                    }
+                }
+                for sess in &mut self.state.remote_sessions {
+                    if sess.host_id == resp.device_id {
+                        sess.host_name = resp.display_name.clone();
+                    }
+                }
+                if resp.device_id == self.state.backend.device_id {
+                    self.state.device_name_input = resp.display_name.clone();
+                    let st = ops::get_agent_host_status_inner(&self.state.backend);
+                    self.state.apply_host_status(st);
+                }
+                let msg = if self.state.lang == Lang::ZhCn {
+                    format!("设备名称已更新为「{}」（全体同步生效）", resp.display_name)
+                } else {
+                    format!(
+                        "Device name updated to \"{}\" (synced across all devices)",
+                        resp.display_name
+                    )
+                };
+                self.state.toast(msg, false);
+            }
+            #[cfg(feature = "cloud")]
+            LiteMsg::MeshDeviceRenamed(Err(err)) => {
+                self.state.set_busy("rename_device", false);
+                self.state.toast(err, true);
+            }
             #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Err(err)) => {
                 kuku_proto::record_diag(

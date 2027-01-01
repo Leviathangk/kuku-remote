@@ -8,6 +8,7 @@ import {
   computeControlRadiusPx,
   detectControlCollisions,
   hitTestTouchControls,
+  projectStageBoxToOverlayLocal,
   resolveNonOverlappingPosition,
   solveEightWayStickMask,
   solveRadialSectorIndex,
@@ -334,5 +335,56 @@ describe("touchKeymapRuntime", () => {
     arb.emitScroll(0, -14);
     arb.emitScroll(-6.5, 12.25);
     assert.deepEqual(events, ["wheel:0,-14", "wheel:-6.5,12.25"]);
+  });
+
+  it("projects stageBox rect into overlay-local coordinates across 0/90/-90/180 rotations (PR #140)", () => {
+    const mk = (left: number, top: number, width: number, height: number) => ({
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+    });
+
+    // 0 deg: letterboxed video inside 800x400 root
+    const r0 = mk(10, 20, 800, 400);
+    const s0 = mk(90, 20, 640, 400);
+    assert.deepEqual(projectStageBoxToOverlayLocal(r0, s0, 0), {
+      left: 80,
+      top: 0,
+      width: 640,
+      height: 400,
+    });
+
+    // +90 deg CW: 800x400 local overlay rotated 90deg appears 400x800 on screen
+    const r90 = mk(0, 0, 400, 800);
+    const s90 = mk(0, 80, 400, 640);
+    assert.deepEqual(projectStageBoxToOverlayLocal(r90, s90, 90), {
+      left: 80,
+      top: 0,
+      width: 640,
+      height: 400,
+    });
+
+    // -90 deg CCW: 800x400 local overlay rotated -90deg appears 400x800 on screen
+    const rNeg90 = mk(0, 0, 400, 800);
+    const sNeg90 = mk(20, 80, 360, 640);
+    assert.deepEqual(projectStageBoxToOverlayLocal(rNeg90, sNeg90, -90), {
+      left: 80,
+      top: 20,
+      width: 640,
+      height: 360,
+    });
+
+    // 180 deg: inverted margins
+    const r180 = mk(0, 0, 800, 400);
+    const s180 = mk(100, 30, 600, 340);
+    assert.deepEqual(projectStageBoxToOverlayLocal(r180, s180, 180), {
+      left: 100,
+      top: 30,
+      width: 600,
+      height: 340,
+    });
   });
 });

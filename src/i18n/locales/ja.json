@@ -231,8 +231,8 @@
     "mobileRefresh": "端末一覧を更新",
     "mobileHeading": "ナビゲーション",
     "mobileTools": "接続ツール",
-    "mobileDetails": "名前とグループ",
-    "mobileDetailsSingle": "端末名",
+    "mobileDetails": "名前・備考・グループ",
+    "mobileDetailsSingle": "デバイス名と備考",
     "scanPaste": "QRリンクを貼付",
     "scanAlternative": "QRリンクまたはデバイスIDを貼付",
     "groupName": "グループ名",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "コミュニティ共有の通常中継ノード",
     "relayPoolOnboardingLabel": "新規参加ノード（観察期間）",
     "relayPoolOnboardingShort": "新規",
-    "relayPoolOnboardingDesc": "プレミアムプールとは分離された新規参加ノード"
+    "relayPoolOnboardingDesc": "プレミアムプールとは分離された新規参加ノード",
+    "deviceGlobalNameLabel": "デバイス名（全端末同期）",
+    "deviceGlobalNameSyncBadge": "全端末同期",
+    "deviceGlobalNamePlaceholder": "共通デバイス名を入力（例：会社PC、自宅Mac）",
+    "deviceGlobalNameHint": "アカウント内の全クライアントとホスト本体に同期され、再ログイン時の再設定は不要です",
+    "saveGlobalNameBtn": "名前を保存",
+    "deviceGlobalNameSavedToast": "デバイス名を「{name}」に更新しました（全端末同期）",
+    "deviceGlobalNameNeedLogin": "クラウド同期デバイス名を変更するにはログインしてください"
   },
   "stage": {
     "emptyTitle": "接続中の画面はありません",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "{count}分前",
     "offlineHoursAgo": "{count}時間前",
     "offlineDaysAgo": "{count}日前",
-    "remarkBtn": "備考",
+    "remarkBtn": "名前 / 備考",
     "setFavoriteBtn": "お気に入り",
     "favoritedBtn": "お気に入り済",
     "copyDeviceAddr": "アドレスコピー",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "電源Webhook実行済み (HTTP {status})・起動待機中…",
     "wolInlineHostOnline": "ホストがオンラインになりました。",
     "wolInlineVpnBlockedHint": "VPN/プロキシ(TUN)がLANブロードキャストを遮断している可能性があります。",
-    "wolInlineTroubleshootingTip": "ヒント：1) VPNをオフにし同一Wi-Fiへ接続 2) 同一LANに補助端末を常駐 3) BIOSでPCI-E/LAN WoL有効・ErP無効 4) スマートプラグ＋Webhookを利用。"
+    "wolInlineTroubleshootingTip": "ヒント：1) VPNをオフにし同一Wi-Fiへ接続 2) 同一LANに補助端末を常駐 3) BIOSでPCI-E/LAN WoL有効・ErP無効 4) スマートプラグ＋Webhookを利用。",
+    "deviceRenameModalTitle": "デバイス名と備考を編集",
+    "remarkOptionalLabel": "ローカル備考（任意・表示上書き）",
+    "remarkOverridesGlobalHint": "ローカル備考が設定されている場合は優先表示されます。消去すると共通デバイス名が表示されます"
   },
   "powerWebhook": {
     "entryBtn": "電源Webhook",

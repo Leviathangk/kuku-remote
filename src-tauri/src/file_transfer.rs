@@ -61,16 +61,20 @@ impl<'a> TransferRegistration<'a> {
 impl Drop for TransferRegistration<'_> {
     fn drop(&mut self) {
         self.control.finish(self.cancelled);
-        if let Ok(mut active) = self.registry.active.lock() {
-            active.remove(&self.key);
-        }
+        let mut active = self
+            .registry
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
     }
 }
 
 impl TransferRegistry {
     pub fn window_closed(&self, label: &str) {
         let mut workers = Vec::new();
-        if let Ok(active) = self.active.lock() {
+        {
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             for ((owner, _), control) in active.iter() {
                 if owner == label {
                     control.owner_closed();
@@ -79,7 +83,8 @@ impl TransferRegistry {
             }
         }
         let mut files = Vec::new();
-        if let Ok(mut staged) = self.staged.lock() {
+        {
+            let mut staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
             staged.retain(|(owner, _), path| {
                 if owner == label {
                     files.push(path.clone());
@@ -110,30 +115,48 @@ impl TransferRegistry {
         chunk: &[u8],
         reset: bool,
     ) -> Result<String, String> {
-        let mut staged = self.staged.lock().map_err(|e| e.to_string())?;
-        if reset {
-            if staged.contains_key(&key) {
-                return Err("staging ID already active".into());
-            }
+        let (path, created_dir) = if reset {
             let root = data_dir.join("transfer-staging");
-            fs::create_dir_all(&root).map_err(|e| e.to_string())?;
             let dir = root.join(uuid::Uuid::new_v4().to_string());
-            fs::create_dir(&dir).map_err(|e| e.to_string())?;
-            staged.insert(key.clone(), dir.join(file_name));
-        }
-        let path = staged
-            .get(&key)
-            .filter(|path| path.file_name().and_then(|s| s.to_str()) == Some(file_name))
-            .ok_or("unknown transfer staging file")?;
-        let write = fs::OpenOptions::new()
-            .create_new(reset)
-            .append(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(chunk));
-        if let Err(e) = write {
-            if let Some(path) = staged.remove(&key) {
-                let _ = remove_staged(&path);
+            let candidate = dir.join(file_name);
+            if candidate.file_name().and_then(|s| s.to_str()) != Some(file_name) {
+                return Err("unknown transfer staging file".into());
             }
+            {
+                let mut staged = self.staged.lock().map_err(|e| e.to_string())?;
+                if staged.contains_key(&key) {
+                    return Err("staging ID already active".into());
+                }
+                staged.insert(key.clone(), candidate.clone());
+            }
+            (candidate, Some((root, dir)))
+        } else {
+            let staged = self.staged.lock().map_err(|e| e.to_string())?;
+            let path = staged
+                .get(&key)
+                .filter(|path| path.file_name().and_then(|s| s.to_str()) == Some(file_name))
+                .cloned()
+                .ok_or("unknown transfer staging file")?;
+            (path, None)
+        };
+
+        let write = (|| -> std::io::Result<()> {
+            if let Some((root, dir)) = &created_dir {
+                fs::create_dir_all(root)?;
+                fs::create_dir(dir)?;
+            }
+            let mut file = fs::OpenOptions::new()
+                .create_new(reset)
+                .append(true)
+                .open(&path)?;
+            file.write_all(chunk)
+        })();
+        if let Err(e) = write {
+            let removed = {
+                let mut staged = self.staged.lock().unwrap_or_else(|err| err.into_inner());
+                staged.remove(&key)
+            };
+            let _ = remove_staged(removed.as_deref().unwrap_or(&path));
             return Err(e.to_string());
         }
         Ok(path.to_string_lossy().into_owned())
@@ -149,6 +172,21 @@ impl TransferRegistry {
         remove_staged(registered).map_err(|e| e.to_string())?;
         staged.remove(&key);
         Ok(())
+    }
+}
+
+/// Removes orphaned `transfer-staging/` directories left behind by a prior crash or forced exit.
+/// Called asynchronously on app startup so leftover chunks do not accumulate on disk.
+pub fn sweep_stale_transfer_staging_dir(data_dir: &Path) {
+    let root = data_dir.join("transfer-staging");
+    if let Err(e) = fs::remove_dir_all(&root)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %root.display(),
+            error = %e,
+            "failed to sweep stale transfer-staging directory on startup"
+        );
     }
 }
 
@@ -232,6 +270,33 @@ mod tests {
         assert!(!Path::new(&path).exists());
         assert!(registry.discard("main", &path).is_err());
         assert_eq!(fs::read(&sibling).unwrap(), b"safe");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sweep_stale_transfer_staging_dir_removes_orphans_without_touching_siblings() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let orphan_dir = root.join("transfer-staging").join("orphan-uuid");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_file = orphan_dir.join("partial.bin");
+        fs::write(&orphan_file, b"stale-bytes").unwrap();
+        let sibling_file = root.join("settings.json");
+        fs::write(&sibling_file, b"{\"ok\":true}").unwrap();
+        let sibling_dir = root.join("logs");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        let sibling_log = sibling_dir.join("app.log");
+        fs::write(&sibling_log, b"keep").unwrap();
+
+        sweep_stale_transfer_staging_dir(&root);
+
+        assert!(!root.join("transfer-staging").exists());
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"{\"ok\":true}");
+        assert_eq!(fs::read(&sibling_log).unwrap(), b"keep");
+
+        // Second sweep when transfer-staging does not exist is a silent no-op.
+        sweep_stale_transfer_staging_dir(&root);
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"{\"ok\":true}");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

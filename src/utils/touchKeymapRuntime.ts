@@ -742,3 +742,61 @@ export class TouchKeymapMacroRunner {
     }
   }
 }
+
+export interface RectEdges {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface LocalBoxRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Projects a screen-space `stageBoxRef.getBoundingClientRect()` into the local unrotated CSS
+ * coordinate frame of `overlayRoot` across `0` / `90` / `-90` / `180` forced-rotation states.
+ */
+export function projectStageBoxToOverlayLocal(
+  rootRect: RectEdges,
+  stageRect: RectEdges | null | undefined,
+  cssRotated90: 0 | 90 | 180 | -90
+): LocalBoxRect {
+  const target = stageRect ?? rootRect;
+  if (cssRotated90 === 90) {
+    return {
+      left: target.top - rootRect.top,
+      top: rootRect.right - target.right,
+      width: target.height,
+      height: target.width,
+    };
+  }
+  if (cssRotated90 === -90) {
+    return {
+      left: rootRect.bottom - target.bottom,
+      top: target.left - rootRect.left,
+      width: target.height,
+      height: target.width,
+    };
+  }
+  if (cssRotated90 === 180) {
+    return {
+      left: rootRect.right - target.right,
+      top: rootRect.bottom - target.bottom,
+      width: target.width,
+      height: target.height,
+    };
+  }
+  return {
+    left: target.left - rootRect.left,
+    top: target.top - rootRect.top,
+    width: target.width,
+    height: target.height,
+  };
+}

@@ -230,8 +230,8 @@
     "mobileRefresh": "刷新设备",
     "mobileHeading": "当前页面",
     "mobileTools": "连接选项与工具",
-    "mobileDetails": "备注与分组",
-    "mobileDetailsSingle": "设备备注",
+    "mobileDetails": "名称、备注与分组",
+    "mobileDetailsSingle": "设备名称与备注",
     "scanPaste": "粘贴二维码链接",
     "scanAlternative": "粘贴二维码链接或设备 ID",
     "groupName": "输入分组名称",
@@ -786,7 +786,14 @@
     "relayPoolStandardDesc": "社区成员共享的常规中继节点",
     "relayPoolOnboardingLabel": "新入网节点（观察期）",
     "relayPoolOnboardingShort": "新节点",
-    "relayPoolOnboardingDesc": "新加入的社区节点，与优质节点池严格隔离"
+    "relayPoolOnboardingDesc": "新加入的社区节点，与优质节点池严格隔离",
+    "deviceGlobalNameLabel": "设备名称（全体同步）",
+    "deviceGlobalNameSyncBadge": "全端同步",
+    "deviceGlobalNamePlaceholder": "输入全局设备名称（如：公司主力机、家里 Mac）",
+    "deviceGlobalNameHint": "保存后同步至本账号下所有客户端与该设备本机，换机或重新登录无需再命名",
+    "saveGlobalNameBtn": "保存名称",
+    "deviceGlobalNameSavedToast": "设备名称已更新为「{name}」（全体同步生效）",
+    "deviceGlobalNameNeedLogin": "请先登录账号后再修改云端同步设备名称"
   },
   "stage": {
     "emptyTitle": "当前暂无活动远控画面",
@@ -3093,7 +3100,7 @@
     "offlineMinsAgo": "{count}分钟前",
     "offlineHoursAgo": "{count}小时前",
     "offlineDaysAgo": "{count}天前",
-    "remarkBtn": "设备备注",
+    "remarkBtn": "名称 / 备注",
     "setFavoriteBtn": "设为常用",
     "favoritedBtn": "已设常用",
     "copyDeviceAddr": "复制网络地址",
@@ -3209,7 +3216,10 @@
     "wolInlineWebhookWaiting": "已触发开机 Webhook（HTTP {status}），正在等待主机上线...",
     "wolInlineHostOnline": "主机已上线，可直接连接。",
     "wolInlineVpnBlockedHint": "检测到当前设备开启了 VPN / 代理（TUN），本地局域网 WoL 广播可能被系统拦截（本机直发 0 组）。请先关闭手机 VPN / 代理后重试，或在同局域网保持另 1 台在线协助设备转发。",
-    "wolInlineTroubleshootingTip": "排查提示：1) 请关闭手机 VPN/代理 并连入主机同一 Wi-Fi；2) 或保持另 1 台同账号在线设备作为「同局域网协助设备」（如 NAS、小主机、备用机）转发唤醒包；3) 确认目标主机主板 BIOS 开启 PCI-E/LAN 唤醒并关闭 ErP；4) 无内网协助设备时，可在设备「更多 -> 开机 Webhook」配置智能插座 + BIOS 断电自启。"
+    "wolInlineTroubleshootingTip": "排查提示：1) 请关闭手机 VPN/代理 并连入主机同一 Wi-Fi；2) 或保持另 1 台同账号在线设备作为「同局域网协助设备」（如 NAS、小主机、备用机）转发唤醒包；3) 确认目标主机主板 BIOS 开启 PCI-E/LAN 唤醒并关闭 ErP；4) 无内网协助设备时，可在设备「更多 -> 开机 Webhook」配置智能插座 + BIOS 断电自启。",
+    "deviceRenameModalTitle": "修改设备名称与备注",
+    "remarkOptionalLabel": "本机备注（可选，覆盖显示）",
+    "remarkOverridesGlobalHint": "填写本机备注后会优先覆盖设备名称显示；清空备注即可显示全局设备名称"
   },
   "powerWebhook": {
     "entryBtn": "开机 Webhook",

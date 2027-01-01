@@ -231,8 +231,8 @@
     "mobileRefresh": "Обновить",
     "mobileHeading": "Навигация",
     "mobileTools": "Инструменты связи",
-    "mobileDetails": "Имя и группы",
-    "mobileDetailsSingle": "Имя устройства",
+    "mobileDetails": "Имя, заметка и группы",
+    "mobileDetailsSingle": "Имя и заметка устройства",
     "scanPaste": "Вставить QR-ссылку",
     "scanAlternative": "Вставьте QR-ссылку или ID",
     "groupName": "Имя группы",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "Общие ретрансляторы сообщества",
     "relayPoolOnboardingLabel": "Новые узлы (наблюдение)",
     "relayPoolOnboardingShort": "Новый",
-    "relayPoolOnboardingDesc": "Новые узлы, отделённые от премиум-пула"
+    "relayPoolOnboardingDesc": "Новые узлы, отделённые от премиум-пула",
+    "deviceGlobalNameLabel": "Имя устройства (общая синхронизация)",
+    "deviceGlobalNameSyncBadge": "Синхронизация",
+    "deviceGlobalNamePlaceholder": "Общее имя устройства (напр. Офисный ПК)",
+    "deviceGlobalNameHint": "Синхронизируется на всех клиентах аккаунта и самом хосте — повторно задавать при входе не нужно",
+    "saveGlobalNameBtn": "Сохранить имя",
+    "deviceGlobalNameSavedToast": "Имя устройства обновлено на «{name}» (синхронизировано)",
+    "deviceGlobalNameNeedLogin": "Войдите в аккаунт, чтобы переименовать устройство в облаке"
   },
   "stage": {
     "emptyTitle": "Нет активного экрана",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "{count}м назад",
     "offlineHoursAgo": "{count}ч назад",
     "offlineDaysAgo": "{count}д назад",
-    "remarkBtn": "Заметка",
+    "remarkBtn": "Имя / Заметка",
     "setFavoriteBtn": "В избранное",
     "favoritedBtn": "В избранном",
     "copyDeviceAddr": "Коп. адрес",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "Вебхук отправлен (HTTP {status}), ожидание...",
     "wolInlineHostOnline": "Хост в сети.",
     "wolInlineVpnBlockedHint": "VPN/прокси мог заблокировать WoL в LAN.",
-    "wolInlineTroubleshootingTip": "Отключите VPN, проверьте WoL в BIOS и отключите ErP, или настройте умную розетку через вебхук."
+    "wolInlineTroubleshootingTip": "Отключите VPN, проверьте WoL в BIOS и отключите ErP, или настройте умную розетку через вебхук.",
+    "deviceRenameModalTitle": "Имя и заметка устройства",
+    "remarkOptionalLabel": "Локальная заметка (необязательно)",
+    "remarkOverridesGlobalHint": "Если задана локальная заметка, она отображается вместо общего имени; очистите её для показа общего имени"
   },
   "powerWebhook": {
     "entryBtn": "Вебхук питания",

@@ -238,6 +238,10 @@ pub(crate) fn tick_cloud_watchers(
         let (nodes_opt, hosts_changed) =
             sync_remote_host_identities_tick(st, cloud_nodes_cursor, client_name_revs);
         if let Some(updated_nodes) = nodes_opt {
+            if kuku_remote_backend::ops::sync_self_device_name_from_cloud_nodes(st, &updated_nodes) {
+                let host_status = kuku_remote_backend::ops::get_agent_host_status_inner(st);
+                let _ = watcher_app.emit("agent-host-status-updated", &host_status);
+            }
             let _ = watcher_app.emit("cloud-nodes-updated", &updated_nodes);
         }
         if hosts_changed {
@@ -934,6 +938,32 @@ pub async fn create_device_enroll_token(
     _state: State<'_, RemoteAppState>,
 ) -> Result<serde_json::Value, String> {
     let _ = (preset_name, allow_mcp);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn rename_mesh_device(
+    device_id: String,
+    display_name: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::CloudRenameMeshDeviceResponse, String> {
+    Box::pin(kuku_remote_backend::ops::rename_mesh_device(
+        device_id,
+        display_name,
+        &state,
+    ))
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn rename_mesh_device(
+    device_id: String,
+    display_name: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (device_id, display_name);
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
 

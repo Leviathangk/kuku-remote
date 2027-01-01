@@ -1587,7 +1587,225 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
             LAST_MESH_PEERS_HASH.store(tag, Ordering::Release);
         }
     }
+    sync_self_device_name_from_cloud_nodes(state, &nodes);
     Ok(nodes)
+}
+
+/// Converges this machine's local `device-name.txt` + active `agent_backend` host name whenever
+/// the cloud directory carries a newer authoritative rename (`display_name_updated_at_ms`) for
+/// this device (`self_did`). Returns `true` if the local device name changed.
+pub fn sync_self_device_name_from_cloud_nodes(
+    state: &RemoteAppState,
+    nodes: &[MeshNodeSummary],
+) -> bool {
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = (state, nodes);
+        false
+    }
+    #[cfg(feature = "cloud")]
+    {
+        use std::sync::atomic::Ordering;
+        let self_did = state
+            .account
+            .read()
+            .ok()
+            .map(|a| a.device_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let id = state.device_id.trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            });
+        let Some(self_did) = self_did else {
+            return false;
+        };
+        let Some(self_node) = nodes.iter().find(|n| n.device_id == self_did) else {
+            return false;
+        };
+        let ts = self_node.display_name_updated_at_ms();
+        if ts == 0 {
+            return false;
+        }
+        let prev_ts = state.cloud.last_synced_self_name_ts_ms.load(Ordering::SeqCst);
+        if ts <= prev_ts {
+            return false;
+        }
+        let Some(clean) = crate::sanitize_custom_device_name(Some(&self_node.display_name)) else {
+            return false;
+        };
+        state
+            .cloud
+            .last_synced_self_name_ts_ms
+            .fetch_max(ts, Ordering::SeqCst);
+        let cur_local = crate::resolve_local_device_name(&state.data_dir);
+        if cur_local == clean {
+            if let Ok(ch) = state.cloud.handle.lock()
+                && let Some(ref h) = *ch
+            {
+                h.update_local_registration_display_name_silent(&clean);
+            }
+            return false;
+        }
+        let resolved = crate::persist_local_device_name(&state.data_dir, Some(&clean));
+        #[cfg(feature = "role-agent")]
+        {
+            state.agent_backend.set_host_name(resolved.clone(), true);
+        }
+        if let Ok(ch) = state.cloud.handle.lock()
+            && let Some(ref h) = *ch
+        {
+            h.update_local_registration_display_name_silent(&resolved);
+        }
+        reconfigure_private_cloud_standby(state);
+        #[cfg(not(mobile))]
+        state.ui_port().refresh_tray_and_guard();
+        true
+    }
+}
+
+#[cfg(feature = "cloud")]
+pub async fn rename_mesh_device(
+    device_id: String,
+    display_name: String,
+    state: &RemoteAppState,
+) -> Result<kuku_proto::CloudRenameMeshDeviceResponse, String> {
+    let clean_did = device_id.trim().to_owned();
+    if clean_did.is_empty() {
+        return Err("device_id is required".into());
+    }
+    let clean_name = crate::sanitize_custom_device_name(Some(&display_name))
+        .ok_or_else(|| "设备名称不能为空".to_owned())?;
+
+    let (url_opt, token_opt, self_did) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone(), a.device_id.clone()))
+        .unwrap_or((None, None, String::new()));
+    let (Some(url), Some(tok)) = (url_opt, token_opt) else {
+        return Err("请先登录账号后再修改云端设备名称".into());
+    };
+
+    let mut res = CloudClient::new(&url)
+        .rename_mesh_device(&tok, &clean_did, &clean_name)
+        .await;
+    if let Err(ref err) = res
+        && (err.contains("401")
+            || err.contains("Unauthorized")
+            || err.contains("invalid or expired user token"))
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        res = CloudClient::new(&url)
+            .rename_mesh_device(new_tok, &clean_did, &clean_name)
+            .await;
+    }
+    let resp = res?;
+
+    if let Ok(ch) = state.cloud.handle.lock()
+        && let Some(ref handle) = *ch
+    {
+        handle.update_cached_node_display_name(
+            &resp.device_id,
+            &resp.display_name,
+            resp.updated_at_ms,
+        );
+    }
+
+    if let Ok(map) = state.clients.lock()
+        && let Some(c) = map.get(&resp.device_id)
+    {
+        c.update_host_name(&resp.display_name);
+    }
+    if let Ok(mut leases) = state.authorized_leases.write() {
+        for lease in leases.values_mut() {
+            if lease.host_id == resp.device_id {
+                lease.host_name = resp.display_name.clone();
+                if let Some(ref mut n) = lease.mesh_node {
+                    n.display_name = resp.display_name.clone();
+                    if resp.updated_at_ms > 0 {
+                        n.set_display_name_updated_at_ms(resp.updated_at_ms);
+                    }
+                }
+            }
+        }
+    }
+    let bm_dirty = if let Ok(mut bms) = state.bookmarks.write() {
+        let mut dirty = false;
+        for bm in bms.iter_mut() {
+            if bm.host_id == resp.device_id && bm.host_name != resp.display_name {
+                bm.host_name = resp.display_name.clone();
+                dirty = true;
+            }
+        }
+        dirty
+    } else {
+        false
+    };
+    if bm_dirty {
+        let _ = crate::persist_bookmarks_in_state(state);
+    }
+
+    // Also update local cached peer list on disk so next cold boot immediately shows the new name.
+    if !kuku_remote::portable::is_portable_mode()
+        && !kuku_remote::portable::is_read_only_portable()
+    {
+        let mut cached = load_cached_mesh_peers(state);
+        let mut updated_cache = false;
+        for node in &mut cached {
+            if node.device_id == resp.device_id {
+                node.display_name = resp.display_name.clone();
+                if resp.updated_at_ms > 0 {
+                    node.set_display_name_updated_at_ms(resp.updated_at_ms);
+                }
+                updated_cache = true;
+            }
+        }
+        if updated_cache && let Ok(bytes) = serde_json::to_vec(&cached) {
+            let _ = kuku_remote::atomic_write_bytes(
+                &state.data_dir.join("mesh_peers_cache.json"),
+                &bytes,
+            );
+        }
+    }
+
+    let is_self = (!self_did.trim().is_empty() && self_did == resp.device_id)
+        || (!state.device_id.trim().is_empty() && state.device_id == resp.device_id);
+    if is_self {
+        use std::sync::atomic::Ordering;
+        if resp.updated_at_ms > 0 {
+            state
+                .cloud
+                .last_synced_self_name_ts_ms
+                .fetch_max(resp.updated_at_ms, Ordering::SeqCst);
+        }
+        let resolved = crate::persist_local_device_name(&state.data_dir, Some(&resp.display_name));
+        #[cfg(feature = "role-agent")]
+        {
+            state.agent_backend.set_host_name(resolved.clone(), true);
+        }
+        if let Ok(ch) = state.cloud.handle.lock()
+            && let Some(ref handle) = *ch
+        {
+            handle.update_local_registration_display_name_silent(&resolved);
+        }
+        reconfigure_private_cloud_standby(state);
+        #[cfg(not(mobile))]
+        state.ui_port().refresh_tray_and_guard();
+    }
+
+    Ok(resp)
+}
+
+#[cfg(not(feature = "cloud"))]
+pub async fn rename_mesh_device(
+    _device_id: String,
+    _display_name: String,
+    _state: &RemoteAppState,
+) -> Result<kuku_proto::CloudRenameMeshDeviceResponse, String> {
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
 
 #[cfg(feature = "cloud")]
@@ -5253,17 +5471,54 @@ pub async fn set_local_device_name(
                         ch.as_ref()
                             .map(|h| h.push_live_registration(&resolved, None, None))
                     });
-                    reg_snapshot.map(|reg| (url, tok, reg))
+                    let self_did = (!acc.device_id.trim().is_empty())
+                        .then_some(acc.device_id)
+                        .or_else(|| {
+                            (!state.device_id.trim().is_empty()).then(|| state.device_id.clone())
+                        })
+                        .or_else(|| {
+                            reg_snapshot
+                                .as_ref()
+                                .map(|r| r.device_id.clone())
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    Some((url, tok, self_did, reg_snapshot))
                 }
                 _ => None,
             }
         };
-        if let Some((url, tok, reg)) = cloud_commit {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(1800),
-                CloudClient::new(&url).register_device(&tok, &reg),
-            )
-            .await;
+        if let Some((url, tok, self_did, reg_opt)) = cloud_commit {
+            let client = CloudClient::new(&url);
+            if let Some(did) = self_did
+                && let Ok(Ok(renamed)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(1800),
+                    client.rename_mesh_device(&tok, &did, &resolved),
+                )
+                .await
+            {
+                use std::sync::atomic::Ordering;
+                if renamed.updated_at_ms > 0 {
+                    state
+                        .cloud
+                        .last_synced_self_name_ts_ms
+                        .fetch_max(renamed.updated_at_ms, Ordering::SeqCst);
+                }
+                if let Ok(ch) = state.cloud.handle.lock()
+                    && let Some(ref handle) = *ch
+                {
+                    handle.update_cached_node_display_name(
+                        &renamed.device_id,
+                        &renamed.display_name,
+                        renamed.updated_at_ms,
+                    );
+                }
+            } else if let Some(reg) = reg_opt {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(1800),
+                    client.register_device(&tok, &reg),
+                )
+                .await;
+            }
         }
     }
     #[cfg(not(feature = "cloud"))]

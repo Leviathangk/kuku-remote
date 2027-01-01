@@ -12,19 +12,23 @@
 | [@Ryan119911](https://github.com/Ryan119911) | 3 | [#76](https://github.com/kukuvm/kuku-remote/pull/76), [#115](https://github.com/kukuvm/kuku-remote/pull/115), [#121](https://github.com/kukuvm/kuku-remote/pull/121) | 2026-12-21 |
 | [@Sunakier](https://github.com/Sunakier) | 2 | [#17](https://github.com/kukuvm/kuku-remote/pull/17), [#20](https://github.com/kukuvm/kuku-remote/pull/20) | 2026-12-15 |
 | [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) | 2 | [#93](https://github.com/kukuvm/kuku-remote/pull/93), [#109](https://github.com/kukuvm/kuku-remote/pull/109) | 2026-12-23 |
+| [@CyrilPeng](https://github.com/CyrilPeng) | 2 | [#129](https://github.com/kukuvm/kuku-remote/pull/129), [#138](https://github.com/kukuvm/kuku-remote/pull/138) | 2026-12-31 |
+| [@star2000](https://github.com/star2000) | 2 | [#139](https://github.com/kukuvm/kuku-remote/pull/139), [#140](https://github.com/kukuvm/kuku-remote/pull/140) | 2027-01-01 |
 | [@stevessr](https://github.com/stevessr) | 1 | [#58](https://github.com/kukuvm/kuku-remote/pull/58) | 2026-12-19 |
 | [@ra9fael](https://github.com/ra9fael) | 1 | [#42](https://github.com/kukuvm/kuku-remote/pull/42) | 2026-12-19 |
 | [@MonteNegroX](https://github.com/MonteNegroX) | 1 | [#98](https://github.com/kukuvm/kuku-remote/pull/98) | 2026-12-24 |
 | [@r0n9](https://github.com/r0n9) | 1 | [#119](https://github.com/kukuvm/kuku-remote/pull/119) | 2026-12-29 |
 | [@yixing233](https://github.com/yixing233) | 1 | [#134](https://github.com/kukuvm/kuku-remote/pull/134) | 2026-12-31 |
 | [@Azincc](https://github.com/Azincc) | 1 | [#123](https://github.com/kukuvm/kuku-remote/pull/123) | 2026-12-31 |
-| [@CyrilPeng](https://github.com/CyrilPeng) | 1 | [#129](https://github.com/kukuvm/kuku-remote/pull/129) | 2026-12-31 |
 | [@YozoraTempest](https://github.com/YozoraTempest) | 1 | [#126](https://github.com/kukuvm/kuku-remote/pull/126) | 2026-12-31 |
 
 ## Integrated Pull Request Ledger
 
 | PR | Contributor | Date | Status / Release | Title |
 | --- | --- | --- | --- | --- |
+| [#140](https://github.com/kukuvm/kuku-remote/pull/140) | [@star2000](https://github.com/star2000) | 2027-01-01 | Merged | 修复视角触控区点击问题 |
+| [#139](https://github.com/kukuvm/kuku-remote/pull/139) | [@star2000](https://github.com/star2000) | 2027-01-01 | Merged | 可跨会话默认静音 |
+| [#138](https://github.com/kukuvm/kuku-remote/pull/138) | [@CyrilPeng](https://github.com/CyrilPeng) | 2027-01-01 | Merged | feat(transfer): 重构文件传输队列，支持暂停、继续、取消和本机文件定位 |
 | [#129](https://github.com/kukuvm/kuku-remote/pull/129) | [@CyrilPeng](https://github.com/CyrilPeng) | 2026-12-31 | Merged | fix(transfer): 支持直接发起文件传输并在关闭远程桌面时保留传输任务 |
 | [#126](https://github.com/kukuvm/kuku-remote/pull/126) | [@YozoraTempest](https://github.com/YozoraTempest) | 2026-12-31 | Merged | Fix absolute pointer mapping on niri hosts using DRM capture |
 | [#124](https://github.com/kukuvm/kuku-remote/pull/124) | [@taogl88](https://github.com/taogl88) | 2026-12-31 | Merged | fix: wait for paired identity before first-frame desktop unlock |

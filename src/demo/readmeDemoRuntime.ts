@@ -777,6 +777,19 @@ export async function demoInvoke<T>(
       return { ...agentStatusState } as unknown as T;
     }
 
+    case "rename_mesh_device": {
+      const targetId = String(args.deviceId ?? "").trim();
+      const name = String(args.displayName ?? "").trim().slice(0, 48);
+      if (targetId === DEMO_SELF_DEVICE_ID && name) {
+        agentStatusState = { ...agentStatusState, host_name: name };
+      }
+      return {
+        device_id: targetId,
+        display_name: name,
+        updated_at_ms: Date.now(),
+      } as unknown as T;
+    }
+
     case "set_agent_host_preferences": {
       agentStatusState = {
         ...agentStatusState,

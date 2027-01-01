@@ -463,6 +463,67 @@ pub fn render_mesh_device_row(
                 }
             }
 
+            let rename_btn = ui
+                .button(lang.pick("改名", "Rename"))
+                .outline()
+                .small()
+                .tooltip(lang.pick(
+                    "修改设备名称（全体同步生效）",
+                    "Rename device (synced across all clients)",
+                ))
+                .response();
+            if rename_btn.clicked() {
+                state.rename_device_target_id = Some(node.device_id.clone());
+                state.rename_device_input = node.display_name.clone();
+            }
+            let rename_did = node.device_id.clone();
+            let rename_orig = node.display_name.clone();
+            let _ = ui.popover(&rename_btn).w(300).children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.text(lang.pick("修改设备名称（全体同步）", "Rename Device (Global Sync)"))
+                        .font_semibold()
+                        .text_sm();
+                    ui.text(lang.pick(
+                        "保存后同步至本账号所有客户端与该设备本机，换机或重新登录无需再命名",
+                        "Synced to all clients under your account and the host itself",
+                    ))
+                    .text_sm()
+                    .muted();
+                    if state.rename_device_target_id.as_deref() != Some(rename_did.as_str()) {
+                        state.rename_device_target_id = Some(rename_did.clone());
+                        state.rename_device_input = rename_orig.clone();
+                    }
+                    ui.text_input(&mut state.rename_device_input)
+                        .placeholder(lang.pick("输入设备名称（最多 48 字）", "Enter device name (max 48)"))
+                        .w_fill();
+                    let renaming = state.is_busy("rename_device");
+                    let trimmed = state.rename_device_input.trim().to_owned();
+                    let can_save = !renaming && !trimmed.is_empty() && trimmed != rename_orig.trim();
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.spacer();
+                        if ui
+                            .button(lang.pick("保存名称", "Save Name"))
+                            .primary()
+                            .small()
+                            .loading(renaming)
+                            .disabled(!can_save)
+                            .clicked()
+                            && can_save
+                        {
+                            let b = Arc::clone(&state.backend);
+                            let did = rename_did.clone();
+                            let next_name = trimmed.clone();
+                            state.set_busy("rename_device", true);
+                            state.spawn_backend(async move {
+                                LiteMsg::MeshDeviceRenamed(
+                                    ops::rename_mesh_device(did, next_name, &b).await,
+                                )
+                            });
+                        }
+                    });
+                });
+            });
+
             if ui
                 .button(lang.pick("复制ID", "Copy ID"))
                 .icon(IconName::Copy)

@@ -142,3 +142,51 @@ fn bug_d12_01_session_maintenance_single_flight_and_account_persistence_roundtri
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn global_device_rename_self_name_watermark_is_monotonic_and_wired_in_backend() {
+    let rt = CloudRuntimeState::new(None);
+    assert_eq!(rt.last_synced_self_name_ts_ms.load(Ordering::SeqCst), 0);
+
+    // Monotonic fetch_max watermark semantics: ts 2000 followed by stale ts 1500 stays at 2000.
+    rt.last_synced_self_name_ts_ms
+        .fetch_max(2000, Ordering::SeqCst);
+    assert!(1500 < rt.last_synced_self_name_ts_ms.load(Ordering::SeqCst));
+    rt.last_synced_self_name_ts_ms
+        .fetch_max(1500, Ordering::SeqCst);
+    assert_eq!(rt.last_synced_self_name_ts_ms.load(Ordering::SeqCst), 2000);
+
+    // MeshNodeSummary ext timestamp roundtrip.
+    let mut node = kuku_proto::MeshNodeSummary {
+        device_id: "dev-self-1".into(),
+        user_id: "u1".into(),
+        display_name: "公司主力机".into(),
+        os_platform: "windows".into(),
+        node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+        apk_flavor: None,
+        public_key_hex: None,
+        online: true,
+        krp_port: 17582,
+        lan_addrs: Vec::new(),
+        wan_addrs: Vec::new(),
+        wol_enabled: false,
+        wol_macs: Vec::new(),
+        wol_broadcast_addrs: Vec::new(),
+        requires_pin: false,
+        targets: Vec::new(),
+        last_seen_ms: 1000,
+        ext: kuku_proto::KrpExtBag::new(),
+    };
+    assert_eq!(node.display_name_updated_at_ms(), 0);
+    node.set_display_name_updated_at_ms(1_765_000_000_123);
+    let encoded = serde_json::to_string(&node).unwrap();
+    let decoded: kuku_proto::MeshNodeSummary = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.display_name_updated_at_ms(), 1_765_000_000_123);
+
+    // Verify local device name persistence helper roundtrip.
+    let dir = temp_dir("self-rename");
+    let resolved = kuku_remote_backend::persist_local_device_name(&dir, Some("  公司主力机  "));
+    assert_eq!(resolved, "公司主力机");
+    assert_eq!(kuku_remote_backend::resolve_local_device_name(&dir), "公司主力机");
+    let _ = fs::remove_dir_all(&dir);
+}

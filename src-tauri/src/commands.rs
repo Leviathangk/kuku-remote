@@ -9243,6 +9243,8 @@ pub fn pull_remote_drag_files_to_local<'a>(
         };
         std::fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
 
+        let id = resolve_transfer_id(transfer_id.clone());
+        let mut task = TransferRegistration::start(&window, &id, &client)?;
         let mut progress = RemoteDragProgressGuard::new(
             &window,
             &client.host_id,
@@ -9251,8 +9253,6 @@ pub fn pull_remote_drag_files_to_local<'a>(
             0,
         )
         .with_transfer_id(transfer_id);
-        let id = resolve_transfer_id(progress.transfer_id.clone());
-        let mut task = TransferRegistration::start(&window, &id, &client)?;
         progress.emit_active(true);
 
         let plan = plan_remote_tree_pull(
@@ -9373,6 +9373,60 @@ pub fn start_native_file_drag(
     start_native_file_drag_fut(window, local_paths)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_bundle_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "appex"
+            | "pkg"
+            | "mpkg"
+            | "workflow"
+            | "prefpane"
+            | "plugin"
+            | "bundle"
+            | "framework"
+            | "xpc"
+            | "kext"
+            | "action"
+            | "saver"
+            | "scptd"
+    )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_reveal_args(path: &Path, open_folder: bool) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(3);
+    if !open_folder || is_macos_bundle_path(path) {
+        args.push(std::ffi::OsString::from("-R"));
+    } else {
+        args.push(std::ffi::OsString::from("-a"));
+        args.push(std::ffi::OsString::from("Finder"));
+    }
+    args.push(path.as_os_str().to_os_string());
+    args
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_windows_explorer_raw_arg(path_str: &str, open_folder: bool) -> Result<String, String> {
+    if path_str.is_empty()
+        || path_str
+            .chars()
+            .any(|c| c == '"' || c == '\0' || c.is_control())
+    {
+        return Err("本地路径包含非法字符".to_owned());
+    }
+    let norm = path_str.replace('/', "\\");
+    if open_folder {
+        Ok(format!("\"{norm}\""))
+    } else {
+        Ok(format!("/select,\"{norm}\""))
+    }
+}
+
 #[tauri::command]
 pub async fn reveal_local_path_in_folder(
     local_path: String,
@@ -9396,19 +9450,19 @@ pub async fn reveal_local_path_in_folder(
             }
             #[cfg(target_os = "macos")]
             {
-                let mut cmd = std::process::Command::new("/usr/bin/open");
-                if !open_folder {
-                    cmd.arg("-R");
-                }
-                cmd.arg(p).spawn().map_err(|e| e.to_string())?;
+                let args = macos_reveal_args(p, open_folder);
+                std::process::Command::new("/usr/bin/open")
+                    .args(&args)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
             }
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
+                let raw_arg = format_windows_explorer_raw_arg(&p.to_string_lossy(), open_folder)?;
                 let mut cmd = std::process::Command::new("explorer.exe");
-                if !open_folder {
-                    cmd.arg("/select,");
-                }
-                cmd.arg(p).spawn().map_err(|e| e.to_string())?;
+                cmd.raw_arg(raw_arg);
+                cmd.spawn().map_err(|e| e.to_string())?;
             }
             #[cfg(target_os = "linux")]
             {
@@ -9968,10 +10022,10 @@ async fn push_local_file_to_remote_inner(
 ) -> Result<RemoteInstallOutcome, String> {
     let client = get_client(&state, &host_id)?;
     let tid = resolve_transfer_id(transfer_id);
+    let mut task = TransferRegistration::start(&window, &tid, &client)?;
     let progress = FileTransferProgressGuard::new(&window, &tid, &client.host_id, "upload");
     let mut on_progress = |done: u64, total: u64| progress.on_progress(done, total);
     let path = PathBuf::from(&file_path);
-    let mut task = TransferRegistration::start(&window, &tid, &client)?;
     let result = client
         .upload_file_controlled(
             &path,
@@ -18616,5 +18670,92 @@ mod cross_window_stage_pointer_tests {
             false,
             Some(ConnectionRouteMode::ForceRelay),
         ));
+    }
+
+    #[test]
+    fn macos_reveal_args_uses_finder_for_dirs_and_never_launches_bundles() {
+        use std::ffi::OsString;
+
+        let regular_file = Path::new("/Users/alice/Downloads/report.pdf");
+        assert_eq!(
+            macos_reveal_args(regular_file, false),
+            vec![OsString::from("-R"), OsString::from(regular_file)]
+        );
+
+        let regular_dir = Path::new("/Users/alice/Downloads/Project");
+        assert_eq!(
+            macos_reveal_args(regular_dir, true),
+            vec![
+                OsString::from("-a"),
+                OsString::from("Finder"),
+                OsString::from(regular_dir),
+            ]
+        );
+
+        for bundle in [
+            "/Users/alice/Downloads/Evil.app",
+            "/Users/alice/Downloads/Evil.APP",
+            "/Users/alice/Downloads/Installer.pkg",
+            "/Users/alice/Downloads/Meta.mpkg",
+            "/Users/alice/Downloads/Run.workflow",
+            "/Users/alice/Downloads/Settings.prefPane",
+            "/Users/alice/Downloads/Ext.plugin",
+            "/Users/alice/Downloads/Res.bundle",
+            "/Users/alice/Downloads/Core.framework",
+            "/Users/alice/Downloads/Helper.xpc",
+            "/Users/alice/Downloads/Driver.kext",
+            "/Users/alice/Downloads/Auto.action",
+            "/Users/alice/Downloads/Screen.saver",
+        ] {
+            let p = Path::new(bundle);
+            assert_eq!(
+                macos_reveal_args(p, true),
+                vec![OsString::from("-R"), OsString::from(p)],
+                "bundle path must always use -R even when open_folder=true: {bundle}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_windows_explorer_raw_arg_quotes_commas_normalizes_slashes_and_rejects_control_chars()
+    {
+        assert_eq!(
+            format_windows_explorer_raw_arg(
+                r"C:\Users\Alice\Downloads\invoice,calc.exe",
+                false
+            )
+            .unwrap(),
+            r#"/select,"C:\Users\Alice\Downloads\invoice,calc.exe""#
+        );
+        assert_eq!(
+            format_windows_explorer_raw_arg(
+                r"C:\Users\Alice\Downloads\invoice,calc.exe",
+                true
+            )
+            .unwrap(),
+            r#""C:\Users\Alice\Downloads\invoice,calc.exe""#
+        );
+        assert_eq!(
+            format_windows_explorer_raw_arg("C:/Users/Alice/file.txt", false).unwrap(),
+            r#"/select,"C:\Users\Alice\file.txt""#
+        );
+        assert_eq!(
+            format_windows_explorer_raw_arg("C:/Users/Alice/Folder", true).unwrap(),
+            r#""C:\Users\Alice\Folder""#
+        );
+
+        assert!(format_windows_explorer_raw_arg("", false).is_err());
+        assert!(
+            format_windows_explorer_raw_arg(r#"C:\Users\Alice\bad"quote.txt"#, false).is_err()
+        );
+        assert!(
+            format_windows_explorer_raw_arg("C:\\Users\\Alice\\bad\0nul.txt", false).is_err()
+        );
+        assert!(
+            format_windows_explorer_raw_arg("C:\\Users\\Alice\\bad\ncmd.txt", true).is_err()
+        );
+        assert!(
+            format_windows_explorer_raw_arg("C:\\Users\\Alice\\bad\tctrl.txt", false).is_err()
+        );
     }
 }

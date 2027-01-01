@@ -231,8 +231,8 @@
     "mobileRefresh": "Actualizar",
     "mobileHeading": "Navegación",
     "mobileTools": "Herramientas",
-    "mobileDetails": "Nombre y grupos",
-    "mobileDetailsSingle": "Nombre del equipo",
+    "mobileDetails": "Nombre, nota y grupos",
+    "mobileDetailsSingle": "Nombre y nota del dispositivo",
     "scanPaste": "Pegar enlace QR",
     "scanAlternative": "Pega enlace QR o ID",
     "groupName": "Nombre del grupo",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "Relés compartidos de la comunidad",
     "relayPoolOnboardingLabel": "Nodos nuevos (observación)",
     "relayPoolOnboardingShort": "Nuevo",
-    "relayPoolOnboardingDesc": "Nodos recién incorporados separados del grupo Premium"
+    "relayPoolOnboardingDesc": "Nodos recién incorporados separados del grupo Premium",
+    "deviceGlobalNameLabel": "Nombre del dispositivo (sincronizado)",
+    "deviceGlobalNameSyncBadge": "Sincronizado",
+    "deviceGlobalNamePlaceholder": "Nombre global del dispositivo (ej. PC Oficina)",
+    "deviceGlobalNameHint": "Se sincroniza en todos los clientes de tu cuenta y en el propio host, sin renombrar al iniciar sesión",
+    "saveGlobalNameBtn": "Guardar nombre",
+    "deviceGlobalNameSavedToast": "Nombre actualizado a «{name}» (sincronizado)",
+    "deviceGlobalNameNeedLogin": "Inicia sesión para cambiar el nombre sincronizado del dispositivo"
   },
   "stage": {
     "emptyTitle": "Sin pantalla remota activa",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "hace {count}m",
     "offlineHoursAgo": "hace {count}h",
     "offlineDaysAgo": "hace {count}d",
-    "remarkBtn": "Nota",
+    "remarkBtn": "Nombre / Nota",
     "setFavoriteBtn": "Favorito",
     "favoritedBtn": "Favorito",
     "copyDeviceAddr": "Copiar IP",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "Webhook activado (HTTP {status}), esperando...",
     "wolInlineHostOnline": "Host en línea y listo.",
     "wolInlineVpnBlockedHint": "Una VPN puede bloquear broadcasts WoL locales.",
-    "wolInlineTroubleshootingTip": "Consejo: desactiva VPN, mantén otro equipo en la misma LAN o activa WoL en BIOS."
+    "wolInlineTroubleshootingTip": "Consejo: desactiva VPN, mantén otro equipo en la misma LAN o activa WoL en BIOS.",
+    "deviceRenameModalTitle": "Editar nombre y nota",
+    "remarkOptionalLabel": "Nota local (opcional, sobrescribe el título)",
+    "remarkOverridesGlobalHint": "Si se define, la nota local se muestra en lugar del nombre global; bórrala para ver el nombre global"
   },
   "powerWebhook": {
     "entryBtn": "Webhook energía",

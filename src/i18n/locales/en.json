@@ -230,8 +230,8 @@
     "mobileRefresh": "Refresh devices",
     "mobileHeading": "Navigation",
     "mobileTools": "Connection tools",
-    "mobileDetails": "Name and groups",
-    "mobileDetailsSingle": "Device name",
+    "mobileDetails": "Name, Remark & Groups",
+    "mobileDetailsSingle": "Device Name & Remark",
     "scanPaste": "Paste a QR link",
     "scanAlternative": "Paste a QR link or device ID",
     "groupName": "Group name",
@@ -786,7 +786,14 @@
     "relayPoolStandardDesc": "Verified community-contributed shared relays",
     "relayPoolOnboardingLabel": "Onboarding Nodes",
     "relayPoolOnboardingShort": "Onboarding",
-    "relayPoolOnboardingDesc": "Newly joined nodes isolated from the Premium Pool"
+    "relayPoolOnboardingDesc": "Newly joined nodes isolated from the Premium Pool",
+    "deviceGlobalNameLabel": "Device Name (Synced Everywhere)",
+    "deviceGlobalNameSyncBadge": "Global Sync",
+    "deviceGlobalNamePlaceholder": "Enter global device name (e.g. Office PC, Home Mac)",
+    "deviceGlobalNameHint": "Synced across all clients under your account and the host itself—no re-naming after re-login",
+    "saveGlobalNameBtn": "Save Name",
+    "deviceGlobalNameSavedToast": "Device name updated to \"{name}\" (synced across all devices)",
+    "deviceGlobalNameNeedLogin": "Sign in to your account to rename a cloud-synced device"
   },
   "stage": {
     "emptyTitle": "No Active Remote Display",
@@ -3093,7 +3100,7 @@
     "offlineMinsAgo": "{count}m ago",
     "offlineHoursAgo": "{count}h ago",
     "offlineDaysAgo": "{count}d ago",
-    "remarkBtn": "Remark",
+    "remarkBtn": "Name / Remark",
     "setFavoriteBtn": "Favorite",
     "favoritedBtn": "Favorited",
     "copyDeviceAddr": "Copy Network Address",
@@ -3209,7 +3216,10 @@
     "wolInlineWebhookWaiting": "Power webhook triggered (HTTP {status}), waiting for host to come online...",
     "wolInlineHostOnline": "Host is online and ready to connect.",
     "wolInlineVpnBlockedHint": "Active VPN / proxy (TUN) may be blocking local LAN WoL broadcasts (0 local packets sent). Turn off VPN / proxy and retry, or keep another online device on the same LAN to relay.",
-    "wolInlineTroubleshootingTip": "Tip: 1) Turn off mobile VPN/proxy and join the host's Wi-Fi; 2) Or keep another same-account device online on the same LAN as a LAN helper (e.g. NAS, mini-PC, or spare phone); 3) Enable PCI-E/LAN Wake-on-LAN and disable ErP in the host BIOS; 4) Without a LAN helper, configure a smart-plug + BIOS AC power-loss auto-boot via the device's \"More -> Power Webhook\"."
+    "wolInlineTroubleshootingTip": "Tip: 1) Turn off mobile VPN/proxy and join the host's Wi-Fi; 2) Or keep another same-account device online on the same LAN as a LAN helper (e.g. NAS, mini-PC, or spare phone); 3) Enable PCI-E/LAN Wake-on-LAN and disable ErP in the host BIOS; 4) Without a LAN helper, configure a smart-plug + BIOS AC power-loss auto-boot via the device's \"More -> Power Webhook\".",
+    "deviceRenameModalTitle": "Edit Device Name & Remark",
+    "remarkOptionalLabel": "Local Remark (Optional Override)",
+    "remarkOverridesGlobalHint": "When set, local remark overrides the device name; clear it to display the global name"
   },
   "powerWebhook": {
     "entryBtn": "Power Webhook",

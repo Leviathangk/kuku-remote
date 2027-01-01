@@ -231,8 +231,8 @@
     "mobileRefresh": "重新整理裝置",
     "mobileHeading": "目前頁面",
     "mobileTools": "連線選項與工具",
-    "mobileDetails": "備註與分組",
-    "mobileDetailsSingle": "裝置備註",
+    "mobileDetails": "名稱、備註與分組",
+    "mobileDetailsSingle": "裝置名稱與備註",
     "scanPaste": "貼上QR Code連結",
     "scanAlternative": "貼上QR Code連結或裝置 ID",
     "groupName": "輸入分組名稱",
@@ -787,7 +787,14 @@
     "relayPoolStandardDesc": "社群成員共享的常規中繼節點",
     "relayPoolOnboardingLabel": "新入網節點（觀察期）",
     "relayPoolOnboardingShort": "新節點",
-    "relayPoolOnboardingDesc": "新加入的社群節點，與優質節點池嚴格隔離"
+    "relayPoolOnboardingDesc": "新加入的社群節點，與優質節點池嚴格隔離",
+    "deviceGlobalNameLabel": "裝置名稱（全體同步）",
+    "deviceGlobalNameSyncBadge": "全端同步",
+    "deviceGlobalNamePlaceholder": "輸入全域裝置名稱（如：公司主力機、家裡 Mac）",
+    "deviceGlobalNameHint": "儲存後同步至本帳號下所有用戶端與該裝置本機，換機或重新登入無需再命名",
+    "saveGlobalNameBtn": "儲存名稱",
+    "deviceGlobalNameSavedToast": "裝置名稱已更新為「{name}」（全體同步生效）",
+    "deviceGlobalNameNeedLogin": "請先登入帳號後再修改雲端同步裝置名稱"
   },
   "stage": {
     "emptyTitle": "目前暫無活動遠控畫面",
@@ -3094,7 +3101,7 @@
     "offlineMinsAgo": "{count}分鐘前",
     "offlineHoursAgo": "{count}小時前",
     "offlineDaysAgo": "{count}天前",
-    "remarkBtn": "裝置備註",
+    "remarkBtn": "名稱 / 備註",
     "setFavoriteBtn": "設為常用",
     "favoritedBtn": "已設常用",
     "copyDeviceAddr": "複製網路位址",
@@ -3210,7 +3217,10 @@
     "wolInlineWebhookWaiting": "已觸發開機 Webhook（HTTP {status}），正在等待主機上線...",
     "wolInlineHostOnline": "主機已上線，可直接連線。",
     "wolInlineVpnBlockedHint": "偵測到目前裝置開啟了 VPN / 代理（TUN），本機區域網路 WoL 廣播可能被系統攔截（本機直發 0 組）。請先關閉手機 VPN / 代理後重試，或在同區域網路保持另 1 台線上協助裝置轉發。",
-    "wolInlineTroubleshootingTip": "排解提示：1) 請關閉手機 VPN/代理 並連入主機同一 Wi-Fi；2) 或保持另 1 台同帳號線上裝置作為「同區域網路協助裝置」（如 NAS、小主機、備用機）轉發喚醒包；3) 確認目標主機主機板 BIOS 開啟 PCI-E/LAN 喚醒並關閉 ErP；4) 無內網協助裝置時，可在裝置「更多 -> 開機 Webhook」設定智能插座 + BIOS 斷電自啟。"
+    "wolInlineTroubleshootingTip": "排解提示：1) 請關閉手機 VPN/代理 並連入主機同一 Wi-Fi；2) 或保持另 1 台同帳號線上裝置作為「同區域網路協助裝置」（如 NAS、小主機、備用機）轉發喚醒包；3) 確認目標主機主機板 BIOS 開啟 PCI-E/LAN 喚醒並關閉 ErP；4) 無內網協助裝置時，可在裝置「更多 -> 開機 Webhook」設定智能插座 + BIOS 斷電自啟。",
+    "deviceRenameModalTitle": "修改裝置名稱與備註",
+    "remarkOptionalLabel": "本機備註（選填，覆蓋顯示）",
+    "remarkOverridesGlobalHint": "填寫本機備註後會優先覆蓋裝置名稱顯示；清空備註即可顯示全域裝置名稱"
   },
   "powerWebhook": {
     "entryBtn": "開機 Webhook",

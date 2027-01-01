@@ -11,8 +11,8 @@
     "kukuvm/kuku-apk",
     "kukuvm/kuku-gfx"
   ],
-  "manifestHash": "0617a9b7ae99f368cd77c407a313750ec39a0479e3e15bbfa216e547f908cf99",
-  "count": 15,
+  "manifestHash": "93383514a463d3023f50c3e9355efa3ed1f1474aa1369763596e9f3ac726e96b",
+  "count": 16,
   "contributors": [
     {
       "githubLogin": "WilliamWang1721",
@@ -99,6 +99,38 @@
       "prNumbers": [
         "#93",
         "#109"
+      ]
+    },
+    {
+      "githubLogin": "CyrilPeng",
+      "githubId": 48341401,
+      "profileUrl": "https://github.com/CyrilPeng",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48341401?v=4&s=96",
+      "prCount": 2,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-31T05:30:22Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#129",
+        "#138"
+      ]
+    },
+    {
+      "githubLogin": "star2000",
+      "githubId": 42126168,
+      "profileUrl": "https://github.com/star2000",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/42126168?v=4&s=96",
+      "prCount": 2,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2027-01-01T07:11:17Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#139",
+        "#140"
       ]
     },
     {
@@ -189,21 +221,6 @@
       "source": "github_pr",
       "prNumbers": [
         "#123"
-      ]
-    },
-    {
-      "githubLogin": "CyrilPeng",
-      "githubId": 48341401,
-      "profileUrl": "https://github.com/CyrilPeng",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/48341401?v=4&s=96",
-      "prCount": 1,
-      "repos": [
-        "kukuvm/kuku-remote"
-      ],
-      "firstContributionAt": "2026-12-31T05:30:22Z",
-      "source": "github_pr",
-      "prNumbers": [
-        "#129"
       ]
     },
     {

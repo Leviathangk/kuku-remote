@@ -2814,6 +2814,54 @@ async function tryInvokeCloudCommand<T>(
       return { handled: true, value: undefined as unknown as T };
     }
 
+    case "rename_mesh_device": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const targetDeviceId = String(args.deviceId ?? "").trim();
+      const displayName = String(args.displayName ?? "").trim().slice(0, 48);
+      if (!targetDeviceId) throw new Error("device_id is required");
+      if (!displayName) throw new Error("display_name is required");
+      let resp: { device_id: string; display_name: string; updated_at_ms?: number };
+      try {
+        resp = await cloudFetchJson<{
+          device_id: string;
+          display_name: string;
+          updated_at_ms?: number;
+        }>(
+          `${cur.cloud_base_url}/v1/mesh/devices/${encodeURIComponent(targetDeviceId)}/name`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ display_name: displayName }),
+          },
+          cur.access_token
+        );
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+        }
+        throw err;
+      }
+      const nextName = (resp.display_name || displayName).trim();
+      const nextTs = Number(resp.updated_at_ms ?? Date.now()) || Date.now();
+      cachedMeshNodes = cachedMeshNodes.map((n) =>
+        n.device_id === targetDeviceId
+          ? { ...n, display_name: nextName, display_name_updated_at_ms: nextTs }
+          : n
+      );
+      const dev = getOrCreateWebDeviceIdentity();
+      if (targetDeviceId === dev.device_id) {
+        updateWebDeviceName(nextName);
+      }
+      return {
+        handled: true,
+        value: {
+          device_id: resp.device_id || targetDeviceId,
+          display_name: nextName,
+          updated_at_ms: nextTs,
+        } as unknown as T,
+      };
+    }
+
     case "smart_connect_mesh_node": {
       const node = args.node as MeshNodeSummary;
       const securityPin =
