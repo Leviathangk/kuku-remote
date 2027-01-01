@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "Écran noir indisponible sur ce compositeur Wayland.",
     "prefDefaultLockOnExitTitle": "Verrouiller l’hôte à la déconnexion",
     "prefDefaultLockOnExitDesc": "Verrouille l’écran distant en quittant",
+    "prefDefaultMuteHostTitle": "Couper le son de l’hôte par défaut",
+    "prefDefaultMuteHostDesc": "Coupe l’audio système de l’hôte au début d’une session distante",
     "privacyDefaultsTitle": "Confidentialité par défaut",
     "privacyDefaultsDesc": "Réglages par défaut ; surchargeable par appareil",
     "prefMobileAutoPipTitle": "PiP auto en arrière-plan mobile",

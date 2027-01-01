@@ -3814,6 +3814,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           }}
         />
       </label>
+
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          cursor: "pointer",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("stage.prefDefaultMuteHostTitle")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {t("stage.prefDefaultMuteHostDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={stagePrefs.defaultMuteHostOnConnect}
+          onCheckedChange={(checked) => {
+            triggerHapticSafe("light");
+            updateStagePrefs({ defaultMuteHostOnConnect: checked });
+          }}
+        />
+      </label>
     </Card>
   );
 

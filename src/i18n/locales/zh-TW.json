@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "目前 Wayland 桌面環境暫不支援硬體防窺黑畫面（需 GNOME/Mutter DisplayConfig Gamma 支援或已安裝 Root 預登入服務控制筆記型電腦背光）",
     "prefDefaultLockOnExitTitle": "中斷遠控後自動鎖定螢幕",
     "prefDefaultLockOnExitDesc": "主動中斷遠控時自動鎖定被控端螢幕",
+    "prefDefaultMuteHostTitle": "預設靜音被控端",
+    "prefDefaultMuteHostDesc": "連入遠控工作階段時預設關閉被控端系統音訊",
     "privacyDefaultsTitle": "遠控工作階段隱私權預設值",
     "privacyDefaultsDesc": "作為控制端連入時生效，單裝置切換優先",
     "prefMobileAutoPipTitle": "行動端切背景自動開啟畫中畫",

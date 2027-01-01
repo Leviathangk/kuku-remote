@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "Cortina de privacidad no disponible en este compositor Wayland.",
     "prefDefaultLockOnExitTitle": "Bloquear host al salir",
     "prefDefaultLockOnExitDesc": "Bloquea la pantalla remota al desconectar",
+    "prefDefaultMuteHostTitle": "Silenciar host por defecto",
+    "prefDefaultMuteHostDesc": "Silencia el audio del sistema del host al iniciar una sesión remota",
     "privacyDefaultsTitle": "Privacidad predeterminada",
     "privacyDefaultsDesc": "Valores iniciales para control saliente",
     "prefMobileAutoPipTitle": "PiP automático en móvil",

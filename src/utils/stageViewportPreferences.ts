@@ -155,6 +155,8 @@ export interface StageShortcutPreferences {
   defaultPrivacyBlackoutOnConnect: boolean;
   /** Default to locking the remote host screen when disconnecting a remote session (`false` default). */
   defaultLockHostOnDisconnect: boolean;
+  /** Default to muting the remote host audio when entering a remote session (`false` default). */
+  defaultMuteHostOnConnect: boolean;
   /** Show left-edge mobile shortcut trigger handles during a mobile remote session (`true` default). */
   mobileEdgeShortcutsVisible: boolean;
   /** Collapse left-edge mobile shortcut trigger pills into a flush-left reveal tab (`false` default). */
@@ -213,6 +215,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   clipboardFilePromptEnabled: true,
   defaultPrivacyBlackoutOnConnect: false,
   defaultLockHostOnDisconnect: false,
+  defaultMuteHostOnConnect: false,
   mobileEdgeShortcutsVisible: true,
   mobileEdgeTriggersCollapsed: false,
   mobileAutoHideToolbar: false,
@@ -810,6 +813,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.defaultLockHostOnDisconnect === "boolean"
         ? parsed.defaultLockHostOnDisconnect
         : DEFAULT_STAGE_SHORTCUT_PREFS.defaultLockHostOnDisconnect,
+    defaultMuteHostOnConnect:
+      typeof parsed.defaultMuteHostOnConnect === "boolean"
+        ? parsed.defaultMuteHostOnConnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultMuteHostOnConnect,
     mobileEdgeShortcutsVisible:
       typeof parsed.mobileEdgeShortcutsVisible === "boolean"
         ? parsed.mobileEdgeShortcutsVisible
@@ -1040,6 +1047,10 @@ export function saveStageShortcutPreferences(
       patch.defaultLockHostOnDisconnect !== undefined
         ? Boolean(patch.defaultLockHostOnDisconnect)
         : current.defaultLockHostOnDisconnect,
+    defaultMuteHostOnConnect:
+      patch.defaultMuteHostOnConnect !== undefined
+        ? Boolean(patch.defaultMuteHostOnConnect)
+        : current.defaultMuteHostOnConnect,
     mobileEdgeShortcutsVisible:
       patch.mobileEdgeShortcutsVisible !== undefined
         ? Boolean(patch.mobileEdgeShortcutsVisible)
@@ -1564,14 +1575,17 @@ export function mergeStageDisplayPreferencesFromCloud(
 export interface StageHostPrivacyPreferences {
   blackoutEnabled?: boolean;
   lockHostOnExit?: boolean;
+  muteHostOnConnect?: boolean;
   updatedAtMs: number;
 }
 
 export interface ResolvedHostPrivacyPreferences {
   blackoutEnabled: boolean;
   lockHostOnExit: boolean;
+  muteHostOnConnect: boolean;
   hasBlackoutOverride: boolean;
   hasLockOnExitOverride: boolean;
+  hasMuteOnConnectOverride: boolean;
 }
 
 export const STAGE_PRIVACY_PREFS_STORAGE_KEY = "kuku.remote.hostPrivacyPrefs.v1";
@@ -1593,7 +1607,14 @@ function normalizeHostPrivacyEntry(raw: unknown): StageHostPrivacyPreferences | 
   if (typeof obj.lockHostOnExit === "boolean") {
     entry.lockHostOnExit = obj.lockHostOnExit;
   }
-  if (entry.blackoutEnabled === undefined && entry.lockHostOnExit === undefined) {
+  if (typeof obj.muteHostOnConnect === "boolean") {
+    entry.muteHostOnConnect = obj.muteHostOnConnect;
+  }
+  if (
+    entry.blackoutEnabled === undefined &&
+    entry.lockHostOnExit === undefined &&
+    entry.muteHostOnConnect === undefined
+  ) {
     return null;
   }
   return entry;
@@ -1626,35 +1647,41 @@ export function resolveHostPrivacyPreferences(
   hostId?: string | null,
   globalPrefs?: Pick<
     StageShortcutPreferences,
-    "defaultPrivacyBlackoutOnConnect" | "defaultLockHostOnDisconnect"
+    "defaultPrivacyBlackoutOnConnect" | "defaultLockHostOnDisconnect" | "defaultMuteHostOnConnect"
   >
 ): ResolvedHostPrivacyPreferences {
   const defaultBlackout = Boolean(globalPrefs?.defaultPrivacyBlackoutOnConnect);
   const defaultLock = Boolean(globalPrefs?.defaultLockHostOnDisconnect);
+  const defaultMute = Boolean(globalPrefs?.defaultMuteHostOnConnect);
   const hid = hostId?.trim() || "";
   if (!hid) {
     return {
       blackoutEnabled: defaultBlackout,
       lockHostOnExit: defaultLock,
+      muteHostOnConnect: defaultMute,
       hasBlackoutOverride: false,
       hasLockOnExitOverride: false,
+      hasMuteOnConnectOverride: false,
     };
   }
   const map = loadHostPrivacyPreferencesMap();
   const entry = map[hid];
   const hasBlackoutOverride = typeof entry?.blackoutEnabled === "boolean";
   const hasLockOnExitOverride = typeof entry?.lockHostOnExit === "boolean";
+  const hasMuteOnConnectOverride = typeof entry?.muteHostOnConnect === "boolean";
   return {
     blackoutEnabled: hasBlackoutOverride ? Boolean(entry?.blackoutEnabled) : defaultBlackout,
     lockHostOnExit: hasLockOnExitOverride ? Boolean(entry?.lockHostOnExit) : defaultLock,
+    muteHostOnConnect: hasMuteOnConnectOverride ? Boolean(entry?.muteHostOnConnect) : defaultMute,
     hasBlackoutOverride,
     hasLockOnExitOverride,
+    hasMuteOnConnectOverride,
   };
 }
 
 export function saveHostPrivacyPreference(
   hostId: string,
-  patch: { blackoutEnabled?: boolean; lockHostOnExit?: boolean },
+  patch: { blackoutEnabled?: boolean; lockHostOnExit?: boolean; muteHostOnConnect?: boolean },
   nowMs: number = Date.now()
 ): StageHostPrivacyPreferences {
   const hid = hostId.trim();
@@ -1668,11 +1695,17 @@ export function saveHostPrivacyPreference(
     ...(typeof existing.lockHostOnExit === "boolean"
       ? { lockHostOnExit: existing.lockHostOnExit }
       : {}),
+    ...(typeof existing.muteHostOnConnect === "boolean"
+      ? { muteHostOnConnect: existing.muteHostOnConnect }
+      : {}),
     ...(typeof patch.blackoutEnabled === "boolean"
       ? { blackoutEnabled: patch.blackoutEnabled }
       : {}),
     ...(typeof patch.lockHostOnExit === "boolean"
       ? { lockHostOnExit: patch.lockHostOnExit }
+      : {}),
+    ...(typeof patch.muteHostOnConnect === "boolean"
+      ? { muteHostOnConnect: patch.muteHostOnConnect }
       : {}),
     updatedAtMs: safeNow,
   };

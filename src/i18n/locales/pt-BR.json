@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "A cortina de privacidade por hardware está indisponível neste compositor Wayland (requer suporte gamma DisplayConfig GNOME/Mutter ou serviço pré-login Root com controle de brilho)",
     "prefDefaultLockOnExitTitle": "Bloquear host ao desconectar",
     "prefDefaultLockOnExitDesc": "Bloqueia a tela remota ao encerrar a conexão",
+    "prefDefaultMuteHostTitle": "Silenciar host por padrão",
+    "prefDefaultMuteHostDesc": "Silencia o áudio do sistema do host ao iniciar uma sessão remota",
     "privacyDefaultsTitle": "Padrões de privacidade da sessão",
     "privacyDefaultsDesc": "Padrões para conexões de saída; personalizável por dispositivo",
     "prefMobileAutoPipTitle": "Picture-in-Picture auto em 2º plano",

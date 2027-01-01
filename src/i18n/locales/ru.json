@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "Аппаратная завеса недоступна на этом композиторе Wayland",
     "prefDefaultLockOnExitTitle": "Блокировать хост при выходе",
     "prefDefaultLockOnExitDesc": "Блокировать удалённый экран при отключении",
+    "prefDefaultMuteHostTitle": "Без звука хоста по умолчанию",
+    "prefDefaultMuteHostDesc": "Отключать системный звук хоста при начале удалённого сеанса",
     "privacyDefaultsTitle": "Приватность по умолчанию",
     "privacyDefaultsDesc": "Общие правила с переопределением для устройств",
     "prefMobileAutoPipTitle": "Авто PiP в фоне",

@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "Hardware-Schwarzbild auf diesem Wayland-Compositor nicht verfügbar",
     "prefDefaultLockOnExitTitle": "Host beim Trennen sperren",
     "prefDefaultLockOnExitDesc": "Entfernten Bildschirm beim Trennen sperren",
+    "prefDefaultMuteHostTitle": "Host standardmäßig stumm",
+    "prefDefaultMuteHostDesc": "Systemaudio des Hosts beim Start einer Remote-Sitzung stummschalten",
     "privacyDefaultsTitle": "Datenschutz-Standards",
     "privacyDefaultsDesc": "Standardwerte; je Gerät überschreibbar",
     "prefMobileAutoPipTitle": "Auto-PiP im mobilen Hintergrund",

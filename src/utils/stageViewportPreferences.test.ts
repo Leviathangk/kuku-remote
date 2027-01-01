@@ -524,21 +524,26 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     const initial = loadStageShortcutPreferences();
     assert.equal(initial.defaultPrivacyBlackoutOnConnect, false);
     assert.equal(initial.defaultLockHostOnDisconnect, false);
+    assert.equal(initial.defaultMuteHostOnConnect, false);
 
     // Per-host false override beats global true, and untouched host follows global defaults.
     const savedGlobal = saveStageShortcutPreferences({
       defaultPrivacyBlackoutOnConnect: true,
       defaultLockHostOnDisconnect: true,
+      defaultMuteHostOnConnect: true,
     });
     assert.equal(savedGlobal.defaultPrivacyBlackoutOnConnect, true);
     assert.equal(savedGlobal.defaultLockHostOnDisconnect, true);
+    assert.equal(savedGlobal.defaultMuteHostOnConnect, true);
 
     const untouched = resolveHostPrivacyPreferences("host-untouched", savedGlobal);
     assert.deepEqual(untouched, {
       blackoutEnabled: true,
       lockHostOnExit: true,
+      muteHostOnConnect: true,
       hasBlackoutOverride: false,
       hasLockOnExitOverride: false,
+      hasMuteOnConnectOverride: false,
     });
 
     // Partial per-host override on lockHostOnExit keeps blackout following global default.
@@ -547,8 +552,10 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.deepEqual(partialResolved, {
       blackoutEnabled: true,
       lockHostOnExit: false,
+      muteHostOnConnect: true,
       hasBlackoutOverride: false,
       hasLockOnExitOverride: true,
+      hasMuteOnConnectOverride: false,
     });
 
     // Updating blackout on same host preserves existing lockHostOnExit override.
@@ -557,22 +564,31 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.deepEqual(bothOverridden, {
       blackoutEnabled: false,
       lockHostOnExit: false,
+      muteHostOnConnect: true,
       hasBlackoutOverride: true,
       hasLockOnExitOverride: true,
+      hasMuteOnConnectOverride: false,
     });
 
     // Per-host true override beats global false when global defaults are reset off.
     const offGlobal = saveStageShortcutPreferences({
       defaultPrivacyBlackoutOnConnect: false,
       defaultLockHostOnDisconnect: false,
+      defaultMuteHostOnConnect: false,
     });
-    saveHostPrivacyPreference("host-office", { blackoutEnabled: true, lockHostOnExit: true }, 3000);
+    saveHostPrivacyPreference(
+      "host-office",
+      { blackoutEnabled: true, lockHostOnExit: true, muteHostOnConnect: true },
+      3000,
+    );
     const officeResolved = resolveHostPrivacyPreferences("host-office", offGlobal);
     assert.deepEqual(officeResolved, {
       blackoutEnabled: true,
       lockHostOnExit: true,
+      muteHostOnConnect: true,
       hasBlackoutOverride: true,
       hasLockOnExitOverride: true,
+      hasMuteOnConnectOverride: true,
     });
 
     // Malformed per-host storage falls back cleanly without throwing.

@@ -2231,6 +2231,8 @@ export default function App() {
   );
   const blackoutActiveByHostRef = useRef<Record<string, boolean>>({});
   const blackoutAutoAppliedKeyRef = useRef<Record<string, string>>({});
+  const hostMutedByHostRef = useRef<Record<string, boolean>>({});
+  const hostMuteAutoAppliedKeyRef = useRef<Record<string, string>>({});
   const [autoUnlockMap, setAutoUnlockMap] = useState<
     Record<string, DesktopUnlockPreference>
   >(() => {
@@ -7861,6 +7863,7 @@ export default function App() {
       activeHostId,
       stageShortcutPrefs.defaultPrivacyBlackoutOnConnect,
       stageShortcutPrefs.defaultLockHostOnDisconnect,
+      stageShortcutPrefs.defaultMuteHostOnConnect,
       hostPrivacyPrefsMap,
     ]
   );
@@ -7917,6 +7920,49 @@ export default function App() {
     windowView.kind,
     activeSection,
     activeHostPrivacy.blackoutEnabled,
+  ]);
+
+  useEffect(() => {
+    if (!activeHostId) {
+      setHostMuted(false);
+      return;
+    }
+    if (!activeHostConnected || !activeTargetId) {
+      delete hostMuteAutoAppliedKeyRef.current[activeHostId];
+      setHostMuted(Boolean(hostMutedByHostRef.current[activeHostId]));
+      return;
+    }
+    const isScreenStageActive =
+      activeTarget?.capabilities.node_kind !== "linux_server" &&
+      activeTargetNativeW > 0 &&
+      (windowView.kind === "vm" || activeSection === "stage");
+    if (!isScreenStageActive) return;
+
+    const sessionKey = `${activeHostId}:${activeTargetId}`;
+    if (hostMuteAutoAppliedKeyRef.current[activeHostId] === sessionKey) {
+      setHostMuted(Boolean(hostMutedByHostRef.current[activeHostId]));
+      return;
+    }
+    hostMuteAutoAppliedKeyRef.current[activeHostId] = sessionKey;
+    setHostMuted(Boolean(hostMutedByHostRef.current[activeHostId]));
+    if (activeHostPrivacy.muteHostOnConnect && !hostMutedByHostRef.current[activeHostId]) {
+      hostMutedByHostRef.current[activeHostId] = true;
+      setHostMuted(true);
+      void remoteApi
+        .sendRemoteKeyCombo(activeHostId, activeTargetId, "host_mute_on")
+        .catch((e) => showToast(localizeRemoteError(e, t)));
+    }
+  }, [
+    activeHostId,
+    activeHostConnected,
+    activeTargetId,
+    activeTarget?.capabilities.node_kind,
+    activeTargetNativeW,
+    windowView.kind,
+    activeSection,
+    activeHostPrivacy.muteHostOnConnect,
+    showToast,
+    t,
   ]);
 
   useEffect(() => {
@@ -21935,6 +21981,8 @@ export default function App() {
       }
       if (closingDesktop && isCurrentHost && restoreSoundOnExit && hostMuted) {
         void remoteApi.sendRemoteKeyCombo(hostId, tid, "host_mute_off").catch(() => {});
+        delete hostMutedByHostRef.current[hostId];
+        delete hostMuteAutoAppliedKeyRef.current[hostId];
         setHostMuted(false);
       }
       const wasBlackoutActive =
@@ -22233,6 +22281,8 @@ export default function App() {
             void remoteApi
               .sendRemoteKeyCombo(entry.hostId, entry.targetId, "host_mute_off")
               .catch(() => {});
+            delete hostMutedByHostRef.current[entry.hostId];
+            delete hostMuteAutoAppliedKeyRef.current[entry.hostId];
             setHostMuted(false);
           }
           const wasBlackoutActive =
@@ -24618,6 +24668,9 @@ export default function App() {
       onToggleHostMuted={() => {
         if (!activeHost || !activeTarget) return;
         const next = !hostMuted;
+        hostMutedByHostRef.current[activeHost.host_id] = next;
+        saveHostPrivacyPreference(activeHost.host_id, { muteHostOnConnect: next });
+        setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
         setHostMuted(next);
         void remoteApi
           .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, next ? "host_mute_on" : "host_mute_off")

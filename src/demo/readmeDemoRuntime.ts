@@ -304,6 +304,7 @@ export function seedDemoLocalStorage(): void {
         clipboardFilePromptEnabled: false,
         defaultPrivacyBlackoutOnConnect: false,
         defaultLockHostOnDisconnect: true,
+        defaultMuteHostOnConnect: false,
       })
     );
   } catch {

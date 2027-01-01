@@ -1063,6 +1063,8 @@
     "errPrivacyBlackoutWaylandUnsupported": "このWayland環境ではプライバシー黒画面を利用できません（GNOME/MutterまたはRootサービスが必要）",
     "prefDefaultLockOnExitTitle": "切断時にホストを自動ロック",
     "prefDefaultLockOnExitDesc": "切断時にリモート画面をロック",
+    "prefDefaultMuteHostTitle": "接続時にホストを既定でミュート",
+    "prefDefaultMuteHostDesc": "リモートセッション開始時にホストのシステム音声をミュート",
     "privacyDefaultsTitle": "プライバシー既定値",
     "privacyDefaultsDesc": "発信制御の既定（端末ごとの上書き可）",
     "prefMobileAutoPipTitle": "バックグラウンド時に自動でPiP",
