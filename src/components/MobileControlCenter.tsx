@@ -1771,14 +1771,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
             {(() => {
               const currentOrientMode: MobileStageOrientationMode =
-                stagePrefs.mobileDefaultOrientation ?? "keep_portrait";
+                stagePrefs.mobileDefaultOrientation ?? "auto_landscape";
               const orientOptions: Array<{
                 mode: MobileStageOrientationMode;
                 label: string;
               }> = [
-                { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                 { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
                 { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
+                { mode: "always_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
               ];
               return (
                 <>
